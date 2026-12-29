@@ -1,0 +1,2762 @@
+use crate::config::{
+    AutoClickerConfig, GuardMode, KeyBinding, LoopMode, MacroAction, MacroProfile, MacroStep,
+    MasterHotkeyMode, MouseActionKind, MouseButton, PressMode, ProfileHotkey, ScopeMode,
+    TapRepeatMode, TriggerMode,
+};
+use crate::keys::{KeyCode, KeyCombo};
+use std::collections::{HashMap, HashSet};
+use std::os::windows::process::CommandExt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn hidden_cmd(program: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows_sys::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const INJECTED_MAGIC: usize = 0x594B_4559;
+
+pub struct EngineState {
+    pub profile: MacroProfile,
+    pub clicker: AutoClickerConfig,
+    pub active_profile_file: String,
+    pub profile_hotkeys: Vec<ProfileHotkey>,
+    pub pending_profile_switch: Option<String>,
+    pub master_enabled: bool,
+    pub paused: bool,
+    pub typing_active: bool,
+    pub caret_typing: bool,
+    pub clicker_running: bool,
+    pub target_matched: bool,
+    pub active_window_proc: String,
+    pub active_window_title: String,
+    pub physical_down: HashSet<u32>,
+    pub polled_down: HashSet<u32>,
+    pub toggle_active: HashMap<String, bool>,
+    pub once_queue: Vec<String>,
+    // Key capture (isolated from UI mouse clicks, allows LMB after 180ms #6)
+    pub capturing_key: bool,
+    pub capture_started_at: Option<Instant>,
+    pub capture_keys_down: HashSet<u32>,
+    pub capture_mods_ctrl: bool,
+    pub capture_mods_shift: bool,
+    pub capture_mods_alt: bool,
+    pub capture_main_vk: Option<u32>,
+    pub capture_last_mod_vk: Option<u32>,
+    pub captured_combo: Option<KeyCombo>,
+    // Operation Recorder (#1, #7, #15: optional feature toggle)
+    pub recorder_enabled: bool,
+    pub recording: bool,
+    pub record_keyboard: bool,
+    pub record_mouse_click: bool,
+    pub record_mouse_pos: bool,
+    pub record_last_time: Option<Instant>,
+    pub record_started_at: Option<Instant>,
+    pub record_down_keys: HashSet<u32>,
+    pub record_last_edge_at: HashMap<(u32, bool), Instant>,
+    pub record_buffer: Vec<MacroStep>,
+    /// Populated automatically when recording finishes so UI creates a new macro rule directly
+    pub completed_recording: Option<Vec<MacroStep>>,
+    // Win key & Alt+Tab Allow bypass tracking (#8)
+    pub win_down: bool,
+    pub win_used_as_combo: bool,
+    pub bypass_until_mod_up: bool,
+    pub last_event: String,
+    pub clicker_count: u64,
+    pub last_kb_hook_at: Option<Instant>,
+}
+
+impl EngineState {
+    fn new(
+        profile: MacroProfile,
+        clicker: AutoClickerConfig,
+        active_file: String,
+        profile_hotkeys: Vec<ProfileHotkey>,
+    ) -> Self {
+        Self {
+            profile,
+            clicker,
+            active_profile_file: active_file,
+            profile_hotkeys,
+            pending_profile_switch: None,
+            master_enabled: false,
+            paused: false,
+            typing_active: false,
+            caret_typing: false,
+            clicker_running: false,
+            target_matched: true,
+            active_window_proc: String::new(),
+            active_window_title: String::new(),
+            physical_down: HashSet::new(),
+            polled_down: HashSet::new(),
+            toggle_active: HashMap::new(),
+            once_queue: Vec::new(),
+            capturing_key: false,
+            capture_started_at: None,
+            capture_keys_down: HashSet::new(),
+            capture_mods_ctrl: false,
+            capture_mods_shift: false,
+            capture_mods_alt: false,
+            capture_main_vk: None,
+            capture_last_mod_vk: None,
+            captured_combo: None,
+            recorder_enabled: false,
+            recording: false,
+            record_keyboard: true,
+            record_mouse_click: false,
+            record_mouse_pos: false,
+            record_last_time: None,
+            record_started_at: None,
+            record_down_keys: HashSet::new(),
+            record_last_edge_at: HashMap::new(),
+            record_buffer: Vec::new(),
+            completed_recording: None,
+            win_down: false,
+            win_used_as_combo: false,
+            bypass_until_mod_up: false,
+            last_event: String::new(),
+            clicker_count: 0,
+            last_kb_hook_at: None,
+        }
+    }
+
+    fn reset_runtime_keys(&mut self) {
+        self.physical_down.clear();
+        self.toggle_active.clear();
+        self.once_queue.clear();
+        self.typing_active = false;
+        self.win_down = false;
+        self.win_used_as_combo = false;
+        self.bypass_until_mod_up = false;
+    }
+
+    fn reset_capture_buffers(&mut self) {
+        self.capture_keys_down.clear();
+        self.capture_mods_ctrl = false;
+        self.capture_mods_shift = false;
+        self.capture_mods_alt = false;
+        self.capture_main_vk = None;
+        self.capture_last_mod_vk = None;
+    }
+
+    pub fn is_typing_now(&self) -> bool {
+        self.profile.typing_guard_enabled && (self.typing_active || self.caret_typing)
+    }
+
+    /// Shortcut blocking (Win / Alt+Tab / Alt+Esc) is strictly active ONLY when master macro switch is ON!
+    pub fn is_guard_active(&self) -> bool {
+        self.master_enabled && !self.paused && !self.is_typing_now() && self.target_matched
+    }
+
+    pub fn current_pressing_label(&self) -> String {
+        let mut set: HashSet<u32> = self.physical_down.clone();
+        for &vk in &self.polled_down {
+            set.insert(vk);
+        }
+        if set.is_empty() {
+            return String::new();
+        }
+        let mut names: Vec<String> = set
+            .iter()
+            .map(|&vk| KeyCode::from_vk(vk).display())
+            .collect();
+        names.sort();
+        names.dedup();
+        names.join(" + ")
+    }
+}
+
+static GLOBAL_STATE: OnceLock<Arc<Mutex<EngineState>>> = OnceLock::new();
+static RUNNING: AtomicBool = AtomicBool::new(false);
+static TOTAL_ACTIONS: AtomicU64 = AtomicU64::new(0);
+static KB_HOOK_OK: AtomicBool = AtomicBool::new(false);
+static KB_HOOK_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone)]
+pub struct MacroEngine {
+    pub state: Arc<Mutex<EngineState>>,
+}
+
+impl MacroEngine {
+    pub fn start(
+        initial_profile: MacroProfile,
+        initial_clicker: AutoClickerConfig,
+        active_file: String,
+        profile_hotkeys: Vec<ProfileHotkey>,
+    ) -> Self {
+        let state = GLOBAL_STATE
+            .get_or_init(|| {
+                Arc::new(Mutex::new(EngineState::new(
+                    initial_profile.clone(),
+                    initial_clicker.clone(),
+                    active_file.clone(),
+                    profile_hotkeys.clone(),
+                )))
+            })
+            .clone();
+
+        if !RUNNING.swap(true, Ordering::SeqCst) {
+            thread::Builder::new()
+                .name("yumekey-hooks".into())
+                .spawn(|| unsafe {
+                    run_hook_loop();
+                })
+                .ok();
+
+            let state_poll = state.clone();
+            thread::Builder::new()
+                .name("yumekey-poller".into())
+                .spawn(move || {
+                    run_key_poller_loop(state_poll);
+                })
+                .ok();
+
+            let state_macro = state.clone();
+            thread::Builder::new()
+                .name("yumekey-macro".into())
+                .spawn(move || {
+                    run_macro_loop(state_macro);
+                })
+                .ok();
+
+            let state_click = state.clone();
+            thread::Builder::new()
+                .name("yumekey-clicker".into())
+                .spawn(move || {
+                    run_clicker_loop(state_click);
+                })
+                .ok();
+        }
+
+        Self { state }
+    }
+
+    pub fn update_profile(&self, profile: MacroProfile, active_file: String) {
+        if let Ok(mut s) = self.state.lock() {
+            s.profile = profile;
+            s.active_profile_file = active_file;
+            s.toggle_active.clear();
+            s.once_queue.clear();
+        }
+    }
+
+    pub fn update_clicker(&self, clicker: AutoClickerConfig) {
+        if let Ok(mut s) = self.state.lock() {
+            s.clicker = clicker;
+        }
+    }
+
+    pub fn update_profile_hotkeys(&self, hotkeys: Vec<ProfileHotkey>) {
+        if let Ok(mut s) = self.state.lock() {
+            s.profile_hotkeys = hotkeys;
+        }
+    }
+
+    pub fn take_profile_switch(&self) -> Option<String> {
+        if let Ok(mut s) = self.state.lock() {
+            return s.pending_profile_switch.take();
+        }
+        None
+    }
+
+    pub fn set_master(&self, enabled: bool) {
+        if let Ok(mut s) = self.state.lock() {
+            s.master_enabled = enabled;
+            if !enabled {
+                s.paused = false;
+                s.reset_runtime_keys();
+            }
+            s.last_event = if enabled { "已開啟".into() } else { "已關閉".into() };
+            if enabled {
+                crate::osd::show("巨集已開啟", (72, 214, 152));
+            } else {
+                crate::osd::show("巨集已關閉", (235, 96, 112));
+            }
+        }
+    }
+
+    pub fn toggle_clicker(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.clicker_running = !s.clicker_running;
+            if s.clicker_running {
+                s.clicker_count = 0;
+                s.last_event = "連點開啟".into();
+                crate::osd::show("滑鼠連點已開啟", (72, 214, 152));
+            } else {
+                s.last_event = "連點關閉".into();
+                crate::osd::show("滑鼠連點已關閉", (235, 96, 112));
+            }
+        }
+    }
+
+    pub fn start_capture(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.reset_capture_buffers();
+            s.capturing_key = true;
+            s.capture_started_at = Some(Instant::now());
+            s.captured_combo = None;
+        }
+    }
+
+    pub fn update_record_options(&self, enabled: bool, kb: bool, ms_click: bool, ms_pos: bool) {
+        if let Ok(mut s) = self.state.lock() {
+            s.recorder_enabled = enabled;
+            if !enabled {
+                s.recording = false;
+                s.record_last_time = None;
+            }
+            s.record_keyboard = kb;
+            s.record_mouse_click = ms_click;
+            s.record_mouse_pos = ms_pos;
+        }
+    }
+
+    pub fn cancel_capture(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.capturing_key = false;
+            s.reset_capture_buffers();
+            s.captured_combo = None;
+        }
+    }
+
+    pub fn take_captured(&self) -> Option<KeyCombo> {
+        if let Ok(mut s) = self.state.lock() {
+            if let Some(combo) = s.captured_combo.take() {
+                s.capturing_key = false;
+                s.reset_capture_buffers();
+                return Some(combo);
+            }
+        }
+        None
+    }
+
+    pub fn toggle_recording(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            if s.recording {
+                s.recording = false;
+                s.record_last_time = None;
+                s.record_started_at = None;
+                s.record_down_keys.clear();
+                crate::osd::show("停止錄影", (72, 214, 152));
+                if !s.record_buffer.is_empty() {
+                    let raw = std::mem::take(&mut s.record_buffer);
+                    let steps = optimize_recorded_steps(raw);
+                    s.last_event = format!("已錄製 {} 步驟", steps.len());
+                    s.completed_recording = Some(steps);
+                }
+            } else {
+                s.recording = true;
+                s.record_buffer.clear();
+                s.record_last_time = None;
+                s.record_started_at = Some(Instant::now());
+                s.record_down_keys.clear();
+                s.record_last_edge_at.clear();
+                s.last_event = "錄製中...".into();
+                crate::osd::show("開始錄影", (235, 96, 112));
+            }
+        }
+    }
+
+    pub fn take_completed_recording(&self) -> Option<Vec<MacroStep>> {
+        if let Ok(mut s) = self.state.lock() {
+            return s.completed_recording.take();
+        }
+        None
+    }
+
+    pub fn get_record_snapshot(&self) -> Vec<MacroStep> {
+        if let Ok(s) = self.state.lock() {
+            s.record_buffer.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn clear_record_buffer(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.record_buffer.clear();
+            s.record_last_time = None;
+        }
+    }
+
+    pub fn total_actions() -> u64 {
+        TOTAL_ACTIONS.load(Ordering::Relaxed)
+    }
+
+    pub fn kb_hook_status() -> (bool, u64) {
+        (
+            KB_HOOK_OK.load(Ordering::Relaxed),
+            KB_HOOK_EVENTS.load(Ordering::Relaxed),
+        )
+    }
+}
+
+// =========================================================================
+// Tray / Window Helpers (#1 Rounded Corners, #6 Direct Tray Toggle)
+// =========================================================================
+
+pub fn toggle_master_global() -> bool {
+    if let Some(state_arc) = GLOBAL_STATE.get() {
+        if let Ok(mut s) = state_arc.lock() {
+            s.master_enabled = !s.master_enabled;
+            if !s.master_enabled {
+                s.paused = false;
+                s.reset_runtime_keys();
+            }
+            s.last_event = if s.master_enabled {
+                "已開啟".into()
+            } else {
+                "已關閉".into()
+            };
+            if s.master_enabled {
+                crate::osd::show("巨集已開啟", (72, 214, 152));
+            } else {
+                crate::osd::show("巨集已關閉", (235, 96, 112));
+            }
+            return s.master_enabled;
+        }
+    }
+    false
+}
+
+/// Native Win32 titlebar drag (preserves Windows Aero Snap & maximized drag-to-restore under cursor #5)
+pub fn begin_native_titlebar_drag(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        ReleaseCapture();
+        PostMessageW(hwnd as HWND, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, 0);
+    }
+}
+
+struct OwnWinSearch {
+    pid: u32,
+    found: HWND,
+}
+
+unsafe extern "system" fn enum_own_win_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    let search = &mut *(lparam as *mut OwnWinSearch);
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == search.pid {
+        let mut rect: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut rect) != 0 && (rect.right - rect.left) > 200 {
+            search.found = hwnd;
+            return 0;
+        }
+    }
+    1
+}
+
+pub fn find_own_main_hwnd() -> isize {
+    let mut search = OwnWinSearch {
+        pid: std::process::id(),
+        found: std::ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(Some(enum_own_win_cb), &mut search as *mut _ as LPARAM);
+    }
+    search.found as isize
+}
+
+/// Applies native Windows 11 rounded corners (DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND) (#1)
+pub fn apply_rounded_corners(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        const DWMWCP_ROUND: u32 = 2;
+        let pref: u32 = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd as HWND,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+// =========================================================================
+// Windows System Shortcuts, Admin Elevation & Auto-Start Helpers (#20-#22)
+// =========================================================================
+
+pub fn is_running_as_admin() -> bool {
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elevation as *mut _ as *mut _,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        ok != 0 && elevation.TokenIsElevated != 0
+    }
+}
+
+pub fn open_keyboard_speed_settings() {
+    let _ = std::process::Command::new("control.exe")
+        .arg("keyboard")
+        .spawn();
+}
+
+pub fn open_accessibility_keyboard() {
+    let _ = hidden_cmd("cmd.exe")
+        .args(["/c", "start", "ms-settings:easeofaccess-keyboard"])
+        .spawn();
+}
+
+pub const GITHUB_REPO: &str = "tszchun0915/YumeKey";
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub url: String,
+}
+
+pub fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
+    let clean = s.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split(['-', '+']).next().unwrap_or(clean);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+pub fn is_newer_version(latest: &str, current: &str) -> bool {
+    match (parse_semver(latest), parse_semver(current)) {
+        (Some(l), Some(c)) => l > c,
+        _ => false,
+    }
+}
+
+/// Silently checks GitHub Releases latest tag in background (CREATE_NO_WINDOW, 6s timeout).
+pub fn check_github_release_update() -> Result<Option<UpdateInfo>, String> {
+    let api_url = format!("https://api.github.com/repos/{}/releases/latest", GITHUB_REPO);
+    let out = hidden_cmd("curl.exe")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "6",
+            "-H",
+            "User-Agent: YumeKey",
+            "-H",
+            "Accept: application/vnd.github+json",
+            &api_url,
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("無法連線至 GitHub".to_string());
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    let tag = v
+        .get("tag_name")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let html_url = v
+        .get("html_url")
+        .and_then(|u| u.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("https://github.com/{}/releases/latest", GITHUB_REPO));
+    if !tag.is_empty() && is_newer_version(&tag, CURRENT_VERSION) {
+        Ok(Some(UpdateInfo {
+            version: tag,
+            url: html_url,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn open_url_in_browser(url: &str) {
+    let _ = hidden_cmd("cmd.exe")
+        .args(["/c", "start", "", url])
+        .spawn();
+}
+
+/// Native Win32 Unicode clipboard read for Notes context menu (#5)
+pub fn clipboard_get_text() -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT);
+        let result = if !h.is_null() {
+            let ptr = GlobalLock(h) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                let text = String::from_utf16_lossy(slice);
+                GlobalUnlock(h);
+                Some(text)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        CloseClipboard();
+        result
+    }
+}
+
+/// Native Win32 Unicode clipboard write for Notes context menu (#5)
+pub fn clipboard_set_text(text: &str) -> bool {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * 2;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if h.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let ptr = GlobalLock(h) as *mut u16;
+        if !ptr.is_null() {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            GlobalUnlock(h);
+            let ok = !SetClipboardData(CF_UNICODETEXT, h).is_null();
+            CloseClipboard();
+            ok
+        } else {
+            CloseClipboard();
+            false
+        }
+    }
+}
+
+/// Reliable Admin Elevation Relaunch via native Win32 ShellExecuteW("runas") + mutex handoff (#23)
+pub fn relaunch_as_admin() {
+    if let Ok(exe) = std::env::current_exe() {
+        let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+        let file: Vec<u16> = format!("{}\0", exe.display()).encode_utf16().collect();
+        let params: Vec<u16> = "--relaunch\0".encode_utf16().collect();
+
+        // Release single-instance mutex so the newly elevated process can immediately claim it
+        crate::single_instance::release_for_relaunch();
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                params.as_ptr(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res as isize) > 32 {
+            crate::tray::TrayController::remove_icon();
+            std::process::exit(0);
+        }
+    }
+}
+
+pub fn is_permanent_admin_enabled() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let out = hidden_cmd("reg.exe")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers",
+            "/v",
+            &exe.display().to_string(),
+        ])
+        .output();
+    out.map(|o| {
+        o.status.success()
+            && String::from_utf8_lossy(&o.stdout)
+                .to_uppercase()
+                .contains("RUNASADMIN")
+    })
+    .unwrap_or(false)
+}
+
+pub fn set_permanent_admin(enable: bool) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe_str = exe.display().to_string();
+    let status = if enable {
+        hidden_cmd("reg.exe")
+            .args([
+                "add",
+                r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers",
+                "/v",
+                &exe_str,
+                "/t",
+                "REG_SZ",
+                "/d",
+                "~ RUNASADMIN",
+                "/f",
+            ])
+            .status()
+    } else {
+        hidden_cmd("reg.exe")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers",
+                "/v",
+                &exe_str,
+                "/f",
+            ])
+            .status()
+    };
+    status.map(|s| s.success()).unwrap_or(false)
+}
+
+/// Cached & completely silent Windows light-theme check (CREATE_NO_WINDOW + 3s cache — ZERO console flash! #3)
+pub fn is_windows_light_theme() -> bool {
+    static CACHE: OnceLock<Mutex<(bool, Instant)>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| {
+        let initial = query_windows_light_theme_silent();
+        Mutex::new((initial, Instant::now()))
+    });
+    if let Ok(mut guard) = lock.lock() {
+        if guard.1.elapsed() >= Duration::from_secs(3) {
+            guard.0 = query_windows_light_theme_silent();
+            guard.1 = Instant::now();
+        }
+        return guard.0;
+    }
+    false
+}
+
+fn query_windows_light_theme_silent() -> bool {
+    let out = hidden_cmd("reg.exe")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "/v",
+            "AppsUseLightTheme",
+        ])
+        .output();
+    out.map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("0x1"))
+        .unwrap_or(false)
+}
+
+/// Checks BOTH Windows Task Scheduler (works with Admin/UAC!) and HKCU Run key (#22)
+pub fn is_autostart_enabled() -> bool {
+    let task_ok = hidden_cmd("schtasks.exe")
+        .args(["/Query", "/TN", "YumeKey_AutoStart"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if task_ok {
+        return true;
+    }
+    let reg_ok = hidden_cmd("reg.exe")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "YumeKey",
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    reg_ok
+}
+
+/// Reliable autostart: uses elevated Task Scheduler (/RL HIGHEST) when admin so Windows never blocks
+/// startup with UAC, and falls back cleanly to HKCU\...\Run when non-admin (#22)
+pub fn set_autostart(enable: bool) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe_str = exe.display().to_string();
+    if enable {
+        let tr = format!("\"{}\" --autostart", exe_str);
+        if is_running_as_admin() {
+            // Remove HKCU Run to avoid double launch; create highest-privilege logon task
+            let _ = hidden_cmd("reg.exe")
+                .args([
+                    "delete",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "YumeKey",
+                    "/f",
+                ])
+                .status();
+            let ok = hidden_cmd("schtasks.exe")
+                .args([
+                    "/Create",
+                    "/TN",
+                    "YumeKey_AutoStart",
+                    "/TR",
+                    &tr,
+                    "/SC",
+                    "ONLOGON",
+                    "/RL",
+                    "HIGHEST",
+                    "/F",
+                ])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                return true;
+            }
+        }
+        hidden_cmd("reg.exe")
+            .args([
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "YumeKey",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &tr,
+                "/f",
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    } else {
+        let _ = hidden_cmd("schtasks.exe")
+            .args(["/Delete", "/TN", "YumeKey_AutoStart", "/F"])
+            .status();
+        let _ = hidden_cmd("reg.exe")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "YumeKey",
+                "/f",
+            ])
+            .status();
+        true
+    }
+}
+
+/// Smart Recording Optimizer (#17): collapses pure single-key Down(hold) + immediate Up(wait) into Tap!
+/// Preserves separate Down/Up whenever keys overlap (chords/combos).
+pub fn optimize_recorded_steps(raw: Vec<MacroStep>) -> Vec<MacroStep> {
+    let mut out: Vec<MacroStep> = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if i + 1 < raw.len() {
+            if let (
+                MacroAction::KeyTap {
+                    combo: c1,
+                    press_mode: PressMode::Down,
+                    hold_ms,
+                    ..
+                },
+                MacroAction::KeyTap {
+                    combo: c2,
+                    press_mode: PressMode::Up,
+                    release_ms,
+                    ..
+                },
+            ) = (&raw[i].action, &raw[i + 1].action)
+            {
+                if c1 == c2 {
+                    out.push(MacroStep::new(MacroAction::KeyTap {
+                        combo: c1.clone(),
+                        press_mode: PressMode::Tap,
+                        repeat_mode: TapRepeatMode::Count,
+                        count: 1,
+                        hold_ms: *hold_ms,
+                        release_ms: *release_ms,
+                    }));
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        out.push(raw[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Computes total execution duration (in ms) of one full cycle of `steps` (#27)
+pub fn compute_rule_duration_ms(steps: &[MacroStep]) -> u64 {
+    const CAP_MS: u64 = 600_001; // > 10 min cap
+    let mut total: u64 = 0;
+    let mut i = 0;
+    while i < steps.len() {
+        if !steps[i].enabled {
+            i += 1;
+            continue;
+        }
+        match &steps[i].action {
+            MacroAction::LoopStart { mode, value } => {
+                let end_idx = find_matching_loop_end(steps, i);
+                let body = &steps[i + 1..end_idx.min(steps.len())];
+                let loop_ms = match mode {
+                    LoopMode::Count => {
+                        let body_ms = compute_rule_duration_ms(body);
+                        body_ms.saturating_mul(*value)
+                    }
+                    LoopMode::DurationMs => *value,
+                };
+                total = total.saturating_add(loop_ms).min(CAP_MS);
+                i = end_idx + 1;
+                continue;
+            }
+            MacroAction::LoopEnd | MacroAction::Comment { .. } => {}
+            MacroAction::NamedTap {
+                press_mode,
+                repeat_mode,
+                count,
+                hold_ms,
+                release_ms,
+                ..
+            }
+            | MacroAction::KeyTap {
+                press_mode,
+                repeat_mode,
+                count,
+                hold_ms,
+                release_ms,
+                ..
+            } => {
+                let step_ms = match press_mode {
+                    PressMode::Tap => match repeat_mode {
+                        TapRepeatMode::Count => {
+                            hold_ms.saturating_add(*release_ms).saturating_mul((*count).max(1) as u64)
+                        }
+                        TapRepeatMode::DurationMs => (*count).max(1) as u64,
+                    },
+                    PressMode::Down => *hold_ms,
+                    PressMode::Up => *release_ms,
+                };
+                total = total.saturating_add(step_ms).min(CAP_MS);
+            }
+            MacroAction::Mouse {
+                kind,
+                count,
+                wait_ms,
+                ..
+            } => {
+                let n = (*count).max(1) as u64;
+                let ms = if kind.is_scroll() {
+                    wait_ms.saturating_mul(n.saturating_sub(1))
+                } else {
+                    wait_ms.saturating_mul(n)
+                };
+                total = total.saturating_add(ms).min(CAP_MS);
+            }
+            MacroAction::MouseClick { wait_ms, .. } => {
+                total = total.saturating_add(*wait_ms).min(CAP_MS);
+            }
+            MacroAction::MouseMoveAbs { delay_ms, .. } => {
+                total = total.saturating_add(*delay_ms).min(CAP_MS);
+            }
+            MacroAction::MouseScroll {
+                count, interval_ms, ..
+            } => {
+                let n = (*count).max(1) as u64;
+                total = total
+                    .saturating_add(interval_ms.saturating_mul(n.saturating_sub(1)))
+                    .min(CAP_MS);
+            }
+            MacroAction::Delay { ms } => {
+                total = total.saturating_add(*ms).min(CAP_MS);
+            }
+            MacroAction::KeyDown { .. }
+            | MacroAction::KeyUp { .. }
+            | MacroAction::MouseMoveRel { .. } => {}
+        }
+        i += 1;
+    }
+    total
+}
+
+pub fn format_duration_ms(ms: u64) -> String {
+    if ms > 600_000 {
+        ">10min".to_string()
+    } else if ms >= 60_000 {
+        format!("{:.1}m", ms as f64 / 60_000.0)
+    } else if ms >= 1_000 {
+        format!("{:.2}s", ms as f64 / 1_000.0)
+    } else {
+        format!("{}ms", ms)
+    }
+}
+
+// =========================================================================
+// Win32 Caret / Typing Detection (#18) & Window Coordinate Helpers (#10/#11)
+// =========================================================================
+
+/// Checks Windows IME input state (`ImmGetDefaultIMEWnd` + `WM_IME_CONTROL` `IMC_GETOPENSTATUS`)
+/// AND Win32 text caret (`GetGUIThreadInfo`) so macros pause when Windows IME is ready to type! (#10)
+fn is_windows_ime_or_typing_active() -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return false;
+        }
+        // 1. Check Windows IME open status (e.g., Chinese/Japanese/Korean input enabled)
+        let ime_wnd = ImmGetDefaultIMEWnd(hwnd);
+        if !ime_wnd.is_null() {
+            const IMC_GETOPENSTATUS: WPARAM = 0x0005;
+            let mut result: usize = 0;
+            let ok = SendMessageTimeoutW(
+                ime_wnd,
+                WM_IME_CONTROL,
+                IMC_GETOPENSTATUS,
+                0,
+                SMTO_ABORTIFHUNG,
+                30,
+                &mut result,
+            );
+            if ok != 0 && result != 0 {
+                return true;
+            }
+        }
+        // 2. Fallback: Check Win32 text caret
+        let mut pid: u32 = 0;
+        let tid = GetWindowThreadProcessId(hwnd, &mut pid);
+        if tid != 0 {
+            let mut info: GUITHREADINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            if GetGUIThreadInfo(tid, &mut info) != 0 && !info.hwndCaret.is_null() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn is_vk_win(vk: u32) -> bool {
+    vk == VK_LWIN as u32 || vk == VK_RWIN as u32
+}
+
+fn has_ctrl(down: &HashSet<u32>) -> bool {
+    down.contains(&(VK_CONTROL as u32))
+        || down.contains(&(VK_LCONTROL as u32))
+        || down.contains(&(VK_RCONTROL as u32))
+}
+
+fn has_shift(down: &HashSet<u32>) -> bool {
+    down.contains(&(VK_SHIFT as u32))
+        || down.contains(&(VK_LSHIFT as u32))
+        || down.contains(&(VK_RSHIFT as u32))
+}
+
+fn has_alt(down: &HashSet<u32>) -> bool {
+    down.contains(&(VK_MENU as u32))
+        || down.contains(&(VK_LMENU as u32))
+        || down.contains(&(VK_RMENU as u32))
+}
+
+fn is_async_down(vk: u32) -> bool {
+    unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+fn combo_is_held_in_set(combo: &KeyCombo, down: &HashSet<u32>) -> bool {
+    let main_ok = down.iter().any(|&vk| combo.key.matches_vk(vk));
+    if !main_ok {
+        return false;
+    }
+    let ctrl_ok = !combo.ctrl || has_ctrl(down);
+    let shift_ok = !combo.shift || has_shift(down);
+    let alt_ok = !combo.alt || has_alt(down);
+    ctrl_ok && shift_ok && alt_ok
+}
+
+fn window_info_from_hwnd(hwnd: HWND) -> (String, String) {
+    unsafe {
+        if hwnd.is_null() {
+            return (String::new(), String::new());
+        }
+        let mut title_buf = [0u16; 256];
+        let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        let title = if tlen > 0 {
+            String::from_utf16_lossy(&title_buf[..tlen as usize])
+        } else {
+            String::new()
+        };
+
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let mut proc_name = String::new();
+        if pid != 0 {
+            let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if !hproc.is_null() {
+                let mut path_buf = [0u16; 512];
+                let mut size = path_buf.len() as u32;
+                if QueryFullProcessImageNameW(hproc, 0, path_buf.as_mut_ptr(), &mut size) != 0 {
+                    let full = String::from_utf16_lossy(&path_buf[..size as usize]);
+                    if let Some(name) = std::path::Path::new(&full)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                    {
+                        proc_name = name.to_string();
+                    }
+                }
+                CloseHandle(hproc);
+            }
+        }
+        (proc_name, title)
+    }
+}
+
+pub fn get_foreground_info() -> (String, String) {
+    unsafe { window_info_from_hwnd(GetForegroundWindow()) }
+}
+
+pub fn get_cursor_pos() -> (i32, i32) {
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) != 0 {
+            (pt.x, pt.y)
+        } else {
+            (0, 0)
+        }
+    }
+}
+
+/// Returns (proc_name, title, client_x, client_y) for the top-level window at screen (x, y),
+/// ignoring YumeKey's own PID.
+pub fn window_and_client_at_point(x: i32, y: i32) -> (String, String, i32, i32) {
+    unsafe {
+        let hwnd = WindowFromPoint(POINT { x, y });
+        if hwnd.is_null() {
+            return (String::new(), String::new(), x, y);
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let target = if root.is_null() { hwnd } else { root };
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(target, &mut pid);
+        if pid == std::process::id() {
+            return (String::new(), String::new(), x, y);
+        }
+        let (proc_name, title) = window_info_from_hwnd(target);
+        let mut pt = POINT { x, y };
+        ScreenToClient(target, &mut pt);
+        (proc_name, title, pt.x, pt.y)
+    }
+}
+
+struct EnumSearch {
+    target_exe: String,
+    target_title: String,
+    found: HWND,
+}
+
+unsafe extern "system" fn enum_win_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    let search = &mut *(lparam as *mut EnumSearch);
+    let (proc_name, title) = window_info_from_hwnd(hwnd);
+    let exe_ok = !search.target_exe.is_empty()
+        && proc_name.eq_ignore_ascii_case(&search.target_exe);
+    let title_ok = !search.target_title.is_empty()
+        && title
+            .to_lowercase()
+            .contains(&search.target_title.to_lowercase());
+    if exe_ok || (search.target_exe.is_empty() && title_ok) {
+        search.found = hwnd;
+        return 0;
+    }
+    1
+}
+
+fn find_hwnd_for_target(target_exe: &str, target_title: &str) -> HWND {
+    let mut search = EnumSearch {
+        target_exe: target_exe.trim().to_string(),
+        target_title: target_title.trim().to_string(),
+        found: std::ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(Some(enum_win_cb), &mut search as *mut _ as LPARAM);
+    }
+    search.found
+}
+
+/// Sends a true background click (`PostMessageW`) to `hwnd` at window-relative `(client_x, client_y)`
+/// without moving the user's physical mouse cursor! (#10, #11)
+fn send_background_click(hwnd: HWND, cx: i32, cy: i32, button: MouseButton, double: bool) {
+    unsafe {
+        let lparam = (((cy as u32) & 0xFFFF) << 16 | ((cx as u32) & 0xFFFF)) as LPARAM;
+        let (down_msg, up_msg, wparam) = match button {
+            MouseButton::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, 0x0001 as WPARAM),
+            MouseButton::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, 0x0002 as WPARAM),
+            MouseButton::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, 0x0010 as WPARAM),
+        };
+        let count = if double { 2 } else { 1 };
+        for i in 0..count {
+            PostMessageW(hwnd, down_msg, wparam, lparam);
+            thread::sleep(Duration::from_millis(8));
+            PostMessageW(hwnd, up_msg, 0, lparam);
+            if i + 1 < count {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+fn scope_matches(scope: &ScopeMode, proc_name: &str, title: &str) -> bool {
+    match scope {
+        ScopeMode::Global => true,
+        ScopeMode::Process {
+            process_name,
+            window_title,
+        } => {
+            let p_filter = process_name.trim().to_lowercase();
+            let t_filter = window_title.trim().to_lowercase();
+            if p_filter.is_empty() && t_filter.is_empty() {
+                return true;
+            }
+            let p_ok = !p_filter.is_empty() && proc_name.to_lowercase().contains(&p_filter);
+            let t_ok = !t_filter.is_empty() && title.to_lowercase().contains(&t_filter);
+            p_ok || t_ok
+        }
+    }
+}
+
+fn process_capture_event(s: &mut EngineState, vk: u32, is_down: bool) {
+    let is_ctrl = vk == VK_CONTROL as u32 || vk == VK_LCONTROL as u32 || vk == VK_RCONTROL as u32;
+    let is_shift = vk == VK_SHIFT as u32 || vk == VK_LSHIFT as u32 || vk == VK_RSHIFT as u32;
+    let is_alt = vk == VK_MENU as u32 || vk == VK_LMENU as u32 || vk == VK_RMENU as u32;
+    if is_down {
+        s.capture_keys_down.insert(vk);
+        if is_ctrl {
+            s.capture_mods_ctrl = true;
+            s.capture_last_mod_vk = Some(vk);
+        } else if is_shift {
+            s.capture_mods_shift = true;
+            s.capture_last_mod_vk = Some(vk);
+        } else if is_alt {
+            s.capture_mods_alt = true;
+            s.capture_last_mod_vk = Some(vk);
+        } else {
+            s.capture_main_vk = Some(vk);
+        }
+    } else {
+        s.capture_keys_down.remove(&vk);
+        let has_something = s.capture_main_vk.is_some() || s.capture_last_mod_vk.is_some();
+        if s.capture_keys_down.is_empty() && has_something {
+            let combo = if let Some(main_vk) = s.capture_main_vk {
+                KeyCombo {
+                    ctrl: s.capture_mods_ctrl,
+                    shift: s.capture_mods_shift,
+                    alt: s.capture_mods_alt,
+                    key: KeyCode::from_vk(main_vk),
+                }
+            } else if let Some(mod_vk) = s.capture_last_mod_vk {
+                // Preserves exact Left/Right modifier (LCtrl/RCtrl/LAlt/RAlt/LShift/RShift #10)
+                KeyCombo::single(KeyCode::from_vk(mod_vk))
+            } else {
+                KeyCombo::single(KeyCode::from_vk(vk))
+            };
+            s.captured_combo = Some(combo);
+            s.capturing_key = false;
+            s.reset_capture_buffers();
+        }
+    }
+}
+
+/// Priority-ordered global profile switch hotkeys (#24, #25):
+/// Same combo can map to multiple profiles; cycles in strict priority order (1 -> 2 -> ... -> 1).
+fn check_profile_switch_hotkeys(
+    s: &mut EngineState,
+    vk: u32,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+) -> bool {
+    let matches: Vec<String> = s
+        .profile_hotkeys
+        .iter()
+        .filter(|ph| ph.combo.matches(vk, ctrl, shift, alt))
+        .map(|ph| ph.profile_file.clone())
+        .collect();
+    if matches.is_empty() {
+        return false;
+    }
+    let next_file = if let Some(pos) = matches.iter().position(|f| *f == s.active_profile_file) {
+        matches[(pos + 1) % matches.len()].clone()
+    } else {
+        matches[0].clone()
+    };
+    s.pending_profile_switch = Some(next_file.clone());
+    s.last_event = format!("切換設定檔 → {}", next_file);
+    true
+}
+
+/// Fold timing gap directly into the preceding step's wait field instead of adding separate Delay rows (#13)
+fn fold_record_gap(s: &mut EngineState, gap: u64) {
+    if gap < 5 {
+        return;
+    }
+    if let Some(last) = s.record_buffer.last_mut() {
+        match &mut last.action {
+            MacroAction::KeyTap {
+                press_mode,
+                hold_ms,
+                release_ms,
+                ..
+            }
+            | MacroAction::NamedTap {
+                press_mode,
+                hold_ms,
+                release_ms,
+                ..
+            } => {
+                match press_mode {
+                    PressMode::Down => *hold_ms += gap,
+                    PressMode::Up | PressMode::Tap => *release_ms += gap,
+                }
+                return;
+            }
+            MacroAction::Mouse { wait_ms, .. } | MacroAction::MouseClick { wait_ms, .. } => {
+                *wait_ms += gap;
+                return;
+            }
+            _ => {}
+        }
+    }
+    s.record_buffer.push(MacroStep::new(MacroAction::Delay { ms: gap }));
+}
+
+/// Records exact Key Down AND Key Up events with timing folded into each step (filters stray startup edges #8)
+fn record_key_edge(s: &mut EngineState, vk: u32, is_down: bool) {
+    if !s.record_keyboard {
+        return;
+    }
+    let now = Instant::now();
+    // 120ms startup grace window prevents clicking Record / releasing F9 or Space from leaking into step 1 (#8)
+    if let Some(started) = s.record_started_at {
+        if now.duration_since(started) < Duration::from_millis(120) {
+            return;
+        }
+    }
+    if is_down {
+        s.record_down_keys.insert(vk);
+    } else if !s.record_down_keys.remove(&vk) {
+        // Ignore orphan KeyUp for keys pressed before recording began (#8)
+        return;
+    }
+    if let Some(prev) = s.record_last_edge_at.get(&(vk, is_down)) {
+        if now.duration_since(*prev) < Duration::from_millis(35) {
+            return;
+        }
+    }
+    s.record_last_edge_at.insert((vk, is_down), now);
+
+    if let Some(prev) = s.record_last_time {
+        let gap = now.duration_since(prev).as_millis() as u64;
+        fold_record_gap(s, gap);
+    }
+    s.record_last_time = Some(now);
+    s.record_buffer.push(MacroStep::new(MacroAction::KeyTap {
+        combo: KeyCombo::single(KeyCode::from_vk(vk)),
+        press_mode: if is_down { PressMode::Down } else { PressMode::Up },
+        repeat_mode: TapRepeatMode::Count,
+        count: 1,
+        hold_ms: 0,
+        release_ms: 0,
+    }));
+}
+
+fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
+    // Global Profile Switch Hotkeys (#24, #25)
+    check_profile_switch_hotkeys(s, vk, ctrl, shift, alt);
+
+    // Record hotkey (only active when both recorder_enabled and record_hotkey_enabled are ON)
+    if s.recorder_enabled
+        && s.profile.record_hotkey_enabled
+        && s.profile.record_hotkey.matches(vk, ctrl, shift, alt)
+    {
+        if s.recording {
+            s.recording = false;
+            s.record_last_time = None;
+            s.record_started_at = None;
+            s.record_down_keys.clear();
+            crate::osd::show("停止錄影", (72, 214, 152));
+            if !s.record_buffer.is_empty() {
+                let raw = std::mem::take(&mut s.record_buffer);
+                let steps = optimize_recorded_steps(raw);
+                s.last_event = format!("已錄製 {} 步驟", steps.len());
+                s.completed_recording = Some(steps);
+            }
+        } else {
+            s.recording = true;
+            s.record_buffer.clear();
+            s.record_last_time = None;
+            s.record_started_at = Some(Instant::now());
+            s.record_down_keys.clear();
+            s.record_last_edge_at.clear();
+            s.last_event = "錄製中...".into();
+            crate::osd::show("開始錄影", (235, 96, 112));
+        }
+        return true;
+    }
+
+    // Operation Recorder (#1: exact Down edge)
+    if s.recording {
+        record_key_edge(s, vk, true);
+    }
+
+    // Master hotkeys (respects master_hotkey_enabled toggle)
+    if s.profile.master_hotkey_enabled {
+        match s.profile.master_hotkey_mode {
+            MasterHotkeyMode::Toggle => {
+                if s.profile.toggle_hotkey.matches(vk, ctrl, shift, alt) {
+                    s.master_enabled = !s.master_enabled;
+                    if !s.master_enabled {
+                        s.paused = false;
+                        s.reset_runtime_keys();
+                    }
+                    s.last_event = if s.master_enabled { "已開啟".into() } else { "已關閉".into() };
+                    if s.master_enabled {
+                        crate::osd::show("巨集已開啟", (72, 214, 152));
+                    } else {
+                        crate::osd::show("巨集已關閉", (235, 96, 112));
+                    }
+                }
+            }
+            MasterHotkeyMode::SeparateOnOff => {
+                if s.profile.enable_hotkey.matches(vk, ctrl, shift, alt) {
+                    s.master_enabled = true;
+                    s.paused = false;
+                    s.last_event = "已開啟".into();
+                    crate::osd::show("巨集已開啟", (72, 214, 152));
+                } else if s.profile.disable_hotkey.matches(vk, ctrl, shift, alt) {
+                    s.master_enabled = false;
+                    s.paused = false;
+                    s.reset_runtime_keys();
+                    s.last_event = "已關閉".into();
+                    crate::osd::show("巨集已關閉", (235, 96, 112));
+                }
+            }
+        }
+    }
+
+    if s.profile.pause_hotkey_enabled && s.profile.pause_hotkey.matches(vk, ctrl, shift, alt) {
+        s.paused = !s.paused;
+        s.last_event = if s.paused { "已暫停".into() } else { "已恢復".into() };
+        if s.paused {
+            crate::osd::show("巨集已暫停", (240, 184, 72));
+        } else {
+            crate::osd::show("巨集已恢復", (72, 214, 152));
+        }
+    }
+
+    if s.clicker.hotkey.matches(vk, ctrl, shift, alt) {
+        s.clicker_running = !s.clicker_running;
+        if s.clicker_running {
+            s.clicker_count = 0;
+            crate::osd::show("滑鼠連點已開啟", (72, 214, 152));
+        } else {
+            crate::osd::show("滑鼠連點已關閉", (235, 96, 112));
+        }
+        s.last_event = if s.clicker_running { "連點開啟".into() } else { "連點關閉".into() };
+    }
+
+    // Optional Enter chat toggle (in addition to automatic Win32 Caret detection #18)
+    if s.profile.typing_guard_enabled && s.master_enabled && s.target_matched && !s.caret_typing {
+        if vk == VK_RETURN as u32 {
+            s.typing_active = !s.typing_active;
+        } else if vk == VK_ESCAPE as u32 && s.typing_active {
+            s.typing_active = false;
+        }
+    }
+
+    // Rule triggers (Toggle & Once)
+    if s.master_enabled && !s.paused && !s.is_typing_now() && s.target_matched {
+        let rules = s.profile.rules.clone();
+        for rule in rules {
+            if !rule.enabled {
+                continue;
+            }
+            if rule.trigger.matches(vk, ctrl, shift, alt) {
+                match rule.trigger_mode {
+                    TriggerMode::Toggle => {
+                        let entry = s.toggle_active.entry(rule.id.clone()).or_insert(false);
+                        *entry = !*entry;
+                    }
+                    TriggerMode::Once => {
+                        s.once_queue.push(rule.id.clone());
+                    }
+                    TriggerMode::Hold => {}
+                }
+            }
+        }
+    }
+
+    false
+}
+
+fn run_key_poller_loop(state_arc: Arc<Mutex<EngineState>>) {
+    let mut prev_down: HashSet<u32> = HashSet::new();
+    let mut scan_vks: Vec<u32> = Vec::with_capacity(140);
+    scan_vks.extend([
+        VK_BACK as u32, VK_TAB as u32, VK_RETURN as u32,
+        VK_LSHIFT as u32, VK_RSHIFT as u32,
+        VK_LCONTROL as u32, VK_RCONTROL as u32,
+        VK_LMENU as u32, VK_RMENU as u32,
+        VK_PAUSE as u32, VK_CAPITAL as u32, VK_ESCAPE as u32, VK_SPACE as u32,
+        VK_PRIOR as u32, VK_NEXT as u32, VK_END as u32, VK_HOME as u32, VK_LEFT as u32,
+        VK_UP as u32, VK_RIGHT as u32, VK_DOWN as u32, VK_INSERT as u32, VK_DELETE as u32,
+        VK_LWIN as u32, VK_RWIN as u32, VK_APPS as u32, VK_SNAPSHOT as u32,
+    ]);
+    for vk in 0x30u32..=0x39 {
+        scan_vks.push(vk);
+    }
+    for vk in 0x41u32..=0x5A {
+        scan_vks.push(vk);
+    }
+    for vk in (VK_NUMPAD0 as u32)..=(VK_F24 as u32) {
+        scan_vks.push(vk);
+    }
+    scan_vks.extend([0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE]);
+
+    loop {
+        let mut cur_down: HashSet<u32> = HashSet::new();
+        for &vk in &scan_vks {
+            if is_async_down(vk) {
+                cur_down.insert(vk);
+            }
+        }
+
+        let pressed: Vec<u32> = cur_down.difference(&prev_down).copied().collect();
+        let released: Vec<u32> = prev_down.difference(&cur_down).copied().collect();
+
+        if !pressed.is_empty() || !released.is_empty() {
+            if let Ok(mut s) = state_arc.lock() {
+                s.polled_down = cur_down.clone();
+                let ctrl = has_ctrl(&cur_down);
+                let shift = has_shift(&cur_down);
+                let alt = has_alt(&cur_down);
+
+                // Always record BOTH key down AND key up via GetAsyncKeyState (#1!)
+                if s.recording && !s.capturing_key {
+                    for vk in &pressed {
+                        if !s.profile.record_hotkey.matches(*vk, ctrl, shift, alt) {
+                            record_key_edge(&mut s, *vk, true);
+                        }
+                    }
+                    for vk in &released {
+                        if !s.profile.record_hotkey.matches(*vk, ctrl, shift, alt) {
+                            record_key_edge(&mut s, *vk, false);
+                        }
+                    }
+                }
+
+                let hook_alive_recently = s
+                    .last_kb_hook_at
+                    .map(|t| t.elapsed() < Duration::from_millis(250))
+                    .unwrap_or(false);
+
+                if !hook_alive_recently {
+                    if s.capturing_key {
+                        for vk in &pressed {
+                            process_capture_event(&mut s, *vk, true);
+                        }
+                        for vk in &released {
+                            process_capture_event(&mut s, *vk, false);
+                        }
+                    } else {
+                        for vk in &pressed {
+                            handle_key_press_edge(&mut s, *vk, ctrl, shift, alt);
+                        }
+                    }
+                }
+            }
+        }
+
+        prev_down = cur_down;
+        thread::sleep(Duration::from_millis(3));
+    }
+}
+
+unsafe fn run_hook_loop() {
+    let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), std::ptr::null_mut(), 0);
+    let ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), std::ptr::null_mut(), 0);
+    KB_HOOK_OK.store(!kb_hook.is_null(), Ordering::Relaxed);
+
+    let mut msg: MSG = std::mem::zeroed();
+    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if !kb_hook.is_null() {
+        UnhookWindowsHookEx(kb_hook);
+    }
+    if !ms_hook.is_null() {
+        UnhookWindowsHookEx(ms_hook);
+    }
+}
+
+unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && lparam != 0 {
+        let kbd = &*(lparam as *const KBDLLHOOKSTRUCT);
+        if kbd.dwExtraInfo == INJECTED_MAGIC {
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
+
+        KB_HOOK_EVENTS.fetch_add(1, Ordering::Relaxed);
+
+        let is_down = wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN;
+        let is_up = wparam as u32 == WM_KEYUP || wparam as u32 == WM_SYSKEYUP;
+        // Preserve exact Left/Right VK codes (LCtrl/RCtrl/LAlt/RAlt/LShift/RShift/LWin/RWin/Apps #10)
+        let vk = kbd.vkCode;
+        let alt_flag = (kbd.flags & LLKHF_ALTDOWN) != 0;
+
+        if let Some(state_arc) = GLOBAL_STATE.get() {
+            if let Ok(mut s) = state_arc.lock() {
+                s.last_kb_hook_at = Some(Instant::now());
+
+                // Capture mode swallows ALL keys including Alt+Space so Windows menus never pop up (#12!)
+                if s.capturing_key {
+                    if is_down {
+                        process_capture_event(&mut s, vk, true);
+                    } else if is_up {
+                        process_capture_event(&mut s, vk, false);
+                    }
+                    return 1;
+                }
+
+                let was_down = s.physical_down.contains(&vk);
+                if is_down {
+                    s.physical_down.insert(vk);
+                } else if is_up {
+                    s.physical_down.remove(&vk);
+                }
+
+                if is_vk_win(kbd.vkCode) {
+                    if is_down && !was_down {
+                        s.win_down = true;
+                        s.win_used_as_combo = false;
+                    } else if is_up {
+                        s.win_down = false;
+                    }
+                } else if s.win_down && is_down {
+                    s.win_used_as_combo = true;
+                }
+
+                let ctrl = has_ctrl(&s.physical_down);
+                let shift = has_shift(&s.physical_down);
+                let alt = alt_flag || has_alt(&s.physical_down) || is_async_down(VK_MENU as u32);
+
+                // Release bypass_until_mod_up only when physical Alt & Ctrl are actually released (#8!)
+                if s.bypass_until_mod_up && is_up && !alt && !ctrl {
+                    s.bypass_until_mod_up = false;
+                }
+
+                // 3-State Shortcut Guard: strictly disabled whenever Master Switch is OFF, paused, or typing!
+                if s.is_guard_active() {
+                    let g = s.profile.game_guard.clone();
+
+                    if is_vk_win(kbd.vkCode) {
+                        match g.win_key {
+                            GuardMode::Block => {
+                                if !g.allow_win_combos {
+                                    if is_down {
+                                        s.last_event = "已攔截 Win 鍵".into();
+                                    }
+                                    return 1;
+                                } else if is_up && !s.win_used_as_combo {
+                                    send_vk_tap_dummy();
+                                    s.last_event = "已攔截 Win 選單".into();
+                                }
+                            }
+                            GuardMode::Allow => {
+                                s.bypass_until_mod_up = is_down;
+                            }
+                            GuardMode::Default => {}
+                        }
+                    }
+
+                    if kbd.vkCode == VK_TAB as u32 && alt {
+                        match g.alt_tab {
+                            GuardMode::Block => {
+                                if is_down {
+                                    s.last_event = "已攔截 Alt+Tab".into();
+                                }
+                                return 1;
+                            }
+                            GuardMode::Allow => {
+                                // Keep macros bypassed while Alt remains held so Alt + Tab -> Tab -> Tab works! (#8)
+                                s.bypass_until_mod_up = true;
+                                s.last_event = "保留系統 Alt+Tab".into();
+                                return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+                            }
+                            GuardMode::Default => {}
+                        }
+                    }
+
+                    if kbd.vkCode == VK_ESCAPE as u32 && (alt || ctrl) {
+                        match g.alt_esc {
+                            GuardMode::Block => {
+                                if is_down {
+                                    s.last_event = "已攔截 Alt/Ctrl+Esc".into();
+                                }
+                                return 1;
+                            }
+                            GuardMode::Allow => {
+                                s.bypass_until_mod_up = true;
+                                return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+                            }
+                            GuardMode::Default => {}
+                        }
+                    }
+                }
+
+                // Suppress native CapsLock toggle OR Win Start Menu when used as an active macro trigger (#11, #21)
+                let swallow_special = s.master_enabled
+                    && !s.paused
+                    && !s.is_typing_now()
+                    && s.target_matched
+                    && ((vk == VK_CAPITAL as u32
+                        && s.profile
+                            .rules
+                            .iter()
+                            .any(|r| r.enabled && r.trigger.key == KeyCode::CapsLock))
+                        || (is_vk_win(vk)
+                            && s.profile
+                                .rules
+                                .iter()
+                                .any(|r| r.enabled && r.trigger.key.matches_vk(vk))));
+
+                if is_down && !was_down {
+                    if handle_key_press_edge(&mut s, vk, ctrl, shift, alt) || swallow_special {
+                        return 1;
+                    }
+                } else if is_up && s.recording {
+                    if !s.profile.record_hotkey.matches(vk, ctrl, shift, alt) {
+                        record_key_edge(&mut s, vk, false);
+                    }
+                    if swallow_special {
+                        return 1;
+                    }
+                } else if swallow_special {
+                    return 1;
+                }
+            }
+        }
+    }
+
+    CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+}
+
+unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && lparam != 0 {
+        let wp = wparam as u32;
+        if wp == WM_MOUSEMOVE {
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
+
+        let ms = &*(lparam as *const MSLLHOOKSTRUCT);
+        if ms.dwExtraInfo == INJECTED_MAGIC {
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
+
+        // Direct Mouse Wheel capture (Vertical Up/Down & Horizontal Left/Right!)
+        if wp == WM_MOUSEWHEEL || wp == WM_MOUSEHWHEEL {
+            if let Some(state_arc) = GLOBAL_STATE.get() {
+                if let Ok(mut s) = state_arc.lock() {
+                    if s.capturing_key {
+                        let delta = ((ms.mouseData >> 16) as u16) as i16;
+                        if delta != 0 {
+                            let key = if wp == WM_MOUSEWHEEL {
+                                if delta > 0 { KeyCode::ScrollUp } else { KeyCode::ScrollDown }
+                            } else if delta > 0 {
+                                KeyCode::ScrollRight
+                            } else {
+                                KeyCode::ScrollLeft
+                            };
+                            s.captured_combo = Some(KeyCombo::single(key));
+                            s.capturing_key = false;
+                            s.reset_capture_buffers();
+                            return 1;
+                        }
+                    }
+                }
+            }
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
+
+        let (vk_opt, is_down) = match wp {
+            WM_LBUTTONDOWN => (Some(VK_LBUTTON as u32), true),
+            WM_LBUTTONUP => (Some(VK_LBUTTON as u32), false),
+            WM_RBUTTONDOWN => (Some(VK_RBUTTON as u32), true),
+            WM_RBUTTONUP => (Some(VK_RBUTTON as u32), false),
+            WM_MBUTTONDOWN => (Some(VK_MBUTTON as u32), true),
+            WM_MBUTTONUP => (Some(VK_MBUTTON as u32), false),
+            WM_XBUTTONDOWN => {
+                let btn = (ms.mouseData >> 16) as u16;
+                let vk = if btn == XBUTTON1 { VK_XBUTTON1 as u32 } else { VK_XBUTTON2 as u32 };
+                (Some(vk), true)
+            }
+            WM_XBUTTONUP => {
+                let btn = (ms.mouseData >> 16) as u16;
+                let vk = if btn == XBUTTON1 { VK_XBUTTON1 as u32 } else { VK_XBUTTON2 as u32 };
+                (Some(vk), false)
+            }
+            _ => (None, false),
+        };
+
+        if let Some(vk) = vk_opt {
+            if let Some(state_arc) = GLOBAL_STATE.get() {
+                if let Ok(mut s) = state_arc.lock() {
+                    let was_down = s.physical_down.contains(&vk);
+                    if is_down {
+                        s.physical_down.insert(vk);
+                    } else {
+                        s.physical_down.remove(&vk);
+                    }
+
+                    // Allow capturing Left Mouse Button after 180ms grace period (#6!)
+                    if s.capturing_key && is_down {
+                        let past_grace = s
+                            .capture_started_at
+                            .map(|t| t.elapsed() >= Duration::from_millis(180))
+                            .unwrap_or(true);
+                        if vk != VK_LBUTTON as u32 || past_grace {
+                            s.captured_combo = Some(KeyCombo {
+                                ctrl: is_async_down(VK_CONTROL as u32),
+                                shift: is_async_down(VK_SHIFT as u32),
+                                alt: is_async_down(VK_MENU as u32),
+                                key: KeyCode::from_vk(vk),
+                            });
+                            s.capturing_key = false;
+                            s.reset_capture_buffers();
+                            return 1;
+                        }
+                    }
+
+                    // Record mouse clicks and/or coordinates when enabled in settings (#7, #13, #29)
+                    if is_down && !was_down && s.recording && (s.record_mouse_click || s.record_mouse_pos) {
+                        let kind_opt = match vk {
+                            x if x == VK_RBUTTON as u32 => Some(MouseActionKind::Right),
+                            x if x == VK_MBUTTON as u32 => Some(MouseActionKind::Middle),
+                            x if x == VK_LBUTTON as u32 => Some(MouseActionKind::Left),
+                            _ => None,
+                        };
+                        if let Some(kind) = kind_opt {
+                            let now = Instant::now();
+                            if let Some(prev) = s.record_last_time {
+                                let gap = now.duration_since(prev).as_millis() as u64;
+                                fold_record_gap(&mut s, gap);
+                            }
+                            s.record_last_time = Some(now);
+                            if s.record_mouse_pos {
+                                let (mx, my) = get_cursor_pos();
+                                let (proc_name, _, cx, cy) = window_and_client_at_point(mx, my);
+                                s.record_buffer.push(MacroStep::new(MacroAction::MouseMoveAbs {
+                                    x: mx,
+                                    y: my,
+                                    client_x: cx,
+                                    client_y: cy,
+                                    use_window_coord: false,
+                                    delay_ms: 0,
+                                    target_exe: proc_name,
+                                }));
+                            }
+                            if s.record_mouse_click {
+                                s.record_buffer.push(MacroStep::new(MacroAction::Mouse {
+                                    kind,
+                                    press_mode: PressMode::Tap,
+                                    count: 1,
+                                    wait_ms: 0,
+                                }));
+                            }
+                        }
+                    }
+
+                    if is_down
+                        && !was_down
+                        && s.master_enabled
+                        && !s.paused
+                        && !s.is_typing_now()
+                        && s.target_matched
+                    {
+                        let rules = s.profile.rules.clone();
+                        for rule in rules {
+                            if !rule.enabled {
+                                continue;
+                            }
+                            if rule.trigger.key.to_vk() == vk {
+                                match rule.trigger_mode {
+                                    TriggerMode::Toggle => {
+                                        let entry = s.toggle_active.entry(rule.id.clone()).or_insert(false);
+                                        *entry = !*entry;
+                                    }
+                                    TriggerMode::Once => {
+                                        s.once_queue.push(rule.id.clone());
+                                    }
+                                    TriggerMode::Hold => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+}
+
+fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
+    let mut last_fire: HashMap<String, Instant> = HashMap::new();
+    let mut last_win_check = Instant::now() - Duration::from_secs(1);
+    let mut prev_matched = true;
+
+    loop {
+        let check_win = last_win_check.elapsed() >= Duration::from_millis(80);
+        let (proc_name, title, caret_now) = if check_win {
+            last_win_check = Instant::now();
+            let (p, t) = get_foreground_info();
+            (p, t, is_windows_ime_or_typing_active())
+        } else {
+            (String::new(), String::new(), false)
+        };
+
+        let mut actions_to_run: Vec<(Vec<MacroStep>, Vec<KeyBinding>, bool)> = Vec::new();
+        let mut min_wait_ms: u64 = 5;
+
+        if let Ok(mut s) = state_arc.lock() {
+            if check_win {
+                s.active_window_proc = proc_name;
+                s.active_window_title = title;
+                s.caret_typing = caret_now;
+                let matched = scope_matches(
+                    &s.profile.scope,
+                    &s.active_window_proc,
+                    &s.active_window_title,
+                );
+                if matched != prev_matched {
+                    s.reset_runtime_keys();
+                    last_fire.clear();
+                    prev_matched = matched;
+                }
+                s.target_matched = matched;
+            }
+
+            let bypassed = s.bypass_until_mod_up;
+
+            if s.master_enabled && !s.paused && !s.is_typing_now() && !bypassed && s.target_matched
+            {
+                // Hardware ScanCode is always enabled (#9)
+                let use_scancode = true;
+                let bindings = s.profile.key_bindings.clone();
+
+                let once_ids: Vec<String> = s.once_queue.drain(..).collect();
+                for id in once_ids {
+                    if let Some(rule) = s.profile.rules.iter().find(|r| r.id == id && r.enabled) {
+                        actions_to_run.push((rule.steps.clone(), bindings.clone(), use_scancode));
+                    }
+                }
+
+                let hook_alive = KB_HOOK_EVENTS.load(Ordering::Relaxed) > 0;
+                let active_down = if hook_alive {
+                    &s.physical_down
+                } else {
+                    &s.polled_down
+                };
+
+                let now = Instant::now();
+                for rule in &s.profile.rules {
+                    if !rule.enabled {
+                        continue;
+                    }
+                    let should_fire = match rule.trigger_mode {
+                        TriggerMode::Hold => combo_is_held_in_set(&rule.trigger, active_down),
+                        TriggerMode::Toggle => {
+                            s.toggle_active.get(&rule.id).copied().unwrap_or(false)
+                        }
+                        TriggerMode::Once => false,
+                    };
+
+                    if should_fire {
+                        let interval_ms = rule.interval.sample_ms();
+                        min_wait_ms = min_wait_ms.min(interval_ms);
+                        let ready = match last_fire.get(&rule.id) {
+                            Some(prev) => {
+                                now.duration_since(*prev) >= Duration::from_millis(interval_ms)
+                            }
+                            None => true,
+                        };
+                        if ready {
+                            last_fire.insert(rule.id.clone(), now);
+                            actions_to_run.push((
+                                rule.steps.clone(),
+                                bindings.clone(),
+                                use_scancode,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (steps, bindings, use_scancode) in actions_to_run {
+            execute_steps(&steps, &bindings, use_scancode, &state_arc);
+        }
+
+        if min_wait_ms <= 1 {
+            thread::yield_now();
+        } else {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Auto-clicker loop with optional Background Click (`PostMessageW`) & window-relative coords (#10, #11)
+fn run_clicker_loop(state_arc: Arc<Mutex<EngineState>>) {
+    let mut point_idx: usize = 0;
+
+    loop {
+        let cfg = if let Ok(s) = state_arc.lock() {
+            if s.clicker_running {
+                Some(s.clicker.clone())
+            } else {
+                point_idx = 0;
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(c) = cfg {
+            let active_points: Vec<_> = c.points.iter().filter(|p| p.enabled).cloned().collect();
+
+            let delay_ms = if active_points.is_empty() {
+                send_mouse_click(c.button, c.double_click);
+                TOTAL_ACTIONS.fetch_add(1, Ordering::Relaxed);
+                c.default_delay_ms
+            } else {
+                let pt = &active_points[point_idx % active_points.len()];
+                // Always background click (`PostMessageW`) without moving user's cursor! (#14)
+                if pt.use_window_coord && (!pt.target_exe.is_empty() || !pt.target_title.is_empty()) {
+                    let hwnd = find_hwnd_for_target(&pt.target_exe, &pt.target_title);
+                    if !hwnd.is_null() {
+                        send_background_click(hwnd, pt.client_x, pt.client_y, pt.button, pt.double_click);
+                    }
+                } else {
+                    unsafe {
+                        let hwnd = WindowFromPoint(POINT { x: pt.x, y: pt.y });
+                        if !hwnd.is_null() {
+                            let mut cpt = POINT { x: pt.x, y: pt.y };
+                            ScreenToClient(hwnd, &mut cpt);
+                            send_background_click(hwnd, cpt.x, cpt.y, pt.button, pt.double_click);
+                        }
+                    }
+                }
+                TOTAL_ACTIONS.fetch_add(1, Ordering::Relaxed);
+                point_idx = (point_idx + 1) % active_points.len();
+                pt.delay_ms
+            };
+
+            if let Ok(mut s) = state_arc.lock() {
+                s.clicker_count += 1;
+            }
+
+            if delay_ms <= 1 {
+                thread::yield_now();
+            } else {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+        } else {
+            thread::sleep(Duration::from_millis(12));
+        }
+    }
+}
+
+fn should_continue_loop(state_arc: &Arc<Mutex<EngineState>>) -> bool {
+    if let Ok(s) = state_arc.lock() {
+        s.master_enabled && !s.paused && !s.is_typing_now()
+    } else {
+        false
+    }
+}
+
+fn find_matching_loop_end(steps: &[MacroStep], start_idx: usize) -> usize {
+    let mut depth = 0usize;
+    for (i, st) in steps.iter().enumerate().skip(start_idx) {
+        if !st.enabled {
+            continue;
+        }
+        match st.action {
+            MacroAction::LoopStart { .. } => depth += 1,
+            MacroAction::LoopEnd => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+    }
+    steps.len()
+}
+
+fn execute_steps(
+    steps: &[MacroStep],
+    bindings: &[KeyBinding],
+    use_scancode: bool,
+    state_arc: &Arc<Mutex<EngineState>>,
+) {
+    let mut i = 0;
+    while i < steps.len() {
+        if !steps[i].enabled {
+            i += 1;
+            continue;
+        }
+        match &steps[i].action {
+            MacroAction::LoopStart { mode, value } => {
+                let end_idx = find_matching_loop_end(steps, i);
+                let body = &steps[i + 1..end_idx.min(steps.len())];
+                match mode {
+                    LoopMode::Count => {
+                        for _ in 0..(*value) {
+                            if !should_continue_loop(state_arc) {
+                                break;
+                            }
+                            execute_steps(body, bindings, use_scancode, state_arc);
+                        }
+                    }
+                    LoopMode::DurationMs => {
+                        let start = Instant::now();
+                        while start.elapsed() < Duration::from_millis(*value)
+                            && should_continue_loop(state_arc)
+                        {
+                            execute_steps(body, bindings, use_scancode, state_arc);
+                        }
+                    }
+                }
+                i = end_idx + 1;
+                continue;
+            }
+            MacroAction::LoopEnd | MacroAction::Comment { .. } => {}
+            MacroAction::NamedTap {
+                action_name,
+                press_mode,
+                repeat_mode,
+                count,
+                hold_ms,
+                release_ms,
+            } => {
+                if let Some(binding) = bindings.iter().find(|b| b.name == *action_name) {
+                    let n = (*count).max(1);
+                    match press_mode {
+                        PressMode::Tap => match repeat_mode {
+                            TapRepeatMode::Count => {
+                                for _ in 0..n {
+                                    if !should_continue_loop(state_arc) {
+                                        break;
+                                    }
+                                    send_combo_tap(&binding.combo, *hold_ms, use_scancode);
+                                    if *release_ms > 0 {
+                                        thread::sleep(Duration::from_millis(*release_ms));
+                                    }
+                                }
+                            }
+                            TapRepeatMode::DurationMs => {
+                                let start = Instant::now();
+                                while start.elapsed() < Duration::from_millis(n as u64)
+                                    && should_continue_loop(state_arc)
+                                {
+                                    send_combo_tap(&binding.combo, *hold_ms, use_scancode);
+                                    if *release_ms > 0 {
+                                        thread::sleep(Duration::from_millis(*release_ms));
+                                    }
+                                }
+                            }
+                        },
+                        PressMode::Down => {
+                            send_combo_edge(&binding.combo, true, use_scancode);
+                            if *hold_ms > 0 {
+                                thread::sleep(Duration::from_millis(*hold_ms));
+                            }
+                        }
+                        PressMode::Up => {
+                            send_combo_edge(&binding.combo, false, use_scancode);
+                            if *release_ms > 0 {
+                                thread::sleep(Duration::from_millis(*release_ms));
+                            }
+                        }
+                    }
+                    TOTAL_ACTIONS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            MacroAction::KeyTap {
+                combo,
+                press_mode,
+                repeat_mode,
+                count,
+                hold_ms,
+                release_ms,
+            } => {
+                let n = (*count).max(1);
+                if combo.key.is_scroll() {
+                    for c in 0..n {
+                        match combo.key {
+                            KeyCode::ScrollUp => send_mouse_scroll(1),
+                            KeyCode::ScrollDown => send_mouse_scroll(-1),
+                            KeyCode::ScrollRight => send_mouse_hscroll(1),
+                            KeyCode::ScrollLeft => send_mouse_hscroll(-1),
+                            _ => {}
+                        }
+                        if *release_ms > 0 && c + 1 < n {
+                            thread::sleep(Duration::from_millis(*release_ms));
+                        }
+                    }
+                } else {
+                    match press_mode {
+                        PressMode::Tap => match repeat_mode {
+                            TapRepeatMode::Count => {
+                                for _ in 0..n {
+                                    if !should_continue_loop(state_arc) {
+                                        break;
+                                    }
+                                    send_combo_tap(combo, *hold_ms, use_scancode);
+                                    if *release_ms > 0 {
+                                        thread::sleep(Duration::from_millis(*release_ms));
+                                    }
+                                }
+                            }
+                            TapRepeatMode::DurationMs => {
+                                let start = Instant::now();
+                                while start.elapsed() < Duration::from_millis(n as u64)
+                                    && should_continue_loop(state_arc)
+                                {
+                                    send_combo_tap(combo, *hold_ms, use_scancode);
+                                    if *release_ms > 0 {
+                                        thread::sleep(Duration::from_millis(*release_ms));
+                                    }
+                                }
+                            }
+                        },
+                        PressMode::Down => {
+                            send_combo_edge(combo, true, use_scancode);
+                            if *hold_ms > 0 {
+                                thread::sleep(Duration::from_millis(*hold_ms));
+                            }
+                        }
+                        PressMode::Up => {
+                            send_combo_edge(combo, false, use_scancode);
+                            if *release_ms > 0 {
+                                thread::sleep(Duration::from_millis(*release_ms));
+                            }
+                        }
+                    }
+                }
+                TOTAL_ACTIONS.fetch_add(1, Ordering::Relaxed);
+            }
+            MacroAction::KeyDown { combo } => {
+                send_combo_edge(combo, true, use_scancode);
+                TOTAL_ACTIONS.fetch_add(1, Ordering::Relaxed);
+            }
+            MacroAction::KeyUp { combo } => {
+                send_combo_edge(combo, false, use_scancode);
+                TOTAL_ACTIONS.fetch_add(1, Ordering::Relaxed);
+            }
+            MacroAction::Mouse {
+                kind,
+                press_mode,
+                count,
+                wait_ms,
+            } => {
+                let n = (*count).max(1);
+                match kind {
+                    MouseActionKind::ScrollUp | MouseActionKind::ScrollDown => {
+                        let dir = if *kind == MouseActionKind::ScrollUp { 1 } else { -1 };
+                        for c in 0..n {
+                            send_mouse_scroll(dir);
+                            if *wait_ms > 0 && c + 1 < n {
+                                thread::sleep(Duration::from_millis(*wait_ms));
+                            }
+                        }
+                    }
+                    MouseActionKind::Left | MouseActionKind::Right | MouseActionKind::Middle => {
+                        let btn = match kind {
+                            MouseActionKind::Right => MouseButton::Right,
+                            MouseActionKind::Middle => MouseButton::Middle,
+                            _ => MouseButton::Left,
+                        };
+                        for c in 0..n {
+                            match press_mode {
+                                PressMode::Tap => send_mouse_click(btn, false),
+                                PressMode::Down => send_mouse_button(btn, true),
+                                PressMode::Up => send_mouse_button(btn, false),
+                            }
+                            if *wait_ms > 0 && (c + 1 < n || *press_mode != PressMode::Tap || n == 1)
+                            {
+                                thread::sleep(Duration::from_millis(*wait_ms));
+                            }
+                        }
+                    }
+                }
+                TOTAL_ACTIONS.fetch_add(1, Ordering::Relaxed);
+            }
+            MacroAction::MouseClick {
+                button,
+                press_mode,
+                double,
+                wait_ms,
+            } => {
+                match press_mode {
+                    PressMode::Tap => send_mouse_click(*button, *double),
+                    PressMode::Down => send_mouse_button(*button, true),
+                    PressMode::Up => send_mouse_button(*button, false),
+                }
+                if *wait_ms > 0 {
+                    thread::sleep(Duration::from_millis(*wait_ms));
+                }
+                TOTAL_ACTIONS.fetch_add(1, Ordering::Relaxed);
+            }
+            MacroAction::MouseMoveAbs {
+                x,
+                y,
+                client_x,
+                client_y,
+                use_window_coord,
+                delay_ms,
+                target_exe,
+            } => {
+                unsafe {
+                    if *use_window_coord && !target_exe.is_empty() {
+                        let hwnd = find_hwnd_for_target(target_exe, "");
+                        if !hwnd.is_null() {
+                            let mut pt = POINT {
+                                x: *client_x,
+                                y: *client_y,
+                            };
+                            ClientToScreen(hwnd, &mut pt);
+                            SetCursorPos(pt.x, pt.y);
+                        } else {
+                            SetCursorPos(*x, *y);
+                        }
+                    } else {
+                        SetCursorPos(*x, *y);
+                    }
+                }
+                if *delay_ms > 0 {
+                    thread::sleep(Duration::from_millis(*delay_ms));
+                }
+            }
+            MacroAction::MouseMoveRel { dx, dy } => {
+                send_mouse_move_rel(*dx, *dy);
+            }
+            MacroAction::MouseScroll {
+                up,
+                count,
+                interval_ms,
+            } => {
+                let dir = if *up { 1 } else { -1 };
+                for c in 0..(*count).max(1) {
+                    send_mouse_scroll(dir);
+                    if *interval_ms > 0 && c + 1 < *count {
+                        thread::sleep(Duration::from_millis(*interval_ms));
+                    }
+                }
+            }
+            MacroAction::Delay { ms } => {
+                if *ms > 0 {
+                    thread::sleep(Duration::from_millis(*ms));
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn send_combo_edge(combo: &KeyCombo, down: bool, use_scancode: bool) {
+    if down {
+        if combo.ctrl {
+            send_key(KeyCode::Ctrl, true, use_scancode);
+        }
+        if combo.alt {
+            send_key(KeyCode::Alt, true, use_scancode);
+        }
+        if combo.shift {
+            send_key(KeyCode::Shift, true, use_scancode);
+        }
+        send_key(combo.key, true, use_scancode);
+    } else {
+        send_key(combo.key, false, use_scancode);
+        if combo.shift {
+            send_key(KeyCode::Shift, false, use_scancode);
+        }
+        if combo.alt {
+            send_key(KeyCode::Alt, false, use_scancode);
+        }
+        if combo.ctrl {
+            send_key(KeyCode::Ctrl, false, use_scancode);
+        }
+    }
+}
+
+fn send_combo_tap(combo: &KeyCombo, hold_ms: u64, use_scancode: bool) {
+    send_combo_edge(combo, true, use_scancode);
+    if hold_ms > 0 {
+        thread::sleep(Duration::from_millis(hold_ms));
+    }
+    send_combo_edge(combo, false, use_scancode);
+}
+
+fn send_vk_tap_dummy() {
+    unsafe {
+        let down = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0xFF,
+                    wScan: 0,
+                    dwFlags: 0,
+                    time: 0,
+                    dwExtraInfo: INJECTED_MAGIC,
+                },
+            },
+        };
+        let up = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0xFF,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: INJECTED_MAGIC,
+                },
+            },
+        };
+        SendInput(2, [down, up].as_ptr(), std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn send_key(key: KeyCode, down: bool, use_scancode: bool) {
+    if key.is_mouse() {
+        match key {
+            KeyCode::MouseRight => send_mouse_button(MouseButton::Right, down),
+            KeyCode::MouseMiddle => send_mouse_button(MouseButton::Middle, down),
+            KeyCode::MouseX1 => send_mouse_xbutton(XBUTTON1 as u32, down),
+            KeyCode::MouseX2 => send_mouse_xbutton(XBUTTON2 as u32, down),
+            _ => send_mouse_button(MouseButton::Left, down),
+        }
+        return;
+    }
+
+    unsafe {
+        let vk = key.to_vk() as u16;
+        let scan = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16;
+        let mut flags: u32 = 0;
+        if use_scancode && scan != 0 {
+            flags |= KEYEVENTF_SCANCODE;
+        }
+        if !down {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        if key.is_extended() {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: if use_scancode && scan != 0 { 0 } else { vk },
+                    wScan: scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: INJECTED_MAGIC,
+                },
+            },
+        };
+        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn send_mouse_button(button: MouseButton, down: bool) {
+    unsafe {
+        let flag = match (button, down) {
+            (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
+            (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
+            (MouseButton::Right, true) => MOUSEEVENTF_RIGHTDOWN,
+            (MouseButton::Right, false) => MOUSEEVENTF_RIGHTUP,
+            (MouseButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
+            (MouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+        };
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: flag,
+                    time: 0,
+                    dwExtraInfo: INJECTED_MAGIC,
+                },
+            },
+        };
+        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn send_mouse_click(button: MouseButton, double: bool) {
+    let count = if double { 2 } else { 1 };
+    for i in 0..count {
+        send_mouse_button(button, true);
+        thread::sleep(Duration::from_millis(6));
+        send_mouse_button(button, false);
+        if i + 1 < count {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn send_mouse_move_rel(dx: i32, dy: i32) {
+    unsafe {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: INJECTED_MAGIC,
+                },
+            },
+        };
+        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn send_mouse_xbutton(xbtn: u32, down: bool) {
+    unsafe {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: xbtn,
+                    dwFlags: if down { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP },
+                    time: 0,
+                    dwExtraInfo: INJECTED_MAGIC,
+                },
+            },
+        };
+        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn send_mouse_scroll(delta: i32) {
+    unsafe {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: (delta * 120) as u32,
+                    dwFlags: MOUSEEVENTF_WHEEL,
+                    time: 0,
+                    dwExtraInfo: INJECTED_MAGIC,
+                },
+            },
+        };
+        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn send_mouse_hscroll(delta: i32) {
+    unsafe {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: (delta * 120) as u32,
+                    dwFlags: MOUSEEVENTF_HWHEEL,
+                    time: 0,
+                    dwExtraInfo: INJECTED_MAGIC,
+                },
+            },
+        };
+        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_profile_hotkey_priority_cycle() {
+        let hotkeys = vec![
+            ProfileHotkey {
+                profile_file: "profile_a.json".into(),
+                combo: KeyCombo::ctrl(KeyCode::F1),
+            },
+            ProfileHotkey {
+                profile_file: "blank.json".into(),
+                combo: KeyCombo::ctrl(KeyCode::F1),
+            },
+        ];
+        let mut s = EngineState::new(
+            MacroProfile::empty_blank(),
+            AutoClickerConfig::default(),
+            "profile_a.json".into(),
+            hotkeys,
+        );
+        // Pressing Ctrl+F1 while on profile_a cycles to #2 (blank.json)
+        assert!(check_profile_switch_hotkeys(&mut s, VK_F1 as u32, true, false, false));
+        assert_eq!(s.pending_profile_switch.as_deref(), Some("blank.json"));
+    }
+
+    #[test]
+    fn test_smart_recording_collapses_pure_taps_and_preserves_chords() {
+        let raw = vec![
+            MacroStep::new(MacroAction::KeyTap {
+                combo: KeyCombo::single(KeyCode::N),
+                press_mode: PressMode::Down,
+                repeat_mode: TapRepeatMode::Count,
+                count: 1,
+                hold_ms: 50,
+                release_ms: 0,
+            }),
+            MacroStep::new(MacroAction::KeyTap {
+                combo: KeyCombo::single(KeyCode::N),
+                press_mode: PressMode::Up,
+                repeat_mode: TapRepeatMode::Count,
+                count: 1,
+                hold_ms: 0,
+                release_ms: 150,
+            }),
+            // Overlapping chord: Left Down -> Space Down -> Space Up -> Left Up
+            MacroStep::new(MacroAction::KeyTap {
+                combo: KeyCombo::single(KeyCode::Left),
+                press_mode: PressMode::Down,
+                repeat_mode: TapRepeatMode::Count,
+                count: 1,
+                hold_ms: 20,
+                release_ms: 0,
+            }),
+            MacroStep::new(MacroAction::KeyTap {
+                combo: KeyCombo::single(KeyCode::Space),
+                press_mode: PressMode::Down,
+                repeat_mode: TapRepeatMode::Count,
+                count: 1,
+                hold_ms: 30,
+                release_ms: 0,
+            }),
+            MacroStep::new(MacroAction::KeyTap {
+                combo: KeyCombo::single(KeyCode::Space),
+                press_mode: PressMode::Up,
+                repeat_mode: TapRepeatMode::Count,
+                count: 1,
+                hold_ms: 0,
+                release_ms: 40,
+            }),
+            MacroStep::new(MacroAction::KeyTap {
+                combo: KeyCombo::single(KeyCode::Left),
+                press_mode: PressMode::Up,
+                repeat_mode: TapRepeatMode::Count,
+                count: 1,
+                hold_ms: 0,
+                release_ms: 10,
+            }),
+        ];
+        let opt = optimize_recorded_steps(raw);
+        assert_eq!(opt.len(), 4);
+        match &opt[0].action {
+            MacroAction::KeyTap {
+                press_mode,
+                hold_ms,
+                release_ms,
+                ..
+            } => {
+                assert_eq!(*press_mode, PressMode::Tap);
+                assert_eq!(*hold_ms, 50);
+                assert_eq!(*release_ms, 150);
+            }
+            _ => panic!("expected collapsed Tap"),
+        }
+        // Total cycle duration: (50+150) + 20 + (30+40) + 10 = 300ms
+        assert_eq!(compute_rule_duration_ms(&opt), 300);
+    }
+
+    #[test]
+    fn test_guard_disabled_when_master_off() {
+        let mut s = EngineState::new(
+            MacroProfile::empty_blank(),
+            AutoClickerConfig::default(),
+            "blank.json".into(),
+            Vec::new(),
+        );
+        s.target_matched = true;
+        s.master_enabled = false;
+        assert!(!s.is_guard_active());
+        s.master_enabled = true;
+        assert!(s.is_guard_active());
+        s.master_enabled = false;
+        assert!(!s.is_guard_active());
+    }
+
+    #[test]
+    fn test_semver_update_comparison() {
+        assert!(is_newer_version("v5.0.1", "5.0.0"));
+        assert!(is_newer_version("v5.1.0", "5.0.9"));
+        assert!(is_newer_version("6.0.0", "5.9.9"));
+        assert!(!is_newer_version("v5.0.0", "5.0.0"));
+        assert!(!is_newer_version("v4.9.9", "5.0.0"));
+    }
+}

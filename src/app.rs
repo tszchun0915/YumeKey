@@ -1,0 +1,4510 @@
+mod editor;
+mod notes;
+mod settings;
+
+use crate::config::{
+    self, AppSettings, AutoClickerConfig, ClickPoint, CustomTheme, DelayMode, GuardMode,
+    KeyBinding, MacroAction, MacroProfile, MacroRule, MacroStep, MouseButton, PressMode,
+    ScopeMode, ThemeMode, TriggerMode,
+};
+use crate::engine::{self, MacroEngine};
+use crate::fonts;
+use crate::i18n::{self, Strings};
+use crate::keys::{KeyCode, KeyCombo};
+use crate::theme::{
+    compact_text_option, crosshair_button, draw_drop_slot_placeholder, paint_new_item_glow,
+    red_delete_button, toggle_switch, Palette, TextRole,
+};
+use crate::tray::{TrayCommand, TrayController};
+use egui::{Color32, Pos2, Rect, RichText, Rounding, Stroke, Vec2};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SurfaceTab {
+    Macro,
+    Clicker,
+    Notes,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MacroSubTab {
+    List,
+    Keybinds,
+    Editor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SettingsSubTab {
+    ThemeZoom,
+    SystemLang,
+    ToolsStartup,
+    Hotkeys,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ListTarget {
+    MacroList,
+    Keybinds,
+    RuleList,
+    Steps,
+    ClickPoints,
+    ProfileHotkeys,
+}
+
+/// Unified standard single/multi-selection state shared by ALL 6 lists (#2, #7, #10, #11):
+/// - Click -> single select ONLY that row (sets cursor + anchor)
+/// - Ctrl+Click -> toggle row
+/// - Shift+Click -> range select anchor..=row
+/// - Right-Click -> select row if outside current selection, keep multi-select if inside
+/// - ↑/↓ -> move single selection up/down
+/// - Shift+↑/↓ -> extend/shrink contiguous range from anchor
+/// - Ctrl+A -> select all
+#[derive(Debug, Default, Clone)]
+pub(super) struct ListSel {
+    pub items: HashSet<usize>,
+    pub cursor: Option<usize>,
+    pub anchor: Option<usize>,
+}
+
+impl ListSel {
+    pub fn contains(&self, idx: usize) -> bool {
+        self.items.contains(&idx)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.cursor = None;
+        self.anchor = None;
+    }
+
+    pub fn select_only(&mut self, idx: usize) {
+        self.items.clear();
+        self.items.insert(idx);
+        self.cursor = Some(idx);
+        self.anchor = Some(idx);
+    }
+
+    pub fn click(&mut self, idx: usize, ctrl: bool, shift: bool) {
+        if shift {
+            let anc = self.anchor.or(self.cursor).unwrap_or(idx);
+            let lo = anc.min(idx);
+            let hi = anc.max(idx);
+            self.items.clear();
+            for i in lo..=hi {
+                self.items.insert(i);
+            }
+            self.anchor = Some(anc);
+            self.cursor = Some(idx);
+        } else if ctrl {
+            if !self.items.remove(&idx) {
+                self.items.insert(idx);
+            }
+            self.cursor = Some(idx);
+            self.anchor = Some(idx);
+        } else {
+            self.select_only(idx);
+        }
+    }
+
+    pub fn right_click(&mut self, idx: usize) {
+        if !self.items.contains(&idx) {
+            self.select_only(idx);
+        } else {
+            self.cursor = Some(idx);
+        }
+    }
+
+    pub fn move_arrow(&mut self, delta: isize, len: usize, shift: bool) -> Option<usize> {
+        if len == 0 {
+            self.clear();
+            return None;
+        }
+        let next = match self.cursor {
+            Some(c) => (c as isize + delta).clamp(0, (len - 1) as isize) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    len - 1
+                }
+            }
+        };
+        if shift {
+            let anc = self.anchor.or(self.cursor).unwrap_or(next);
+            let lo = anc.min(next);
+            let hi = anc.max(next);
+            self.items.clear();
+            for i in lo..=hi {
+                self.items.insert(i);
+            }
+            self.anchor = Some(anc);
+            self.cursor = Some(next);
+        } else {
+            self.select_only(next);
+        }
+        Some(next)
+    }
+
+    pub fn select_all(&mut self, len: usize) {
+        self.items.clear();
+        for i in 0..len {
+            self.items.insert(i);
+        }
+        if len > 0 {
+            self.anchor = Some(0);
+            self.cursor = Some(len - 1);
+        }
+    }
+
+    pub fn sorted_indices(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = self.items.iter().copied().collect();
+        v.sort_unstable();
+        v
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CaptureTarget {
+    ToggleHotkey,
+    EnableHotkey,
+    DisableHotkey,
+    PauseHotkey,
+    RecordHotkey,
+    ClickerHotkey,
+    ProfileHotkeyIdx(usize),
+    BindingKey(usize),
+    RuleTrigger(usize),
+    StepCombo(usize, usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DragMode {
+    None,
+    ClickPointNew,
+    ClickPointRepick(usize),
+    TargetWindow,
+    MacroStepPos(usize, usize),
+}
+
+#[derive(Debug, Clone)]
+enum PendingMerge {
+    Rename {
+        target_file: String,
+        target_name: String,
+    },
+    ImportCollision {
+        incoming: MacroProfile,
+        target_file: String,
+        target_name: String,
+    },
+    ImportKeyOverlap {
+        incoming: MacroProfile,
+    },
+    CreateNewCollision {
+        incoming: MacroProfile,
+        target_file: String,
+        target_name: String,
+    },
+}
+
+pub struct YumeKeyApp {
+    pub(super) engine: MacroEngine,
+    pub(super) settings: AppSettings,
+    pub(super) pal: Palette,
+    pub(super) profiles: Vec<(String, MacroProfile)>,
+    pub(super) clicker_presets: Vec<String>,
+    pub(super) active_file: String,
+    pub(super) profile: MacroProfile,
+    pub(super) clicker: AutoClickerConfig,
+    pub(super) tab: SurfaceTab,
+    pub(super) macro_sub: MacroSubTab,
+    pub(super) settings_sub: SettingsSubTab,
+    pub(super) selected_rule_idx: usize,
+    pub(super) inspected_step_idx: Option<usize>,
+    pub(super) capture_target: Option<CaptureTarget>,
+    pub(super) drag_mode: DragMode,
+    drag_started_at: Option<Instant>,
+    drag_cooldown_until: Option<Instant>,
+    drag_start_pos: (i32, i32),
+    drag_preview: String,
+    // Flicker-free fluid open-slot drag-to-reorder
+    pub(super) macro_drag_src: Option<usize>,
+    pub(super) bind_drag_src: Option<usize>,
+    pub(super) rule_list_drag_src: Option<usize>,
+    pub(super) step_drag_src: Option<usize>,
+    pub(super) point_drag_src: Option<usize>,
+    pub(super) hotkey_drag_src: Option<usize>,
+    pub(super) drag_hover_idx: Option<usize>,
+    pub(super) drag_measured_pitch: f32,
+    pub(super) drag_ghost_label: String,
+    pub(super) step_scroll_y: f32,
+    main_hwnd: isize,
+    // Unified Selection & Floating Full-Row Context Menu across ALL 6 lists (#2, #7, #10, #11)
+    pub(super) sel_macros: ListSel,
+    pub(super) sel_binds: ListSel,
+    pub(super) sel_rule_items: ListSel,
+    pub(super) sel_steps: ListSel,
+    pub(super) sel_points: ListSel,
+    pub(super) sel_hotkeys: ListSel,
+    pub(super) focused_list: Option<ListTarget>,
+    pub(super) ctx_menu: Option<(ListTarget, Pos2)>,
+    pub(super) marquee_target: Option<ListTarget>,
+    pub(super) marquee_start: Option<Pos2>,
+    pub(super) marquee_active: bool,
+    // Preview Playback Bar state (#9)
+    pub(super) preview_playing: bool,
+    pub(super) preview_pos_ms: f64,
+    pub(super) preview_speed: f32,
+    pub(super) preview_last_tick: Option<Instant>,
+    // Clipboards & Undo/Redo stacks
+    pub(super) rule_clipboard: Vec<MacroRule>,
+    pub(super) bind_clipboard: Vec<KeyBinding>,
+    pub(super) step_clipboard: Vec<MacroStep>,
+    pub(super) point_clipboard: Vec<ClickPoint>,
+    pub(super) undo_stack: Vec<MacroProfile>,
+    pub(super) redo_stack: Vec<MacroProfile>,
+    pub(super) clicker_undo: Vec<AutoClickerConfig>,
+    pub(super) clicker_redo: Vec<AutoClickerConfig>,
+    // Auto-scroll + subtle glow highlight on new/jumped items
+    pub(super) flash_item: Option<(ListTarget, usize, Instant)>,
+    pub(super) scroll_to_item: Option<(ListTarget, usize)>,
+    // Notes state (#5, #12)
+    pub(super) note_textures: HashMap<String, egui::TextureHandle>,
+    pub(super) note_last_cursor: Option<(usize, usize)>,
+    // Custom Theme Creator state
+    pub(super) show_custom_theme_creator: bool,
+    pub(super) custom_theme_draft: CustomTheme,
+    // Step inline comment modal
+    pub(super) step_comment_target: Option<(usize, usize)>,
+    pub(super) step_comment_draft: String,
+    // Update checker state (async startup check + top reminder banner)
+    pub(super) update_rx: Arc<Mutex<Option<Result<Option<engine::UpdateInfo>, String>>>>,
+    pub(super) available_update: Option<engine::UpdateInfo>,
+    pub(super) update_banner_dismissed: bool,
+    pub(super) update_check_manual: bool,
+    pub(super) update_checking: bool,
+    // Modals & system states
+    rename_draft: String,
+    show_rename_modal: bool,
+    show_delete_profile_modal: bool,
+    pending_merge: Option<PendingMerge>,
+    show_clicker_rename_modal: bool,
+    clicker_rename_draft: String,
+    show_new_clicker_modal: bool,
+    new_clicker_name: String,
+    show_delete_clicker_modal: bool,
+    show_consolidate_modal: bool,
+    consolidate_name: String,
+    consolidate_combo: KeyCombo,
+    hwnd_registered: bool,
+    startup_window_applied: bool,
+    last_auto_theme_check: Instant,
+    last_win_light: bool,
+    is_admin: bool,
+    pub(super) perm_admin: bool,
+    pub(super) autostart: bool,
+    last_tray_master: Option<bool>,
+    status_toast: Option<(String, Instant)>,
+    new_profile_name: String,
+    new_profile_exe: String,
+    show_new_profile_modal: bool,
+    logo_texture: Option<egui::TextureHandle>,
+}
+
+impl YumeKeyApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let (settings, profiles) = config::ensure_dirs_and_defaults();
+        let clicker_presets = config::list_clicker_presets();
+        fonts::configure_fonts(&cc.egui_ctx, settings.language);
+        let pal = Palette::from_mode_with_custom(
+            &settings.theme,
+            &settings.custom_themes,
+            settings.monochrome_mode,
+        );
+        pal.apply(&cc.egui_ctx, settings.text_scale, settings.ui_zoom);
+
+        let (active_file, mut profile) = profiles
+            .iter()
+            .find(|(f, _)| *f == settings.active_profile_file)
+            .cloned()
+            .unwrap_or_else(|| profiles[0].clone());
+        profile.game_guard.use_scancode = true;
+
+        let clicker_path = config::clickers_dir().join(&settings.active_clicker_file);
+        let clicker = config::load_clicker_preset(&clicker_path).unwrap_or_default();
+
+        let rename_draft = profile.name.clone();
+        let engine = MacroEngine::start(
+            profile.clone(),
+            clicker.clone(),
+            active_file.clone(),
+            settings.profile_hotkeys.clone(),
+        );
+        engine.update_record_options(
+            settings.recorder_enabled,
+            settings.record_keyboard,
+            settings.record_mouse_click,
+            settings.record_mouse_pos,
+        );
+        TrayController::start();
+        crate::osd::start();
+
+        let logo_texture = load_logo_texture(&cc.egui_ctx);
+        let is_admin = engine::is_running_as_admin();
+        let perm_admin = engine::is_permanent_admin_enabled();
+        let autostart = engine::is_autostart_enabled();
+        let last_win_light = engine::is_windows_light_theme();
+
+        let mut sel_rule_items = ListSel::default();
+        if !profile.rules.is_empty() {
+            sel_rule_items.select_only(0);
+        }
+
+        let update_rx = Arc::new(Mutex::new(None));
+        let mut update_checking = false;
+        if settings.check_updates_on_startup {
+            update_checking = true;
+            let slot = Arc::clone(&update_rx);
+            std::thread::spawn(move || {
+                let res = engine::check_github_release_update();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(res);
+                }
+            });
+        }
+
+        Self {
+            engine,
+            settings,
+            pal,
+            profiles,
+            clicker_presets,
+            active_file,
+            profile,
+            clicker,
+            tab: SurfaceTab::Macro,
+            macro_sub: MacroSubTab::List,
+            settings_sub: SettingsSubTab::ThemeZoom,
+            selected_rule_idx: 0,
+            inspected_step_idx: None,
+            capture_target: None,
+            drag_mode: DragMode::None,
+            drag_started_at: None,
+            drag_cooldown_until: None,
+            drag_start_pos: (0, 0),
+            drag_preview: String::new(),
+            macro_drag_src: None,
+            bind_drag_src: None,
+            rule_list_drag_src: None,
+            step_drag_src: None,
+            point_drag_src: None,
+            hotkey_drag_src: None,
+            drag_hover_idx: None,
+            drag_measured_pitch: 0.0,
+            drag_ghost_label: String::new(),
+            step_scroll_y: 0.0,
+            main_hwnd: 0,
+            sel_macros: ListSel::default(),
+            sel_binds: ListSel::default(),
+            sel_rule_items,
+            sel_steps: ListSel::default(),
+            sel_points: ListSel::default(),
+            sel_hotkeys: ListSel::default(),
+            focused_list: None,
+            ctx_menu: None,
+            marquee_target: None,
+            marquee_start: None,
+            marquee_active: false,
+            preview_playing: false,
+            preview_pos_ms: 0.0,
+            preview_speed: 1.0,
+            preview_last_tick: None,
+            rule_clipboard: Vec::new(),
+            bind_clipboard: Vec::new(),
+            step_clipboard: Vec::new(),
+            point_clipboard: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            clicker_undo: Vec::new(),
+            clicker_redo: Vec::new(),
+            flash_item: None,
+            scroll_to_item: None,
+            note_textures: HashMap::new(),
+            note_last_cursor: None,
+            show_custom_theme_creator: false,
+            custom_theme_draft: CustomTheme::default(),
+            step_comment_target: None,
+            step_comment_draft: String::new(),
+            update_rx,
+            available_update: None,
+            update_banner_dismissed: false,
+            update_check_manual: false,
+            update_checking,
+            rename_draft,
+            show_rename_modal: false,
+            show_delete_profile_modal: false,
+            pending_merge: None,
+            show_clicker_rename_modal: false,
+            clicker_rename_draft: String::new(),
+            show_new_clicker_modal: false,
+            new_clicker_name: String::new(),
+            show_delete_clicker_modal: false,
+            show_consolidate_modal: false,
+            consolidate_name: String::new(),
+            consolidate_combo: KeyCombo::single(KeyCode::Space),
+            hwnd_registered: false,
+            startup_window_applied: false,
+            last_auto_theme_check: Instant::now(),
+            last_win_light,
+            is_admin,
+            perm_admin,
+            autostart,
+            last_tray_master: None,
+            status_toast: None,
+            new_profile_name: String::new(),
+            new_profile_exe: String::new(),
+            show_new_profile_modal: false,
+            logo_texture,
+        }
+    }
+
+    pub(super) fn t(&self) -> &'static Strings {
+        i18n::tr(self.settings.language)
+    }
+
+    pub(super) fn trigger_update_check(&mut self, manual: bool) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_check_manual = manual;
+        let slot = Arc::clone(&self.update_rx);
+        std::thread::spawn(move || {
+            let res = engine::check_github_release_update();
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(res);
+            }
+        });
+    }
+
+    pub(super) fn toast(&mut self, msg: impl Into<String>) {
+        self.status_toast = Some((msg.into(), Instant::now()));
+    }
+
+    pub(super) fn hint_icon(&self, ui: &mut egui::Ui, tip: &str) {
+        if self.settings.show_hints {
+            ui.add(
+                egui::Label::new(RichText::new("ⓘ").size(12.0).color(self.pal.text_muted))
+                    .sense(egui::Sense::hover()),
+            )
+            .on_hover_text(tip);
+        }
+    }
+
+    pub(super) fn push_undo_snapshot(&mut self) {
+        if self.undo_stack.len() >= 40 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(self.profile.clone());
+        self.redo_stack.clear();
+    }
+
+    pub(super) fn perform_undo(&mut self) {
+        if let Some(prev) = self.undo_stack.pop() {
+            if self.redo_stack.len() >= 40 {
+                self.redo_stack.remove(0);
+            }
+            self.redo_stack.push(self.profile.clone());
+            self.profile = prev;
+            if self.selected_rule_idx >= self.profile.rules.len() {
+                self.selected_rule_idx = self.profile.rules.len().saturating_sub(1);
+            }
+            self.sel_steps.clear();
+            self.sel_binds.clear();
+            self.sel_macros.clear();
+            self.sel_rule_items.clear();
+            self.inspected_step_idx = None;
+            self.sync_and_save();
+            self.toast("已還原上一步");
+        }
+    }
+
+    pub(super) fn perform_redo(&mut self) {
+        if let Some(next) = self.redo_stack.pop() {
+            if self.undo_stack.len() >= 40 {
+                self.undo_stack.remove(0);
+            }
+            self.undo_stack.push(self.profile.clone());
+            self.profile = next;
+            if self.selected_rule_idx >= self.profile.rules.len() {
+                self.selected_rule_idx = self.profile.rules.len().saturating_sub(1);
+            }
+            self.sel_steps.clear();
+            self.sel_binds.clear();
+            self.sel_macros.clear();
+            self.sel_rule_items.clear();
+            self.inspected_step_idx = None;
+            self.sync_and_save();
+            self.toast("已重做下一步");
+        }
+    }
+
+    pub(super) fn push_clicker_undo(&mut self) {
+        if self.clicker_undo.len() >= 40 {
+            self.clicker_undo.remove(0);
+        }
+        self.clicker_undo.push(self.clicker.clone());
+        self.clicker_redo.clear();
+    }
+
+    pub(super) fn perform_clicker_undo(&mut self) {
+        if let Some(prev) = self.clicker_undo.pop() {
+            self.clicker_redo.push(self.clicker.clone());
+            self.clicker = prev;
+            self.sel_points.clear();
+            self.sync_clicker_and_save();
+            self.toast("已還原連點設定");
+        }
+    }
+
+    pub(super) fn perform_clicker_redo(&mut self) {
+        if let Some(next) = self.clicker_redo.pop() {
+            self.clicker_undo.push(self.clicker.clone());
+            self.clicker = next;
+            self.sel_points.clear();
+            self.sync_clicker_and_save();
+            self.toast("已重做連點設定");
+        }
+    }
+
+    fn sel_mut(&mut self, target: ListTarget) -> &mut ListSel {
+        match target {
+            ListTarget::MacroList => &mut self.sel_macros,
+            ListTarget::Keybinds => &mut self.sel_binds,
+            ListTarget::RuleList => &mut self.sel_rule_items,
+            ListTarget::Steps => &mut self.sel_steps,
+            ListTarget::ClickPoints => &mut self.sel_points,
+            ListTarget::ProfileHotkeys => &mut self.sel_hotkeys,
+        }
+    }
+
+    /// Unified keyboard navigation for ALL 6 lists: ↑/↓ single-select, Shift+↑/↓ range-select, Ctrl+A (#10, #11)
+    pub(super) fn handle_list_keyboard_nav(
+        &mut self,
+        ui: &egui::Ui,
+        target: ListTarget,
+        len: usize,
+        default_active: bool,
+    ) -> Option<usize> {
+        let is_focused = self.focused_list == Some(target)
+            || (self.focused_list.is_none() && default_active);
+        if !is_focused || ui.ctx().wants_keyboard_input() || self.capture_target.is_none().eq(&false) {
+            return None;
+        }
+        let (up, down, shift, ctrl_a, esc) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.modifiers.shift,
+                i.modifiers.ctrl && i.key_pressed(egui::Key::A),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if esc {
+            self.ctx_menu = None;
+            return None;
+        }
+        if ctrl_a && len > 0 {
+            self.sel_mut(target).select_all(len);
+            return None;
+        }
+        if up {
+            return self.sel_mut(target).move_arrow(-1, len, shift);
+        }
+        if down {
+            return self.sel_mut(target).move_arrow(1, len, shift);
+        }
+        None
+    }
+
+    /// Unified full-row Left-Click (Single/Ctrl/Shift), Right-Click Context Menu, Clipped Marquee,
+    /// and Empty-Space Clear shared by ALL 6 lists (#2, #3, #7, #10!).
+    /// Returns `Some(clicked_idx)` when a row was left-clicked cleanly (not marquee/child button).
+    pub(super) fn handle_list_pointer_interaction(
+        &mut self,
+        ui: &egui::Ui,
+        target: ListTarget,
+        scroll_rect: Rect,
+        row_rects: &[(usize, Rect)],
+        row_child_hit: &[bool],
+        list_dragging: bool,
+    ) -> Option<usize> {
+        let mut left_clicked_row: Option<usize> = None;
+        let (
+            prim_pressed,
+            prim_down,
+            prim_released,
+            sec_clicked,
+            cur_pos,
+            ctrl,
+            shift,
+        ) = ui.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.primary_released(),
+                i.pointer.secondary_clicked(),
+                i.pointer.interact_pos(),
+                i.modifiers.ctrl,
+                i.modifiers.shift,
+            )
+        });
+
+        // Right-click ANYWHERE on a row opens the full-row floating context menu (#2!)
+        if sec_clicked && !list_dragging {
+            if let Some(pos) = cur_pos {
+                if scroll_rect.contains(pos) {
+                    if let Some(&(idx, _)) = row_rects.iter().find(|(_, r)| r.contains(pos)) {
+                        self.sel_mut(target).right_click(idx);
+                        self.focused_list = Some(target);
+                        self.ctx_menu = Some((target, pos));
+                    }
+                }
+            }
+        }
+
+        // Ignore left-click if a floating context menu is currently open
+        if self.ctx_menu.is_some() {
+            return None;
+        }
+
+        if prim_pressed
+            && !list_dragging
+            && self.drag_mode == DragMode::None
+            && ui.ctx().dragged_id().is_none()
+        {
+            if let Some(pos) = cur_pos {
+                if scroll_rect.contains(pos) {
+                    self.focused_list = Some(target);
+                    self.marquee_target = Some(target);
+                    self.marquee_start = Some(pos);
+                    self.marquee_active = false;
+                }
+            }
+        }
+
+        if self.marquee_target == Some(target) {
+            if prim_down && !list_dragging && ui.ctx().dragged_id().is_none() {
+                if let (Some(start), Some(cur)) = (self.marquee_start, cur_pos) {
+                    if start.distance(cur) > 6.0 {
+                        self.marquee_active = true;
+                        let clamped_start = scroll_rect.clamp(start);
+                        let clamped_cur = scroll_rect.clamp(cur);
+                        let mrect = Rect::from_two_pos(clamped_start, clamped_cur);
+                        ui.painter_at(scroll_rect).rect(
+                            mrect,
+                            Rounding::same(3.0),
+                            self.pal.accent.linear_multiply(0.18),
+                            Stroke::new(1.3_f32, self.pal.accent),
+                        );
+                        let sel = self.sel_mut(target);
+                        sel.items.clear();
+                        let mut first = None;
+                        let mut last = None;
+                        for &(idx, rrect) in row_rects {
+                            if mrect.intersects(rrect) {
+                                sel.items.insert(idx);
+                                if first.is_none() {
+                                    first = Some(idx);
+                                }
+                                last = Some(idx);
+                            }
+                        }
+                        sel.anchor = first;
+                        sel.cursor = last;
+                    }
+                }
+            }
+
+            if prim_released {
+                if !self.marquee_active && !list_dragging {
+                    if let Some(pos) = cur_pos {
+                        if scroll_rect.contains(pos) {
+                            if let Some((vec_i, &(idx, _))) = row_rects
+                                .iter()
+                                .enumerate()
+                                .find(|(_, (_, r))| r.contains(pos))
+                            {
+                                let child_used =
+                                    row_child_hit.get(vec_i).copied().unwrap_or(false);
+                                if !child_used {
+                                    // Plain click ALWAYS single-selects ONLY this row (fixes #7!)
+                                    self.sel_mut(target).click(idx, ctrl, shift);
+                                    left_clicked_row = Some(idx);
+                                }
+                            } else {
+                                // Clicked empty background space -> clear selection (#6, #10)
+                                self.sel_mut(target).clear();
+                            }
+                        }
+                    }
+                }
+                self.marquee_target = None;
+                self.marquee_start = None;
+                self.marquee_active = false;
+            }
+        }
+
+        left_clicked_row
+    }
+
+    /// Renders a clean floating right-click context menu for `target` without stealing row left-clicks (#2!)
+    pub(super) fn render_floating_context_menu(
+        &mut self,
+        ctx: &egui::Context,
+        target: ListTarget,
+        build: impl FnOnce(&mut egui::Ui, &mut bool),
+    ) {
+        let Some((menu_target, pos)) = self.ctx_menu else {
+            return;
+        };
+        if menu_target != target {
+            return;
+        }
+        let pal = self.pal;
+        let mut close = false;
+        let screen = ctx.screen_rect();
+        let clamped_pos = Pos2::new(
+            pos.x.min((screen.right() - 185.0).max(screen.left() + 8.0)),
+            pos.y.min((screen.bottom() - 210.0).max(screen.top() + 8.0)),
+        );
+        let area_resp = egui::Area::new(egui::Id::new(("floating_ctx_menu", target as u8)))
+            .fixed_pos(clamped_pos)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(pal.bg_card)
+                    .stroke(Stroke::new(1.1_f32, pal.border))
+                    .rounding(Rounding::same(6.0))
+                    .shadow(egui::Shadow {
+                        offset: Vec2::new(0.0, 4.0),
+                        blur: 12.0,
+                        spread: 0.0,
+                        color: Color32::from_black_alpha(110),
+                    })
+                    .inner_margin(egui::Margin::same(6.0))
+                    .show(ui, |ui| {
+                        ui.set_min_width(146.0);
+                        ui.style_mut().spacing.item_spacing.y = 3.0;
+                        build(ui, &mut close);
+                    });
+            });
+
+        // Close on click outside or Escape
+        let clicked_outside = ctx.input(|i| {
+            i.key_pressed(egui::Key::Escape)
+                || (i.pointer.any_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .map_or(false, |p| !area_resp.response.rect.contains(p)))
+        });
+        if close || clicked_outside {
+            self.ctx_menu = None;
+        }
+    }
+
+    fn current_target_exe_stem(&self) -> String {
+        let raw = match &self.profile.scope {
+            ScopeMode::Process { process_name, .. } if !process_name.is_empty() => {
+                process_name.as_str()
+            }
+            _ => self.profile.saved_target_exe.as_str(),
+        };
+        raw.strip_suffix(".exe")
+            .or_else(|| raw.strip_suffix(".EXE"))
+            .unwrap_or(raw)
+            .to_string()
+    }
+
+    pub(super) fn sync_and_save(&mut self) {
+        self.profile.game_guard.use_scancode = true;
+        self.engine
+            .update_profile(self.profile.clone(), self.active_file.clone());
+        if let Some(entry) = self.profiles.iter_mut().find(|(f, _)| *f == self.active_file) {
+            entry.1 = self.profile.clone();
+        }
+        let _ = config::save_profile(&self.active_file, &self.profile);
+    }
+
+    pub(super) fn sync_clicker_and_save(&mut self) {
+        self.engine.update_clicker(self.clicker.clone());
+        let fname = if self.settings.active_clicker_file.is_empty() {
+            "default.json".to_string()
+        } else {
+            self.settings.active_clicker_file.clone()
+        };
+        let path = config::clickers_dir().join(fname);
+        let _ = config::save_clicker_preset(&path, &self.clicker);
+    }
+
+    fn switch_profile(&mut self, filename: &str) {
+        if let Some((f, mut p)) = self.profiles.iter().find(|(f, _)| f == filename).cloned() {
+            p.game_guard.use_scancode = true;
+            self.active_file = f.clone();
+            self.profile = p;
+            self.rename_draft = self.profile.name.clone();
+            self.selected_rule_idx = 0;
+            self.inspected_step_idx = None;
+            self.sel_macros.clear();
+            self.sel_binds.clear();
+            self.sel_rule_items.clear();
+            if !self.profile.rules.is_empty() {
+                self.sel_rule_items.select_only(0);
+            }
+            self.sel_steps.clear();
+            self.preview_playing = false;
+            self.preview_pos_ms = 0.0;
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            self.settings.active_profile_file = f.clone();
+            config::save_settings(&self.settings);
+            self.engine.update_profile(self.profile.clone(), f);
+            crate::osd::show(format!("切換設定檔 → {}", self.profile.name), (178, 138, 252));
+            self.toast(format!("→ {}", self.profile.name));
+        }
+    }
+
+    fn open_profile_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_directory(config::profiles_dir())
+            .add_filter("YumeKey JSON", &["json"])
+            .pick_file()
+        {
+            match config::read_profile_file(&path) {
+                Ok(incoming) => {
+                    let inc_exe = match &incoming.scope {
+                        ScopeMode::Process { process_name, .. } if !process_name.is_empty() => {
+                            process_name.as_str()
+                        }
+                        _ => incoming.saved_target_exe.as_str(),
+                    };
+                    if let Some((target_file, target_name)) =
+                        self.find_duplicate_profile(&incoming.name, inc_exe, None)
+                    {
+                        self.pending_merge = Some(PendingMerge::ImportCollision {
+                            incoming,
+                            target_file,
+                            target_name,
+                        });
+                    } else {
+                        let has_overlap = !self.profile.key_bindings.is_empty()
+                            && !incoming.key_bindings.is_empty()
+                            && incoming.key_bindings.iter().any(|inc| {
+                                self.profile.key_bindings.iter().any(|m| m.name == inc.name)
+                            });
+                        if has_overlap {
+                            self.pending_merge = Some(PendingMerge::ImportKeyOverlap { incoming });
+                        } else {
+                            self.finalize_import(incoming, true);
+                        }
+                    }
+                }
+                Err(e) => self.toast(format!("匯入失敗: {}", e)),
+            }
+        }
+    }
+
+    fn finalize_import(&mut self, mut incoming: MacroProfile, keep_my_keybinds: bool) {
+        if !self.profile.key_bindings.is_empty() && !incoming.key_bindings.is_empty() {
+            incoming.key_bindings = config::merge_key_bindings(
+                &self.profile.key_bindings,
+                &incoming.key_bindings,
+                keep_my_keybinds,
+            );
+        }
+        if let Ok(fname) = config::save_imported_profile(&incoming) {
+            self.profiles.push((fname.clone(), incoming));
+            self.switch_profile(&fname);
+            self.toast("已匯入並載入設定檔");
+        }
+    }
+
+    fn find_duplicate_profile(
+        &self,
+        name: &str,
+        exe: &str,
+        exclude_file: Option<&str>,
+    ) -> Option<(String, String)> {
+        let name_t = name.trim();
+        let exe_t = exe.trim();
+        for (f, p) in &self.profiles {
+            if exclude_file.map_or(false, |ex| ex == f) {
+                continue;
+            }
+            let name_hit = !name_t.is_empty() && p.name.eq_ignore_ascii_case(name_t);
+            let p_exe = match &p.scope {
+                ScopeMode::Process { process_name, .. } if !process_name.is_empty() => {
+                    process_name.as_str()
+                }
+                _ => p.saved_target_exe.as_str(),
+            };
+            let exe_hit =
+                !exe_t.is_empty() && !p_exe.is_empty() && p_exe.eq_ignore_ascii_case(exe_t);
+            if name_hit || exe_hit {
+                return Some((f.clone(), p.name.clone()));
+            }
+        }
+        None
+    }
+
+    fn attempt_rename_profile(&mut self) {
+        let new_name = self.rename_draft.trim().to_string();
+        if new_name.is_empty() {
+            self.rename_draft = self.profile.name.clone();
+            return;
+        }
+        let cur_exe = self.profile.saved_target_exe.clone();
+        if let Some((target_file, target_name)) =
+            self.find_duplicate_profile(&new_name, &cur_exe, Some(&self.active_file))
+        {
+            self.pending_merge = Some(PendingMerge::Rename {
+                target_file,
+                target_name,
+            });
+        } else {
+            self.profile.name = new_name;
+            self.sync_and_save();
+            self.toast("已重新命名");
+        }
+    }
+
+    pub(super) fn begin_capture(&mut self, target: CaptureTarget) {
+        self.capture_target = Some(target);
+        self.engine.start_capture();
+    }
+
+    pub(super) fn cancel_capture(&mut self) {
+        self.capture_target = None;
+        self.engine.cancel_capture();
+    }
+
+    pub(super) fn start_drag(&mut self, mode: DragMode) {
+        let cooling = self
+            .drag_cooldown_until
+            .map_or(false, |until| Instant::now() < until);
+        if self.drag_mode == DragMode::None && !cooling {
+            let lmb_down = unsafe {
+                (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON as i32,
+                ) as u16
+                    & 0x8000)
+                    != 0
+            };
+            if lmb_down {
+                self.drag_mode = mode;
+                self.drag_started_at = Some(Instant::now());
+                self.drag_start_pos = engine::get_cursor_pos();
+            }
+        }
+    }
+
+    fn poll_async(&mut self, ctx: &egui::Context, master_on: bool) {
+        if self.last_tray_master != Some(master_on) {
+            TrayController::set_status(master_on);
+            self.last_tray_master = Some(master_on);
+        }
+
+        if self.settings.theme == ThemeMode::Auto
+            && self.last_auto_theme_check.elapsed() >= Duration::from_secs(3)
+        {
+            self.last_auto_theme_check = Instant::now();
+            let now_light = engine::is_windows_light_theme();
+            if now_light != self.last_win_light {
+                self.last_win_light = now_light;
+                self.apply_current_theme(ctx);
+            }
+        }
+
+        if let Some((_, _, ts)) = self.flash_item {
+            if ts.elapsed().as_secs_f32() > 1.6 {
+                self.flash_item = None;
+            }
+        }
+
+        // Poll async GitHub release update check result
+        let upd_done = if let Ok(mut g) = self.update_rx.lock() {
+            g.take()
+        } else {
+            None
+        };
+        if let Some(res) = upd_done {
+            self.update_checking = false;
+            let manual = self.update_check_manual;
+            self.update_check_manual = false;
+            match res {
+                Ok(Some(info)) => {
+                    self.update_banner_dismissed = false;
+                    self.available_update = Some(info);
+                }
+                Ok(None) => {
+                    if manual {
+                        self.toast(format!(
+                            "{} (v{})",
+                            self.t().update_up_to_date,
+                            engine::CURRENT_VERSION
+                        ));
+                    }
+                }
+                Err(e) => {
+                    if manual {
+                        self.toast(e);
+                    }
+                }
+            }
+        }
+
+        for cmd in TrayController::poll_commands() {
+            match cmd {
+                TrayCommand::Show => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayCommand::ToggleMaster => {
+                    self.engine.set_master(!master_on);
+                }
+                TrayCommand::OpenSettings => {
+                    self.tab = SurfaceTab::Settings;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayCommand::Exit => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    std::process::exit(0);
+                }
+            }
+        }
+
+        if let Some(target_file) = self.engine.take_profile_switch() {
+            self.switch_profile(&target_file);
+        }
+
+        if let Some(rec_steps) = self.engine.take_completed_recording() {
+            self.push_undo_snapshot();
+            let mut n = 1usize;
+            while self
+                .profile
+                .rules
+                .iter()
+                .any(|r| r.name == format!("錄影巨集 {}", n))
+            {
+                n += 1;
+            }
+            let count = rec_steps.len();
+            self.profile.rules.push(MacroRule {
+                id: format!("rec_{}_{}", n, self.profile.rules.len() + 1),
+                name: format!("錄影巨集 {}", n),
+                note: format!("錄製 {} 步", count),
+                enabled: true,
+                trigger: KeyCombo::single(KeyCode::F1),
+                trigger_mode: TriggerMode::Once,
+                interval: DelayMode::Fixed { ms: 0 },
+                steps: rec_steps,
+            });
+            let idx = self.profile.rules.len() - 1;
+            self.selected_rule_idx = idx;
+            self.sel_rule_items.select_only(idx);
+            self.inspected_step_idx = None;
+            self.sel_steps.clear();
+            self.tab = SurfaceTab::Macro;
+            self.macro_sub = MacroSubTab::Editor;
+            self.trigger_item_highlight(ListTarget::RuleList, idx);
+            self.sync_and_save();
+            self.toast(format!("已建立 錄影巨集 {}（{} 步）", n, count));
+        }
+
+        if let Some(combo) = self.engine.take_captured() {
+            if let Some(target) = self.capture_target.take() {
+                self.apply_captured_combo(target, combo);
+            }
+        }
+
+        if self.drag_mode != DragMode::None {
+            let (x, y) = engine::get_cursor_pos();
+            let (proc_name, title, cx, cy) = engine::window_and_client_at_point(x, y);
+            let moved_dist = (x - self.drag_start_pos.0).abs() + (y - self.drag_start_pos.1).abs();
+            let held_ms = self
+                .drag_started_at
+                .map(|t| t.elapsed().as_millis())
+                .unwrap_or(0);
+
+            self.drag_preview = match self.drag_mode {
+                DragMode::ClickPointNew
+                | DragMode::ClickPointRepick(_)
+                | DragMode::MacroStepPos(_, _) => {
+                    if proc_name.is_empty() {
+                        format!("螢幕 ({}, {})", x, y)
+                    } else {
+                        format!("程式 ({}, {}) [{}]", cx, cy, proc_name)
+                    }
+                }
+                DragMode::TargetWindow => {
+                    if proc_name.is_empty() {
+                        "拖到目標視窗上鬆開...".to_string()
+                    } else {
+                        format!("目標: {}", proc_name)
+                    }
+                }
+                DragMode::None => String::new(),
+            };
+
+            let lmb_still_down = unsafe {
+                (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON as i32,
+                ) as u16
+                    & 0x8000)
+                    != 0
+            };
+
+            if !lmb_still_down && held_ms >= 80 {
+                if moved_dist >= 6 {
+                    match self.drag_mode {
+                        DragMode::ClickPointNew => {
+                            self.push_clicker_undo();
+                            let ins = insert_index_for(
+                                &self.sel_points.items,
+                                self.sel_points.cursor,
+                                self.clicker.points.len(),
+                            );
+                            let idx_lbl = self.clicker.points.len() + 1;
+                            let def_win = self.clicker.default_window_coord;
+                            self.clicker.points.insert(
+                                ins,
+                                ClickPoint {
+                                    enabled: true,
+                                    x,
+                                    y,
+                                    client_x: cx,
+                                    client_y: cy,
+                                    use_window_coord: def_win,
+                                    button: MouseButton::Left,
+                                    double_click: false,
+                                    note: format!("P{}", idx_lbl),
+                                    delay_ms: 50,
+                                    target_exe: proc_name.clone(),
+                                    target_title: title.clone(),
+                                },
+                            );
+                            self.sel_points.select_only(ins);
+                            self.trigger_item_highlight(ListTarget::ClickPoints, ins);
+                            self.sync_clicker_and_save();
+                            self.toast(format!("已新增 P{} ({}, {}) {}", idx_lbl, cx, cy, proc_name));
+                        }
+                        DragMode::ClickPointRepick(i) => {
+                            self.push_clicker_undo();
+                            if let Some(pt) = self.clicker.points.get_mut(i) {
+                                pt.x = x;
+                                pt.y = y;
+                                pt.client_x = cx;
+                                pt.client_y = cy;
+                                pt.target_exe = proc_name.clone();
+                                pt.target_title = title.clone();
+                                self.sync_clicker_and_save();
+                                self.toast(format!("已更新 #{} → {}", i + 1, proc_name));
+                            }
+                        }
+                        DragMode::TargetWindow => {
+                            if !proc_name.is_empty() {
+                                let stem = proc_name
+                                    .strip_suffix(".exe")
+                                    .or_else(|| proc_name.strip_suffix(".EXE"))
+                                    .unwrap_or(&proc_name)
+                                    .to_string();
+                                if self.show_new_profile_modal {
+                                    self.new_profile_exe = proc_name.clone();
+                                    if self.new_profile_name.trim().is_empty() {
+                                        self.new_profile_name = stem.clone();
+                                    }
+                                    self.toast(format!("新設定檔程式 → {}", stem));
+                                } else {
+                                    self.profile.saved_target_exe = proc_name.clone();
+                                    self.profile.scope = ScopeMode::Process {
+                                        process_name: proc_name.clone(),
+                                        window_title: title.clone(),
+                                    };
+                                    if self.show_rename_modal {
+                                        self.rename_draft = stem.clone();
+                                    }
+                                    self.sync_and_save();
+                                    self.toast(format!("目標程式 → {}", stem));
+                                }
+                            }
+                        }
+                        DragMode::MacroStepPos(ridx, sidx) => {
+                            self.push_undo_snapshot();
+                            if let Some(rule) = self.profile.rules.get_mut(ridx) {
+                                if let Some(step) = rule.steps.get_mut(sidx) {
+                                    if let MacroAction::MouseMoveAbs {
+                                        x: sx,
+                                        y: sy,
+                                        client_x: scx,
+                                        client_y: scy,
+                                        target_exe,
+                                        ..
+                                    } = &mut step.action
+                                    {
+                                        *sx = x;
+                                        *sy = y;
+                                        *scx = cx;
+                                        *scy = cy;
+                                        *target_exe = proc_name.clone();
+                                        self.sync_and_save();
+                                        self.toast(format!(
+                                            "步驟座標 → ({}, {}) {}",
+                                            x, y, proc_name
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        DragMode::None => {}
+                    }
+                }
+                self.drag_mode = DragMode::None;
+                self.drag_started_at = None;
+                self.drag_cooldown_until = Some(Instant::now() + Duration::from_millis(300));
+                self.drag_preview.clear();
+                ctx.set_cursor_icon(egui::CursorIcon::Default);
+            } else {
+                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+        }
+    }
+
+    fn apply_captured_combo(&mut self, target: CaptureTarget, combo: KeyCombo) {
+        match target {
+            CaptureTarget::ToggleHotkey => self.profile.toggle_hotkey = combo,
+            CaptureTarget::EnableHotkey => self.profile.enable_hotkey = combo,
+            CaptureTarget::DisableHotkey => self.profile.disable_hotkey = combo,
+            CaptureTarget::PauseHotkey => self.profile.pause_hotkey = combo,
+            CaptureTarget::RecordHotkey => self.profile.record_hotkey = combo,
+            CaptureTarget::ClickerHotkey => {
+                self.clicker.hotkey = combo;
+                self.sync_clicker_and_save();
+                return;
+            }
+            CaptureTarget::ProfileHotkeyIdx(i) => {
+                if let Some(ph) = self.settings.profile_hotkeys.get_mut(i) {
+                    ph.combo = combo;
+                    config::save_settings(&self.settings);
+                    self.engine
+                        .update_profile_hotkeys(self.settings.profile_hotkeys.clone());
+                }
+                return;
+            }
+            CaptureTarget::BindingKey(idx) => {
+                self.push_undo_snapshot();
+                if let Some(b) = self.profile.key_bindings.get_mut(idx) {
+                    b.combo = combo;
+                }
+            }
+            CaptureTarget::RuleTrigger(idx) => {
+                self.push_undo_snapshot();
+                if let Some(rule) = self.profile.rules.get_mut(idx) {
+                    rule.trigger = combo;
+                }
+            }
+            CaptureTarget::StepCombo(ridx, sidx) => {
+                self.push_undo_snapshot();
+                if let Some(rule) = self.profile.rules.get_mut(ridx) {
+                    if let Some(step) = rule.steps.get_mut(sidx) {
+                        match &mut step.action {
+                            MacroAction::KeyTap {
+                                combo: c,
+                                press_mode,
+                                ..
+                            } => {
+                                if combo.key.is_scroll() {
+                                    *press_mode = PressMode::Tap;
+                                }
+                                *c = combo;
+                            }
+                            MacroAction::KeyDown { combo: c }
+                            | MacroAction::KeyUp { combo: c } => *c = combo,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        self.sync_and_save();
+    }
+
+    /// Returns `true` if clicked (so parent row click handler knows an inner button handled it).
+    pub(super) fn capture_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        target: CaptureTarget,
+        display_text: String,
+    ) -> bool {
+        let t = self.t();
+        let active = self.capture_target.as_ref() == Some(&target);
+        let mut clicked = false;
+        if active {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Button::new(RichText::new(t.btn_capturing).color(self.pal.accent_fg()))
+                        .fill(self.pal.accent)
+                        .rounding(Rounding::same(6.0)),
+                );
+                if ui.small_button(t.btn_cancel).clicked() {
+                    self.cancel_capture();
+                    clicked = true;
+                }
+            });
+        } else if ui
+            .add(
+                egui::Button::new(RichText::new(display_text).color(self.pal.text_main))
+                    .fill(self.pal.bg_row)
+                    .stroke(Stroke::new(1.0_f32, self.pal.border))
+                    .rounding(Rounding::same(6.0)),
+            )
+            .clicked()
+        {
+            self.begin_capture(target);
+            clicked = true;
+        }
+        clicked
+    }
+
+    fn any_list_dragging(&self) -> bool {
+        self.macro_drag_src.is_some()
+            || self.bind_drag_src.is_some()
+            || self.rule_list_drag_src.is_some()
+            || self.step_drag_src.is_some()
+            || self.point_drag_src.is_some()
+            || self.hotkey_drag_src.is_some()
+    }
+}
+
+impl eframe::App for YumeKeyApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.hwnd_registered {
+            let hwnd = engine::find_own_main_hwnd();
+            if hwnd != 0 {
+                engine::apply_rounded_corners(hwnd);
+                TrayController::register_main_hwnd(hwnd);
+                self.main_hwnd = hwnd;
+                self.hwnd_registered = true;
+            }
+        }
+
+        if self.hwnd_registered && !self.startup_window_applied {
+            self.startup_window_applied = true;
+            if self.settings.lightweight_mode {
+                TrayController::hide_main_window();
+            } else if self.settings.start_minimized {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+        }
+
+        handle_frameless_resize(ctx);
+
+        // Global Undo / Redo shortcuts (Ctrl+Z, Ctrl+Y / Ctrl+Shift+Z)
+        if !ctx.wants_keyboard_input() && self.capture_target.is_none() {
+            let (do_undo, do_redo) = ctx.input(|i| {
+                let z = i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Z);
+                let y = (i.modifiers.ctrl && i.key_pressed(egui::Key::Y))
+                    || (i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Z));
+                (z, y)
+            });
+            if do_undo {
+                if self.tab == SurfaceTab::Clicker {
+                    self.perform_clicker_undo();
+                } else {
+                    self.perform_undo();
+                }
+            } else if do_redo {
+                if self.tab == SurfaceTab::Clicker {
+                    self.perform_clicker_redo();
+                } else {
+                    self.perform_redo();
+                }
+            }
+        }
+
+        let (master_on, paused, typing, recording, rec_len, clicker_on, target_ok) =
+            if let Ok(s) = self.engine.state.lock() {
+                (
+                    s.master_enabled,
+                    s.paused,
+                    s.is_typing_now(),
+                    s.recording,
+                    s.record_buffer.len(),
+                    s.clicker_running,
+                    s.target_matched,
+                )
+            } else {
+                (true, false, false, false, 0, false, true)
+            };
+
+        self.poll_async(ctx, master_on);
+        ctx.request_repaint_after(Duration::from_millis(40));
+
+        let t = self.t();
+        let pal = self.pal;
+        let settings_anim = ctx.animate_bool(
+            egui::Id::new("settings_open_anim"),
+            self.tab == SurfaceTab::Settings,
+        );
+
+        // Integrated Frameless Custom Title Bar
+        egui::TopBottomPanel::top("custom_titlebar")
+            .frame(
+                egui::Frame::none()
+                    .fill(pal.bg_bar)
+                    .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                    .stroke(Stroke::new(1.0_f32, pal.border)),
+            )
+            .show(ctx, |ui| {
+                let tb_bg = ui.interact(
+                    ui.max_rect(),
+                    ui.id().with("tb_bg_drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                if tb_bg.double_clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                } else if tb_bg.drag_started() {
+                    if self.main_hwnd != 0 {
+                        engine::begin_native_titlebar_drag(self.main_hwnd);
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                }
+
+                ui.horizontal(|ui| {
+                    if let Some(tex) = &self.logo_texture {
+                        let is_set = self.tab == SurfaceTab::Settings;
+                        let popup_id = ui.make_persistent_id("logo_dropdown_menu");
+                        let (slot_rect, logo_resp) =
+                            ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
+                        let hover_t = ui
+                            .ctx()
+                            .animate_bool(egui::Id::new("logo_hover_zoom"), logo_resp.hovered());
+                        let icon_sz = 23.0 + 3.5 * hover_t;
+                        let icon_rect =
+                            Rect::from_center_size(slot_rect.center(), Vec2::splat(icon_sz));
+                        if is_set || hover_t > 0.01 {
+                            ui.painter().rect(
+                                slot_rect,
+                                Rounding::same(8.0),
+                                pal.accent.linear_multiply(if is_set {
+                                    0.24
+                                } else {
+                                    0.12 * hover_t
+                                }),
+                                Stroke::new(
+                                    if is_set { 1.6_f32 } else { 1.0_f32 },
+                                    pal.accent
+                                        .linear_multiply(if is_set { 1.0 } else { hover_t }),
+                                ),
+                            );
+                        }
+                        egui::Image::new((tex.id(), Vec2::splat(icon_sz))).paint_at(ui, icon_rect);
+
+                        if logo_resp.clicked() {
+                            ui.memory_mut(|m| m.toggle_popup(popup_id));
+                        }
+
+                        egui::popup_below_widget(
+                            ui,
+                            popup_id,
+                            &logo_resp,
+                            egui::PopupCloseBehavior::CloseOnClick,
+                            |ui| {
+                                ui.set_min_width(148.0);
+                                let menu_item = |ui: &mut egui::Ui, lbl: &str| {
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(150.0, 26.0),
+                                        egui::Sense::click(),
+                                    );
+                                    if ui.is_rect_visible(rect) {
+                                        if resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                Rounding::same(5.0),
+                                                pal.accent.linear_multiply(0.24),
+                                            );
+                                        }
+                                        ui.painter().text(
+                                            Pos2::new(rect.left() + 8.0, rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            lbl,
+                                            egui::FontId::proportional(12.0),
+                                            if resp.hovered() {
+                                                pal.accent
+                                            } else {
+                                                pal.text_main
+                                            },
+                                        );
+                                    }
+                                    resp
+                                };
+                                let set_lbl = if is_set {
+                                    t.menu_back_home
+                                } else {
+                                    t.nav_settings
+                                };
+                                if menu_item(ui, set_lbl).clicked() {
+                                    self.tab = if is_set {
+                                        SurfaceTab::Macro
+                                    } else {
+                                        SurfaceTab::Settings
+                                    };
+                                }
+                                ui.separator();
+                                if menu_item(ui, t.menu_open_folder).clicked() {
+                                    let _ = std::process::Command::new("explorer")
+                                        .arg(config::profiles_dir())
+                                        .spawn();
+                                }
+                                if menu_item(ui, t.menu_save_profile).clicked() {
+                                    self.sync_and_save();
+                                    self.toast(format!("{} {}", t.btn_save, self.profile.name));
+                                }
+                                if menu_item(ui, t.menu_import_profile).clicked() {
+                                    self.open_profile_dialog();
+                                }
+                            },
+                        );
+                    }
+
+                    ui.label(pal.styled("YumeKey", TextRole::Title, true));
+
+                    let cur_name = self.profile.name.clone();
+                    let list: Vec<(String, String)> = self
+                        .profiles
+                        .iter()
+                        .map(|(f, p)| (f.clone(), p.name.clone()))
+                        .collect();
+                    let mut pick_file: Option<String> = None;
+                    egui::ComboBox::from_id_salt("header_profile")
+                        .selected_text(RichText::new(cur_name).size(12.0))
+                        .width(96.0)
+                        .show_ui(ui, |ui| {
+                            for (f, n) in &list {
+                                if ui
+                                    .selectable_label(
+                                        *f == self.active_file,
+                                        RichText::new(n).size(12.0),
+                                    )
+                                    .clicked()
+                                {
+                                    pick_file = Some(f.clone());
+                                }
+                            }
+                        });
+                    if let Some(f) = pick_file {
+                        self.switch_profile(&f);
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("＋").size(12.0))
+                                .min_size(Vec2::new(24.0, 22.0))
+                                .rounding(Rounding::same(5.0)),
+                        )
+                        .clicked()
+                    {
+                        self.new_profile_name.clear();
+                        self.new_profile_exe.clear();
+                        self.show_new_profile_modal = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(t.btn_rename).size(12.0))
+                                .min_size(Vec2::new(0.0, 22.0))
+                                .rounding(Rounding::same(5.0)),
+                        )
+                        .clicked()
+                    {
+                        self.rename_draft = self.profile.name.clone();
+                        self.show_rename_modal = true;
+                    }
+                    if self.profiles.len() > 1 && red_delete_button(ui, t.btn_del, &pal).clicked() {
+                        self.show_delete_profile_modal = true;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("✕").size(13.0))
+                                    .fill(Color32::TRANSPARENT)
+                                    .min_size(Vec2::new(26.0, 22.0)),
+                            )
+                            .clicked()
+                        {
+                            if self.settings.minimize_to_tray {
+                                TrayController::hide_main_window();
+                            } else {
+                                TrayController::remove_icon();
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if is_max { "❐" } else { "☐" }).size(12.0),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .min_size(Vec2::new(26.0, 22.0)),
+                            )
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("─").size(12.0))
+                                    .fill(Color32::TRANSPARENT)
+                                    .min_size(Vec2::new(26.0, 22.0)),
+                            )
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+
+                        ui.separator();
+
+                        let mut sw = master_on;
+                        if toggle_switch(ui, &mut sw, &pal).clicked() {
+                            self.engine.set_master(sw);
+                        }
+                        let (status_txt, status_col) = if recording {
+                            (format!("{}({})", t.status_recording, rec_len), pal.dot_off)
+                        } else if typing {
+                            (t.status_typing.to_string(), Color32::from_rgb(240, 184, 72))
+                        } else if paused {
+                            (t.status_paused.to_string(), Color32::from_rgb(240, 184, 72))
+                        } else if master_on {
+                            (t.status_on.to_string(), pal.dot_on)
+                        } else {
+                            (t.status_off.to_string(), pal.text_muted)
+                        };
+                        ui.label(RichText::new(status_txt).size(12.0).color(status_col));
+
+                        ui.separator();
+
+                        let is_proc = matches!(self.profile.scope, ScopeMode::Process { .. });
+                        let stem = self.current_target_exe_stem();
+                        if !stem.is_empty() {
+                            let dot = if is_proc && target_ok { "●" } else { "○" };
+                            let col = if is_proc && target_ok {
+                                pal.dot_on
+                            } else {
+                                pal.text_muted
+                            };
+                            ui.label(
+                                RichText::new(format!("{} {}", dot, stem))
+                                    .size(12.0)
+                                    .color(col),
+                            );
+                        }
+
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        if compact_text_option(ui, t.status_global, !is_proc, &pal).clicked()
+                            && is_proc
+                        {
+                            if let ScopeMode::Process { process_name, .. } = &self.profile.scope {
+                                if !process_name.is_empty() {
+                                    self.profile.saved_target_exe = process_name.clone();
+                                }
+                            }
+                            self.profile.scope = ScopeMode::Global;
+                            self.sync_and_save();
+                        }
+                        ui.label(RichText::new("|").size(12.0).color(pal.border));
+                        if compact_text_option(ui, t.status_local, is_proc, &pal).clicked()
+                            && !is_proc
+                        {
+                            let exe = if !self.profile.saved_target_exe.is_empty() {
+                                self.profile.saved_target_exe.clone()
+                            } else if !self.profile.name.is_empty() && self.profile.name != "空白"
+                            {
+                                format!("{}.exe", self.profile.name)
+                            } else {
+                                String::new()
+                            };
+                            self.profile.saved_target_exe = exe.clone();
+                            self.profile.scope = ScopeMode::Process {
+                                process_name: exe,
+                                window_title: String::new(),
+                            };
+                            self.sync_and_save();
+                        }
+                    });
+                });
+            });
+
+        // Admin Warning Banner
+        if !self.is_admin {
+            egui::TopBottomPanel::top("admin_warn")
+                .frame(
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(56, 40, 18))
+                        .inner_margin(egui::Margin::symmetric(12.0, 4.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(t.warn_not_admin)
+                                .size(11.5)
+                                .color(Color32::from_rgb(245, 194, 88)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(t.btn_relaunch_admin)
+                                            .size(11.5)
+                                            .color(pal.accent_fg()),
+                                    )
+                                    .fill(pal.accent)
+                                    .rounding(Rounding::same(5.0))
+                                    .small(),
+                                )
+                                .clicked()
+                            {
+                                engine::relaunch_as_admin();
+                            }
+                        });
+                    });
+                });
+        }
+
+        // Update Available Top Banner (matching Admin warning banner style!)
+        if let Some(upd) = self.available_update.clone() {
+            if !self.update_banner_dismissed {
+                egui::TopBottomPanel::top("update_banner")
+                    .frame(
+                        egui::Frame::none()
+                            .fill(if pal.is_light {
+                                pal.accent.linear_multiply(0.18)
+                            } else {
+                                Color32::from_rgb(24, 42, 62)
+                            })
+                            .inner_margin(egui::Margin::symmetric(12.0, 4.0)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {}（{} v{}）",
+                                    t.update_banner_prefix,
+                                    upd.version,
+                                    t.update_current_prefix,
+                                    engine::CURRENT_VERSION
+                                ))
+                                .size(11.5)
+                                .color(if pal.is_light {
+                                    pal.text_main
+                                } else {
+                                    Color32::from_rgb(138, 212, 255)
+                                }),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("✕")
+                                                    .size(11.0)
+                                                    .color(pal.text_muted),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .small(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.update_banner_dismissed = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(t.btn_download_update)
+                                                    .size(11.5)
+                                                    .color(pal.accent_fg()),
+                                            )
+                                            .fill(pal.accent)
+                                            .rounding(Rounding::same(5.0))
+                                            .small(),
+                                        )
+                                        .clicked()
+                                    {
+                                        engine::open_url_in_browser(&upd.url);
+                                    }
+                                },
+                            );
+                        });
+                    });
+            }
+        }
+
+        // Top Navigation Bar: 巨集 | 滑鼠連點 | 備註  +  Editor Quick-Setting Popup Button
+        egui::TopBottomPanel::top("tabs")
+            .frame(
+                egui::Frame::none()
+                    .fill(pal.bg_root)
+                    .inner_margin(egui::Margin::symmetric(14.0, 6.0))
+                    .stroke(Stroke::new(1.0_f32, pal.border)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for (id, label) in [
+                        (SurfaceTab::Macro, t.nav_macro),
+                        (SurfaceTab::Clicker, t.nav_clicker),
+                        (SurfaceTab::Notes, t.nav_notes),
+                    ] {
+                        let active = self.tab == id;
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(label).size(13.5).color(
+                                    if active {
+                                        pal.accent_fg()
+                                    } else {
+                                        pal.text_muted
+                                    },
+                                ))
+                                .fill(if active { pal.accent } else { Color32::TRANSPARENT })
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(82.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            self.tab = id;
+                            self.ctx_menu = None;
+                        }
+                    }
+
+                    // Right-side Quick Popup Button + Optimal Window Size Button (to its right!)
+                    if self.tab == SurfaceTab::Macro && self.macro_sub == MacroSubTab::Editor {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let opt_btn = ui.add(
+                                egui::Button::new(
+                                    RichText::new(t.btn_best_window)
+                                        .size(12.0)
+                                        .color(pal.text_main),
+                                )
+                                .fill(pal.bg_card)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(82.0, 26.0)),
+                            );
+                            if opt_btn.clicked() {
+                                let ratio = (self.settings.ui_zoom / 1.10).clamp(0.85, 1.35);
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                                    (1180.0 * ratio).round(),
+                                    (790.0 * ratio).round(),
+                                )));
+                                self.toast(t.btn_best_window);
+                            }
+
+                            let popup_id = ui.make_persistent_id("editor_quick_settings_popup");
+                            if !ctx.input(|i| i.focused) && self.capture_target.is_none() {
+                                ui.memory_mut(|m| {
+                                    if m.is_popup_open(popup_id) {
+                                        m.close_popup();
+                                    }
+                                });
+                            }
+                            let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+                            let btn = ui.add(
+                                egui::Button::new(
+                                    RichText::new(t.btn_editor_quick_menu).size(12.0).color(
+                                        if is_open {
+                                            pal.accent_fg()
+                                        } else {
+                                            pal.text_main
+                                        },
+                                    ),
+                                )
+                                .fill(if is_open { pal.accent } else { pal.bg_card })
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(124.0, 26.0)),
+                            );
+                            if btn.clicked() {
+                                ui.memory_mut(|m| m.toggle_popup(popup_id));
+                            }
+
+                            egui::popup_below_widget(
+                                ui,
+                                popup_id,
+                                &btn,
+                                egui::PopupCloseBehavior::CloseOnClickOutside,
+                                |ui| {
+                                    self.ui_editor_quick_popup(ui);
+                                },
+                            );
+                        });
+                    }
+                });
+            });
+
+        // Left Vertical Sidebar for 巨集 (now with bottom quick toggles + ⚙ 設定 #1!) & Settings
+        if self.tab == SurfaceTab::Macro {
+            egui::SidePanel::left("macro_left_nav")
+                .resizable(false)
+                .exact_width(126.0)
+                .frame(
+                    egui::Frame::none()
+                        .fill(pal.bg_bar)
+                        .inner_margin(egui::Margin::symmetric(8.0, 10.0))
+                        .stroke(Stroke::new(1.0_f32, pal.border)),
+                )
+                .show(ctx, |ui| {
+                    for (sub, lbl) in [
+                        (MacroSubTab::List, t.nav_macro),
+                        (MacroSubTab::Keybinds, t.nav_keybinds),
+                        (MacroSubTab::Editor, t.nav_editor),
+                    ] {
+                        let sel = self.macro_sub == sub;
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(lbl).size(13.0).color(if sel {
+                                    pal.accent_fg()
+                                } else {
+                                    pal.text_muted
+                                }))
+                                .fill(if sel {
+                                    pal.accent
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(108.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            self.macro_sub = sub;
+                            self.ctx_menu = None;
+                            self.focused_list = None;
+                        }
+                        ui.add_space(4.0);
+                    }
+
+                    // Bottom section: Direct ⚙ 設定 button + compact 打字暫停 / 鎖 Alt+Tab toggles + ⓘ (lightweight button removed!)
+                    let mut guard_changed = false;
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("⚙ {}", t.nav_settings))
+                                        .size(13.0)
+                                        .color(pal.text_main),
+                                )
+                                .fill(pal.bg_row)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(108.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            self.tab = SurfaceTab::Settings;
+                            self.ctx_menu = None;
+                        }
+
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // Compact Alt+Tab toggle + ⓘ (dimmed while Master Switch is OFF so user sees blocking is suspended!)
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            let mut block_at =
+                                self.profile.game_guard.alt_tab == GuardMode::Block;
+                            let at_col = if block_at && !master_on {
+                                pal.text_muted
+                            } else {
+                                pal.text_main
+                            };
+                            if ui
+                                .checkbox(
+                                    &mut block_at,
+                                    RichText::new(t.sidebar_lock_alttab)
+                                        .size(11.5)
+                                        .color(at_col),
+                                )
+                                .changed()
+                            {
+                                self.profile.game_guard.alt_tab = if block_at {
+                                    GuardMode::Block
+                                } else {
+                                    GuardMode::Default
+                                };
+                                guard_changed = true;
+                            }
+                            self.hint_icon(
+                                ui,
+                                "當同時按下 Alt 與 Tab 時不切換視窗；關閉巨集總開關時會同步暫停封鎖",
+                            );
+                        });
+
+                        ui.add_space(2.0);
+
+                        // Compact Typing Guard toggle + ⓘ
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            guard_changed |= ui
+                                .checkbox(
+                                    &mut self.profile.typing_guard_enabled,
+                                    RichText::new(t.sidebar_typing_pause).size(11.5),
+                                )
+                                .changed();
+                            self.hint_icon(
+                                ui,
+                                "偵測到打字輸入狀態時，暫時停止巨集並解除 Alt+Tab 封鎖（跟隨此設定檔儲存）",
+                            );
+                        });
+                    });
+
+                    if guard_changed {
+                        self.sync_and_save();
+                    }
+                });
+        } else if self.tab == SurfaceTab::Settings {
+            let nav_w = (126.0 * settings_anim).max(16.0);
+            egui::SidePanel::left("settings_left_nav")
+                .resizable(false)
+                .exact_width(nav_w)
+                .frame(
+                    egui::Frame::none()
+                        .fill(pal.bg_bar)
+                        .inner_margin(egui::Margin::symmetric(8.0, 10.0))
+                        .stroke(Stroke::new(1.0_f32, pal.border)),
+                )
+                .show(ctx, |ui| {
+                    ui.multiply_opacity(settings_anim.clamp(0.15, 1.0));
+                    for (sub, lbl) in [
+                        (SettingsSubTab::ThemeZoom, t.set_tab_theme),
+                        (SettingsSubTab::SystemLang, t.set_tab_sys_lang),
+                        (SettingsSubTab::ToolsStartup, t.set_tab_tools),
+                        (SettingsSubTab::Hotkeys, t.set_tab_hotkeys),
+                    ] {
+                        let sel = self.settings_sub == sub;
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(lbl).size(12.5).color(if sel {
+                                    pal.accent_fg()
+                                } else {
+                                    pal.text_muted
+                                }))
+                                .fill(if sel {
+                                    pal.accent
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(108.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            self.settings_sub = sub;
+                            self.ctx_menu = None;
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+        }
+
+        // Main Content (Top guard bar removed from Macro page — moved to left sidebar #1!)
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(pal.bg_root)
+                    .inner_margin(egui::Margin::symmetric(14.0, 8.0)),
+            )
+            .show(ctx, |ui| match self.tab {
+                SurfaceTab::Macro => match self.macro_sub {
+                    MacroSubTab::List => self.ui_macro_simple(ui),
+                    MacroSubTab::Keybinds => self.ui_keybinds(ui),
+                    MacroSubTab::Editor => self.ui_editor_razer(ui, recording),
+                },
+                SurfaceTab::Clicker => self.ui_clicker(ui, clicker_on),
+                SurfaceTab::Notes => self.ui_notes(ui, ctx),
+                SurfaceTab::Settings => {
+                    ui.multiply_opacity(settings_anim.clamp(0.15, 1.0));
+                    let slide = (1.0 - settings_anim) * 16.0;
+                    if slide > 0.2 {
+                        ui.add_space(slide);
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("scroll_settings")
+                        .show(ui, |ui| self.ui_settings(ui, ctx));
+                }
+            });
+
+        // Floating toast pill
+        let floating_msg: Option<(String, Color32)> = if self.drag_mode != DragMode::None {
+            Some((self.drag_preview.clone(), pal.accent))
+        } else if let Some((msg, ts)) = &self.status_toast {
+            if ts.elapsed() < Duration::from_millis(2200) {
+                Some((msg.clone(), pal.dot_on))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((msg, col)) = floating_msg {
+            if !msg.is_empty() {
+                let rect = ctx.screen_rect();
+                egui::Area::new(egui::Id::new("floating_toast_pill"))
+                    .fixed_pos(Pos2::new(rect.left() + 14.0, rect.bottom() - 34.0))
+                    .order(egui::Order::Foreground)
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        egui::Frame::none()
+                            .fill(pal.bg_card)
+                            .stroke(Stroke::new(1.0_f32, col))
+                            .rounding(Rounding::same(6.0))
+                            .inner_margin(egui::Margin::symmetric(10.0, 4.0))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(msg).size(11.5).color(col));
+                            });
+                    });
+            }
+        }
+
+        // Floating Drag Ghost
+        if self.any_list_dragging() && !self.drag_ghost_label.is_empty() {
+            if let Some(pos) = ctx.pointer_interact_pos() {
+                egui::Area::new(egui::Id::new("drag_ghost_overlay"))
+                    .fixed_pos(pos + Vec2::new(14.0, -14.0))
+                    .order(egui::Order::Tooltip)
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        egui::Frame::none()
+                            .fill(pal.bg_card)
+                            .stroke(Stroke::new(1.6_f32, pal.accent))
+                            .rounding(Rounding::same(7.0))
+                            .shadow(egui::Shadow {
+                                offset: Vec2::new(0.0, 4.0),
+                                blur: 12.0,
+                                spread: 0.0,
+                                color: Color32::from_black_alpha(110),
+                            })
+                            .inner_margin(egui::Margin::symmetric(12.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("⠿  {}", self.drag_ghost_label))
+                                        .color(pal.text_main)
+                                        .strong(),
+                                );
+                            });
+                    });
+            }
+        }
+
+        self.render_modals(ctx);
+    }
+}
+
+impl YumeKeyApp {
+    /// Macro Main List with FULL-ROW Single/Ctrl/Shift click (#7, #10), FULL-ROW Right-Click menu (#2),
+    /// Clipped Marquee, and ↑↓ / Shift+↑↓ keyboard selection (#11)!
+    fn ui_macro_simple(&mut self, ui: &mut egui::Ui) {
+        let t = self.t();
+        let pal = self.pal;
+        let mut changed = false;
+        let mut cap_req: Option<CaptureTarget> = None;
+        let mut move_rule: Option<(usize, usize)> = None;
+        let mut ctx_toggle = false;
+        let mut ctx_dup = false;
+        let mut ctx_cut = false;
+        let mut ctx_copy = false;
+        let mut ctx_paste = false;
+        let mut ctx_del = false;
+        let mut ctx_edit: Option<usize> = None;
+        let pointer_pos = ui.ctx().input(|i| i.pointer.latest_pos());
+
+        let rlen = self.profile.rules.len();
+        if let Some(nav_idx) = self.handle_list_keyboard_nav(ui, ListTarget::MacroList, rlen, true)
+        {
+            self.scroll_to_item = Some((ListTarget::MacroList, nav_idx));
+        }
+
+        if !ui.ctx().wants_keyboard_input() && self.capture_target.is_none() {
+            let (do_cut, do_copy, do_paste) = ui.input(|i| {
+                (
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::X),
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::C),
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::V),
+                )
+            });
+            if do_cut && !self.sel_macros.is_empty() {
+                ctx_cut = true;
+            }
+            if do_copy && !self.sel_macros.is_empty() {
+                ctx_copy = true;
+            }
+            if do_paste && !self.rule_clipboard.is_empty() {
+                ctx_paste = true;
+            }
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(t.nav_macro).strong());
+            self.hint_icon(
+                ui,
+                "單擊任一列即可單選；支援 Ctrl/Shift 多選、↑↓ / Shift+↑↓、空白處框選與整列右鍵選單",
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !self.redo_stack.is_empty(),
+                        egui::Button::new(RichText::new("↷").size(12.0))
+                            .min_size(Vec2::new(22.0, 22.0)),
+                    )
+                    .clicked()
+                {
+                    self.perform_redo();
+                }
+                if ui
+                    .add_enabled(
+                        !self.undo_stack.is_empty(),
+                        egui::Button::new(RichText::new("↶").size(12.0))
+                            .min_size(Vec2::new(22.0, 22.0)),
+                    )
+                    .clicked()
+                {
+                    self.perform_undo();
+                }
+            });
+        });
+        ui.add_space(4.0);
+
+        if self.profile.rules.is_empty() {
+            ui.label(RichText::new("此設定檔目前為空白。").color(pal.text_muted));
+            return;
+        }
+
+        let mut row_rects: Vec<(usize, Rect)> = Vec::new();
+        let mut row_child_hit: Vec<bool> = Vec::new();
+        let avail_h = ui.available_height().max(120.0);
+        let scroll_out = egui::ScrollArea::vertical()
+            .id_salt("scroll_macro_list")
+            .drag_to_scroll(false)
+            .max_height(avail_h)
+            .show(ui, |ui| {
+                ui.set_min_height((avail_h - 6.0).max(80.0));
+                let rule_len = self.profile.rules.len();
+                let list_top_y = ui.cursor().top();
+                let row_pitch = if self.drag_measured_pitch > 10.0 && self.macro_drag_src.is_some()
+                {
+                    self.drag_measured_pitch
+                } else {
+                    48.0
+                };
+                if let (Some(_), Some(p)) = (self.macro_drag_src, pointer_pos) {
+                    let max_slot = rule_len.saturating_sub(1);
+                    self.drag_hover_idx = Some(compute_drag_slot(
+                        p.y,
+                        list_top_y,
+                        row_pitch,
+                        max_slot,
+                        self.drag_hover_idx,
+                    ));
+                }
+
+                let mut visual_idx = 0usize;
+                for idx in 0..rule_len {
+                    if let Some(src) = self.macro_drag_src {
+                        if src == idx {
+                            continue;
+                        }
+                        if self.drag_hover_idx == Some(visual_idx) {
+                            let _ = draw_drop_slot_placeholder(
+                                ui,
+                                ("macro_slot", visual_idx),
+                                40.0,
+                                &pal,
+                            );
+                        }
+                    }
+                    let (enabled, name, note, trigger_disp, mode) = {
+                        let r = &self.profile.rules[idx];
+                        (
+                            r.enabled,
+                            r.name.clone(),
+                            r.note.clone(),
+                            r.trigger.display(),
+                            r.trigger_mode,
+                        )
+                    };
+                    let is_sel = self.sel_macros.contains(idx);
+                    let card_fill = if !enabled {
+                        pal.bg_disabled
+                    } else if is_sel {
+                        pal.accent.linear_multiply(0.18)
+                    } else {
+                        pal.bg_card
+                    };
+                    let card_stroke = if is_sel { pal.accent } else { pal.border };
+                    let mut child_hit = false;
+
+                    let card_resp = egui::Frame::none()
+                        .fill(card_fill)
+                        .rounding(Rounding::same(8.0))
+                        .stroke(Stroke::new(1.0_f32, card_stroke))
+                        .inner_margin(egui::Margin::same(10.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let handle = ui.add(
+                                    egui::Label::new(
+                                        RichText::new("⠿").color(pal.text_muted).size(15.0),
+                                    )
+                                    .sense(egui::Sense::click_and_drag()),
+                                );
+                                if self.macro_drag_src.is_none()
+                                    && (handle.is_pointer_button_down_on() || handle.drag_started())
+                                {
+                                    self.macro_drag_src = Some(idx);
+                                    self.drag_hover_idx = Some(idx);
+                                    self.drag_ghost_label = name.clone();
+                                    child_hit = true;
+                                }
+
+                                let mut en = enabled;
+                                let cb = ui.checkbox(&mut en, "");
+                                if cb.clicked() || cb.changed() {
+                                    child_hit = true;
+                                }
+                                if cb.changed() {
+                                    self.push_undo_snapshot();
+                                    self.profile.rules[idx].enabled = en;
+                                    changed = true;
+                                }
+
+                                ui.label(RichText::new(&name).size(14.5).strong().color(if en {
+                                    pal.text_main
+                                } else {
+                                    pal.text_muted
+                                }));
+                                if !en {
+                                    ui.label(
+                                        RichText::new(t.status_disabled_tag)
+                                            .size(11.0)
+                                            .color(pal.text_muted),
+                                    );
+                                }
+                                if !note.is_empty() {
+                                    ui.label(RichText::new(note).size(12.0).color(pal.text_muted));
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let mode_lbl = match mode {
+                                            TriggerMode::Hold => t.mode_hold,
+                                            TriggerMode::Toggle => t.mode_toggle,
+                                            TriggerMode::Once => t.mode_once,
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(mode_lbl)
+                                                        .size(12.0)
+                                                        .color(pal.text_muted),
+                                                )
+                                                .fill(pal.bg_row)
+                                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                                .rounding(Rounding::same(5.0))
+                                                .min_size(Vec2::new(46.0, 24.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.push_undo_snapshot();
+                                            self.profile.rules[idx].trigger_mode = match mode {
+                                                TriggerMode::Hold => TriggerMode::Toggle,
+                                                TriggerMode::Toggle => TriggerMode::Once,
+                                                TriggerMode::Once => TriggerMode::Hold,
+                                            };
+                                            changed = true;
+                                            child_hit = true;
+                                        }
+
+                                        let is_cap = self.capture_target
+                                            == Some(CaptureTarget::RuleTrigger(idx));
+                                        let btn_txt = if is_cap {
+                                            t.btn_capturing.to_string()
+                                        } else {
+                                            trigger_disp
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(btn_txt).size(12.5).color(
+                                                        if is_cap {
+                                                            pal.accent_fg()
+                                                        } else {
+                                                            pal.text_main
+                                                        },
+                                                    ),
+                                                )
+                                                .fill(if is_cap { pal.accent } else { pal.bg_row })
+                                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                                .rounding(Rounding::same(5.0))
+                                                .min_size(Vec2::new(72.0, 24.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            if is_cap {
+                                                self.cancel_capture();
+                                            } else {
+                                                cap_req = Some(CaptureTarget::RuleTrigger(idx));
+                                            }
+                                            child_hit = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+
+                    let rr = card_resp.response.rect;
+                    row_rects.push((idx, rr));
+                    row_child_hit.push(child_hit);
+                    if self.scroll_to_item == Some((ListTarget::MacroList, idx)) {
+                        card_resp.response.scroll_to_me(Some(egui::Align::Center));
+                        self.scroll_to_item = None;
+                    }
+                    if self.settings.highlight_new_item {
+                        if let Some((ListTarget::MacroList, fi, ts)) = self.flash_item {
+                            if fi == idx {
+                                paint_new_item_glow(ui, rr, ts.elapsed().as_secs_f32(), &pal);
+                            }
+                        }
+                    }
+
+                    visual_idx += 1;
+                    ui.add_space(5.0);
+                }
+                if self.macro_drag_src.is_some() && self.drag_hover_idx == Some(visual_idx) {
+                    let _ = draw_drop_slot_placeholder(ui, ("macro_slot", visual_idx), 40.0, &pal);
+                }
+                if rule_len > 0 && self.macro_drag_src.is_some() {
+                    let measured = (ui.cursor().top() - list_top_y) / (rule_len as f32);
+                    if measured > 15.0 && measured < 120.0 {
+                        self.drag_measured_pitch = measured;
+                    }
+                }
+            });
+
+        self.handle_list_pointer_interaction(
+            ui,
+            ListTarget::MacroList,
+            scroll_out.inner_rect,
+            &row_rects,
+            &row_child_hit,
+            self.macro_drag_src.is_some(),
+        );
+
+        let cur_idx = self.sel_macros.cursor;
+        let cur_en = cur_idx
+            .and_then(|i| self.profile.rules.get(i))
+            .map(|r| r.enabled)
+            .unwrap_or(true);
+        let has_rc = !self.rule_clipboard.is_empty();
+        self.render_floating_context_menu(ui.ctx(), ListTarget::MacroList, |ui, close| {
+            if ui
+                .button(if cur_en { "停用選定" } else { "啟用選定" })
+                .clicked()
+            {
+                ctx_toggle = true;
+                *close = true;
+            }
+            if let Some(i) = cur_idx {
+                if ui.button("在編輯器開啟").clicked() {
+                    ctx_edit = Some(i);
+                    *close = true;
+                }
+            }
+            if ui.button("複製副本").clicked() {
+                ctx_dup = true;
+                *close = true;
+            }
+            if ui.button("剪下 (Ctrl+X)").clicked() {
+                ctx_cut = true;
+                *close = true;
+            }
+            if ui.button("複製 (Ctrl+C)").clicked() {
+                ctx_copy = true;
+                *close = true;
+            }
+            if has_rc && ui.button("貼上 (Ctrl+V)").clicked() {
+                ctx_paste = true;
+                *close = true;
+            }
+            ui.separator();
+            if ui
+                .button(RichText::new("刪除選定").color(pal.danger))
+                .clicked()
+            {
+                ctx_del = true;
+                *close = true;
+            }
+        });
+
+        if ui.input(|i| i.pointer.any_released()) {
+            if let (Some(src), Some(slot)) = (self.macro_drag_src, self.drag_hover_idx) {
+                move_rule = Some((src, slot));
+            }
+            self.macro_drag_src = None;
+            self.drag_hover_idx = None;
+            self.drag_ghost_label.clear();
+        }
+        if let Some((from, slot)) = move_rule {
+            self.push_undo_snapshot();
+            if apply_visual_reorder(&mut self.profile.rules, from, slot).is_some() {
+                self.sel_macros.clear();
+                changed = true;
+            }
+        }
+        if let Some(i) = ctx_edit {
+            self.selected_rule_idx = i;
+            self.sel_rule_items.select_only(i);
+            self.macro_sub = MacroSubTab::Editor;
+        }
+        if ctx_toggle {
+            self.push_undo_snapshot();
+            for i in self.sel_macros.sorted_indices() {
+                if let Some(r) = self.profile.rules.get_mut(i) {
+                    r.enabled = !r.enabled;
+                }
+            }
+            changed = true;
+        }
+        if ctx_copy || ctx_cut {
+            let idxs = self.sel_macros.sorted_indices();
+            self.rule_clipboard = idxs
+                .iter()
+                .filter_map(|&i| self.profile.rules.get(i).cloned())
+                .collect();
+            if ctx_cut {
+                self.push_undo_snapshot();
+                for i in idxs.into_iter().rev() {
+                    if i < self.profile.rules.len() {
+                        self.profile.rules.remove(i);
+                    }
+                }
+                self.sel_macros.clear();
+                changed = true;
+                self.toast(format!("已剪下 {} 個巨集", self.rule_clipboard.len()));
+            } else {
+                self.toast(format!("已複製 {} 個巨集", self.rule_clipboard.len()));
+            }
+        }
+        if ctx_dup {
+            self.push_undo_snapshot();
+            let idxs = self.sel_macros.sorted_indices();
+            let ins = idxs
+                .last()
+                .map(|m| (m + 1).min(self.profile.rules.len()))
+                .unwrap_or(self.profile.rules.len());
+            let mut copies = Vec::new();
+            for &i in &idxs {
+                if let Some(mut c) = self.profile.rules.get(i).cloned() {
+                    c.id = format!("rule_d_{}_{}", self.profile.rules.len() + copies.len() + 1, i);
+                    c.name = format!("{} 複製", c.name);
+                    copies.push(c);
+                }
+            }
+            for (off, c) in copies.into_iter().enumerate() {
+                self.profile.rules.insert(ins + off, c);
+            }
+            self.sel_macros.select_only(ins);
+            self.trigger_item_highlight(ListTarget::MacroList, ins);
+            changed = true;
+        }
+        if ctx_paste && !self.rule_clipboard.is_empty() {
+            self.push_undo_snapshot();
+            let ins = insert_index_for(
+                &self.sel_macros.items,
+                self.sel_macros.cursor,
+                self.profile.rules.len(),
+            );
+            for (off, mut c) in self.rule_clipboard.iter().cloned().enumerate() {
+                c.id = format!("rule_p_{}_{}", self.profile.rules.len() + off + 1, off);
+                self.profile.rules.insert(ins + off, c);
+            }
+            self.sel_macros.select_only(ins);
+            self.trigger_item_highlight(ListTarget::MacroList, ins);
+            changed = true;
+        }
+        if ctx_del {
+            self.push_undo_snapshot();
+            for i in self.sel_macros.sorted_indices().into_iter().rev() {
+                if i < self.profile.rules.len() {
+                    self.profile.rules.remove(i);
+                }
+            }
+            self.sel_macros.clear();
+            changed = true;
+        }
+        if let Some(target) = cap_req {
+            self.begin_capture(target);
+        }
+        if changed {
+            self.sync_and_save();
+        }
+    }
+
+    fn ui_keybinds(&mut self, ui: &mut egui::Ui) {
+        let t = self.t();
+        let pal = self.pal;
+        let mut changed = false;
+        let pointer_pos = ui.ctx().input(|i| i.pointer.latest_pos());
+        let mut ctx_cut = false;
+        let mut ctx_copy = false;
+        let mut ctx_paste = false;
+        let mut ctx_del_sel = false;
+        let mut ctx_consolidate = false;
+
+        let blen = self.profile.key_bindings.len();
+        if let Some(nav_idx) = self.handle_list_keyboard_nav(ui, ListTarget::Keybinds, blen, true) {
+            self.scroll_to_item = Some((ListTarget::Keybinds, nav_idx));
+        }
+
+        if !ui.ctx().wants_keyboard_input() && self.capture_target.is_none() {
+            let (do_cut, do_copy, do_paste) = ui.input(|i| {
+                (
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::X),
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::C),
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::V),
+                )
+            });
+            if do_cut && !self.sel_binds.is_empty() {
+                ctx_cut = true;
+            }
+            if do_copy && !self.sel_binds.is_empty() {
+                ctx_copy = true;
+            }
+            if do_paste && !self.bind_clipboard.is_empty() {
+                ctx_paste = true;
+            }
+        }
+
+        pal.card().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(t.nav_keybinds).strong());
+                self.hint_icon(
+                    ui,
+                    "支援單擊單選、Ctrl/Shift 多選、↑↓ / Shift+↑↓、框選與右鍵合併鍵位同步全部規則",
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("＋").clicked() {
+                        self.push_undo_snapshot();
+                        let ins = insert_index_for(
+                            &self.sel_binds.items,
+                            self.sel_binds.cursor,
+                            self.profile.key_bindings.len(),
+                        );
+                        self.profile.key_bindings.insert(
+                            ins,
+                            KeyBinding {
+                                name: format!("操作{}", self.profile.key_bindings.len() + 1),
+                                combo: KeyCombo::single(KeyCode::Space),
+                            },
+                        );
+                        self.sel_binds.select_only(ins);
+                        self.focused_list = Some(ListTarget::Keybinds);
+                        self.trigger_item_highlight(ListTarget::Keybinds, ins);
+                        changed = true;
+                    }
+                    if self.sel_binds.len() >= 2 && ui.button("合併選定").clicked() {
+                        ctx_consolidate = true;
+                    }
+                    if ui.button("匯出").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_file_name("keybinds.json")
+                            .add_filter("Keybinds JSON", &["json"])
+                            .save_file()
+                        {
+                            if let Ok(json) = serde_json::to_string_pretty(&self.profile.key_bindings)
+                            {
+                                if std::fs::write(path, json).is_ok() {
+                                    self.toast("已匯出鍵位");
+                                }
+                            }
+                        }
+                    }
+                    if ui.button("匯入").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Keybinds JSON", &["json"])
+                            .pick_file()
+                        {
+                            if let Ok(text) = std::fs::read_to_string(path) {
+                                if let Ok(list) = serde_json::from_str::<Vec<KeyBinding>>(&text) {
+                                    self.push_undo_snapshot();
+                                    self.profile.key_bindings = config::merge_key_bindings(
+                                        &self.profile.key_bindings,
+                                        &list,
+                                        true,
+                                    );
+                                    changed = true;
+                                    self.toast("已合併匯入鍵位（保留原有同名鍵位）");
+                                }
+                            }
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.redo_stack.is_empty(),
+                            egui::Button::new(RichText::new("↷").size(12.0))
+                                .min_size(Vec2::new(22.0, 22.0)),
+                        )
+                        .clicked()
+                    {
+                        self.perform_redo();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.undo_stack.is_empty(),
+                            egui::Button::new(RichText::new("↶").size(12.0))
+                                .min_size(Vec2::new(22.0, 22.0)),
+                        )
+                        .clicked()
+                    {
+                        self.perform_undo();
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+
+            let mut rm_idx: Option<usize> = None;
+            let mut cap_req: Option<CaptureTarget> = None;
+            let mut move_bind: Option<(usize, usize)> = None;
+            let mut row_rects: Vec<(usize, Rect)> = Vec::new();
+            let mut row_child_hit: Vec<bool> = Vec::new();
+
+            let list_h = (ui.available_height() - 10.0).max(160.0);
+            let scroll_out = egui::ScrollArea::vertical()
+                .id_salt("scroll_keybinds")
+                .drag_to_scroll(false)
+                .max_height(list_h)
+                .show(ui, |ui| {
+                    ui.set_min_height((list_h - 6.0).max(80.0));
+                    let bind_len = self.profile.key_bindings.len();
+                    let bind_top_y = ui.cursor().top();
+                    let bind_pitch =
+                        if self.drag_measured_pitch > 10.0 && self.bind_drag_src.is_some() {
+                            self.drag_measured_pitch
+                        } else {
+                            39.0
+                        };
+                    if let (Some(_), Some(p)) = (self.bind_drag_src, pointer_pos) {
+                        let max_slot = bind_len.saturating_sub(1);
+                        self.drag_hover_idx = Some(compute_drag_slot(
+                            p.y,
+                            bind_top_y,
+                            bind_pitch,
+                            max_slot,
+                            self.drag_hover_idx,
+                        ));
+                    }
+                    let mut visual_b = 0usize;
+                    for idx in 0..bind_len {
+                        if let Some(src) = self.bind_drag_src {
+                            if src == idx {
+                                continue;
+                            }
+                            if self.drag_hover_idx == Some(visual_b) {
+                                let _ = draw_drop_slot_placeholder(
+                                    ui,
+                                    ("bind_slot", visual_b),
+                                    34.0,
+                                    &pal,
+                                );
+                            }
+                        }
+
+                        let is_sel = self.sel_binds.contains(idx);
+                        let mut child_hit = false;
+                        let row_resp = pal.row(is_sel).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let handle = ui.add(
+                                    egui::Label::new(
+                                        RichText::new("⠿").color(pal.text_muted).size(15.0),
+                                    )
+                                    .sense(egui::Sense::click_and_drag()),
+                                );
+                                if self.bind_drag_src.is_none()
+                                    && (handle.is_pointer_button_down_on() || handle.drag_started())
+                                {
+                                    self.bind_drag_src = Some(idx);
+                                    self.drag_hover_idx = Some(idx);
+                                    self.drag_ghost_label =
+                                        self.profile.key_bindings[idx].name.clone();
+                                    child_hit = true;
+                                }
+
+                                let mut sel = is_sel;
+                                let cb = ui.checkbox(&mut sel, "");
+                                if cb.clicked() || cb.changed() {
+                                    child_hit = true;
+                                }
+                                if cb.changed() {
+                                    if sel {
+                                        self.sel_binds.items.insert(idx);
+                                        self.sel_binds.cursor = Some(idx);
+                                    } else {
+                                        self.sel_binds.items.remove(&idx);
+                                    }
+                                }
+
+                                ui.label(
+                                    RichText::new(format!("{:02}.", idx + 1)).color(pal.text_muted),
+                                );
+                                let te = ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.profile.key_bindings[idx].name,
+                                    )
+                                    .desired_width(135.0),
+                                );
+                                if te.hovered() || te.has_focus() {
+                                    child_hit = true;
+                                }
+                                changed |= te.changed();
+
+                                ui.label(RichText::new("→").color(pal.text_muted));
+
+                                let disp = self.profile.key_bindings[idx].combo.display();
+                                let is_cap =
+                                    self.capture_target == Some(CaptureTarget::BindingKey(idx));
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(if is_cap {
+                                                t.btn_capturing.to_string()
+                                            } else {
+                                                disp
+                                            })
+                                            .color(if is_cap {
+                                                pal.accent_fg()
+                                            } else {
+                                                pal.text_main
+                                            }),
+                                        )
+                                        .fill(if is_cap { pal.accent } else { pal.bg_card })
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
+                                        .rounding(Rounding::same(6.0))
+                                        .min_size(Vec2::new(105.0, 25.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    if is_cap {
+                                        self.cancel_capture();
+                                    } else {
+                                        cap_req = Some(CaptureTarget::BindingKey(idx));
+                                    }
+                                    child_hit = true;
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if red_delete_button(ui, "✕", &pal).clicked() {
+                                            rm_idx = Some(idx);
+                                            child_hit = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+
+                        let rr = row_resp.response.rect;
+                        row_rects.push((idx, rr));
+                        row_child_hit.push(child_hit);
+                        if self.scroll_to_item == Some((ListTarget::Keybinds, idx)) {
+                            row_resp.response.scroll_to_me(Some(egui::Align::Center));
+                            self.scroll_to_item = None;
+                        }
+                        if self.settings.highlight_new_item {
+                            if let Some((ListTarget::Keybinds, fi, ts)) = self.flash_item {
+                                if fi == idx {
+                                    paint_new_item_glow(ui, rr, ts.elapsed().as_secs_f32(), &pal);
+                                }
+                            }
+                        }
+
+                        visual_b += 1;
+                        ui.add_space(4.0);
+                    }
+                    if self.bind_drag_src.is_some() && self.drag_hover_idx == Some(visual_b) {
+                        let _ =
+                            draw_drop_slot_placeholder(ui, ("bind_slot", visual_b), 34.0, &pal);
+                    }
+                    if bind_len > 0 && self.bind_drag_src.is_some() {
+                        let measured = (ui.cursor().top() - bind_top_y) / (bind_len as f32);
+                        if measured > 15.0 && measured < 120.0 {
+                            self.drag_measured_pitch = measured;
+                        }
+                    }
+                });
+
+            self.handle_list_pointer_interaction(
+                ui,
+                ListTarget::Keybinds,
+                scroll_out.inner_rect,
+                &row_rects,
+                &row_child_hit,
+                self.bind_drag_src.is_some(),
+            );
+
+            let can_cons = self.sel_binds.len() >= 2;
+            let has_bc = !self.bind_clipboard.is_empty();
+            self.render_floating_context_menu(ui.ctx(), ListTarget::Keybinds, |ui, close| {
+                if can_cons && ui.button("🔗 合併選定鍵位並同步巨集").clicked() {
+                    ctx_consolidate = true;
+                    *close = true;
+                }
+                if ui.button("剪下 (Ctrl+X)").clicked() {
+                    ctx_cut = true;
+                    *close = true;
+                }
+                if ui.button("複製 (Ctrl+C)").clicked() {
+                    ctx_copy = true;
+                    *close = true;
+                }
+                if has_bc && ui.button("貼上 (Ctrl+V)").clicked() {
+                    ctx_paste = true;
+                    *close = true;
+                }
+                ui.separator();
+                if ui
+                    .button(RichText::new("刪除選定").color(pal.danger))
+                    .clicked()
+                {
+                    ctx_del_sel = true;
+                    *close = true;
+                }
+            });
+
+            if ui.input(|i| i.pointer.any_released()) {
+                if let (Some(src), Some(slot)) = (self.bind_drag_src, self.drag_hover_idx) {
+                    move_bind = Some((src, slot));
+                }
+                self.bind_drag_src = None;
+                self.drag_hover_idx = None;
+                self.drag_ghost_label.clear();
+            }
+            if let Some((from, slot)) = move_bind {
+                self.push_undo_snapshot();
+                if apply_visual_reorder(&mut self.profile.key_bindings, from, slot).is_some() {
+                    self.sel_binds.clear();
+                    changed = true;
+                }
+            }
+            if ctx_consolidate {
+                if let Some(&first) = self.sel_binds.items.iter().min() {
+                    if let Some(b) = self.profile.key_bindings.get(first) {
+                        self.consolidate_name = b.name.clone();
+                        self.consolidate_combo = b.combo.clone();
+                    }
+                }
+                self.show_consolidate_modal = true;
+            }
+            if ctx_copy || ctx_cut {
+                let idxs = self.sel_binds.sorted_indices();
+                self.bind_clipboard = idxs
+                    .iter()
+                    .filter_map(|&i| self.profile.key_bindings.get(i).cloned())
+                    .collect();
+                if ctx_cut {
+                    self.push_undo_snapshot();
+                    for i in idxs.into_iter().rev() {
+                        if i < self.profile.key_bindings.len() {
+                            self.profile.key_bindings.remove(i);
+                        }
+                    }
+                    self.sel_binds.clear();
+                    changed = true;
+                }
+            }
+            if ctx_paste && !self.bind_clipboard.is_empty() {
+                self.push_undo_snapshot();
+                let ins = insert_index_for(
+                    &self.sel_binds.items,
+                    self.sel_binds.cursor,
+                    self.profile.key_bindings.len(),
+                );
+                for (off, b) in self.bind_clipboard.iter().cloned().enumerate() {
+                    self.profile.key_bindings.insert(ins + off, b);
+                }
+                self.sel_binds.select_only(ins);
+                self.trigger_item_highlight(ListTarget::Keybinds, ins);
+                changed = true;
+            }
+            if ctx_del_sel {
+                self.push_undo_snapshot();
+                for i in self.sel_binds.sorted_indices().into_iter().rev() {
+                    if i < self.profile.key_bindings.len() {
+                        self.profile.key_bindings.remove(i);
+                    }
+                }
+                self.sel_binds.clear();
+                changed = true;
+            }
+            if let Some(target) = cap_req {
+                self.begin_capture(target);
+            }
+            if let Some(i) = rm_idx {
+                self.push_undo_snapshot();
+                self.profile.key_bindings.remove(i);
+                self.sel_binds.clear();
+                changed = true;
+            }
+        });
+
+        if changed {
+            self.sync_and_save();
+        }
+    }
+
+    /// Independent Mouse Auto Clicker with unified selection, ↑↓/Shift+↑↓ & full-row right-click
+    fn ui_clicker(&mut self, ui: &mut egui::Ui, running: bool) {
+        let t = self.t();
+        let pal = self.pal;
+        let mut changed = false;
+        let pointer_pos = ui.ctx().input(|i| i.pointer.latest_pos());
+        let mut ctx_toggle = false;
+        let mut ctx_cut = false;
+        let mut ctx_copy = false;
+        let mut ctx_paste = false;
+        let mut ctx_del_sel = false;
+
+        let plen = self.clicker.points.len();
+        if let Some(nav_idx) = self.handle_list_keyboard_nav(ui, ListTarget::ClickPoints, plen, true)
+        {
+            self.scroll_to_item = Some((ListTarget::ClickPoints, nav_idx));
+        }
+
+        if !ui.ctx().wants_keyboard_input() && self.capture_target.is_none() {
+            let (do_cut, do_copy, do_paste) = ui.input(|i| {
+                (
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::X),
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::C),
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::V),
+                )
+            });
+            if do_cut && !self.sel_points.is_empty() {
+                ctx_cut = true;
+            }
+            if do_copy && !self.sel_points.is_empty() {
+                ctx_copy = true;
+            }
+            if do_paste && !self.point_clipboard.is_empty() {
+                ctx_paste = true;
+            }
+        }
+
+        pal.card().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let drag_resp = crosshair_button(ui, 28.0, pal.accent, pal.accent_fg());
+                if drag_resp.is_pointer_button_down_on() {
+                    self.start_drag(DragMode::ClickPointNew);
+                }
+
+                let is_win = self.clicker.default_window_coord;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    if compact_text_option(ui, t.clicker_screen, !is_win, &pal).clicked() && is_win
+                    {
+                        self.clicker.default_window_coord = false;
+                        changed = true;
+                    }
+                    ui.label(RichText::new("|").size(12.0).color(pal.border));
+                    if compact_text_option(ui, t.clicker_window, is_win, &pal).clicked() && !is_win
+                    {
+                        self.clicker.default_window_coord = true;
+                        changed = true;
+                    }
+                });
+
+                let hk = self.clicker.hotkey.display();
+                self.capture_button(
+                    ui,
+                    CaptureTarget::ClickerHotkey,
+                    format!("{} {}", t.clicker_hotkey, hk),
+                );
+                self.hint_icon(
+                    ui,
+                    "長按準星拖拉至目標鬆開即可新增；支援單/多選、↑↓ / Shift+↑↓、框選、Ctrl+Z/Y 與右鍵選單",
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut sw = running;
+                    if toggle_switch(ui, &mut sw, &pal).clicked() {
+                        self.engine.toggle_clicker();
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let mut picked_clicker: Option<String> = None;
+                let cur_click_display = self
+                    .settings
+                    .active_clicker_file
+                    .strip_suffix(".json")
+                    .unwrap_or(&self.settings.active_clicker_file)
+                    .to_string();
+                let cur_click = if cur_click_display.is_empty() {
+                    "選擇檔案".to_string()
+                } else {
+                    cur_click_display.clone()
+                };
+                egui::ComboBox::from_id_salt("clicker_preset_sel")
+                    .selected_text(RichText::new(cur_click).size(12.0))
+                    .width(110.0)
+                    .show_ui(ui, |ui| {
+                        for fname in &self.clicker_presets {
+                            let label = fname.strip_suffix(".json").unwrap_or(fname);
+                            if ui
+                                .selectable_label(*fname == self.settings.active_clicker_file, label)
+                                .clicked()
+                            {
+                                picked_clicker = Some(fname.clone());
+                            }
+                        }
+                    });
+                if let Some(fname) = picked_clicker {
+                    let path = config::clickers_dir().join(&fname);
+                    if let Ok(cfg) = config::load_clicker_preset(&path) {
+                        self.clicker = cfg;
+                        self.sel_points.clear();
+                        self.settings.active_clicker_file = fname.clone();
+                        config::save_settings(&self.settings);
+                        self.sync_clicker_and_save();
+                        self.toast(format!(
+                            "已載入 {}",
+                            fname.strip_suffix(".json").unwrap_or(&fname)
+                        ));
+                    }
+                }
+
+                if ui.small_button("📂").clicked() {
+                    let dir = config::clickers_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                }
+                if ui.small_button("＋").clicked() {
+                    self.new_clicker_name.clear();
+                    self.show_new_clicker_modal = true;
+                }
+                if ui.small_button(t.btn_save).clicked() {
+                    self.sync_clicker_and_save();
+                    self.toast(t.btn_save);
+                }
+                if ui.small_button(t.btn_import).clicked() {
+                    let _ = std::fs::create_dir_all(config::clickers_dir());
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_directory(config::clickers_dir())
+                        .add_filter("Mouse Clicker JSON", &["json"])
+                        .pick_file()
+                    {
+                        if let Ok(cfg) = config::load_clicker_preset(&path) {
+                            self.push_clicker_undo();
+                            self.clicker = cfg;
+                            self.sync_clicker_and_save();
+                            self.toast(t.btn_import);
+                        }
+                    }
+                }
+                if !self.settings.active_clicker_file.is_empty()
+                    && ui.small_button(t.btn_rename).clicked()
+                {
+                    self.clicker_rename_draft = cur_click_display;
+                    self.show_clicker_rename_modal = true;
+                }
+                if red_delete_button(ui, t.btn_del, &pal).clicked() {
+                    if self.clicker_presets.len() > 1 {
+                        self.show_delete_clicker_modal = true;
+                    } else {
+                        self.toast("至少需保留 1 個滑鼠設定檔");
+                    }
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+
+        pal.card().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} ({})",
+                        t.clicker_points_title,
+                        self.clicker.points.len()
+                    ))
+                    .strong(),
+                );
+                self.hint_icon(
+                    ui,
+                    "採用後台點擊，不會移動實體滑鼠游標；支援拖拉排序、單/多選與右鍵選單",
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if red_delete_button(ui, t.btn_clear, &pal).clicked() {
+                        self.push_clicker_undo();
+                        self.clicker.points.clear();
+                        self.sel_points.clear();
+                        changed = true;
+                    }
+                    if ui.button(t.btn_save).clicked() {
+                        self.sync_clicker_and_save();
+                        self.toast("已儲存");
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.clicker_redo.is_empty(),
+                            egui::Button::new(RichText::new("↷").size(12.0))
+                                .min_size(Vec2::new(22.0, 22.0)),
+                        )
+                        .clicked()
+                    {
+                        self.perform_clicker_redo();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.clicker_undo.is_empty(),
+                            egui::Button::new(RichText::new("↶").size(12.0))
+                                .min_size(Vec2::new(22.0, 22.0)),
+                        )
+                        .clicked()
+                    {
+                        self.perform_clicker_undo();
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            if self.clicker.points.is_empty() {
+                ui.label(
+                    RichText::new(t.clicker_empty_hint)
+                        .size(12.0)
+                        .color(pal.text_muted),
+                );
+            } else {
+                let mut remove_idx: Option<usize> = None;
+                let mut move_pt: Option<(usize, usize)> = None;
+                let mut repick_idx: Option<usize> = None;
+                let mut row_rects: Vec<(usize, Rect)> = Vec::new();
+                let mut row_child_hit: Vec<bool> = Vec::new();
+
+                let list_h = (ui.available_height() - 10.0).max(160.0);
+                let scroll_out = egui::ScrollArea::vertical()
+                    .id_salt("scroll_clicker_points")
+                    .drag_to_scroll(false)
+                    .max_height(list_h)
+                    .show(ui, |ui| {
+                        ui.set_min_height((list_h - 6.0).max(80.0));
+                        let pt_len = self.clicker.points.len();
+                        let pt_top_y = ui.cursor().top();
+                        let pt_pitch =
+                            if self.drag_measured_pitch > 10.0 && self.point_drag_src.is_some() {
+                                self.drag_measured_pitch
+                            } else {
+                                37.0
+                            };
+                        if let (Some(_), Some(p)) = (self.point_drag_src, pointer_pos) {
+                            let max_slot = pt_len.saturating_sub(1);
+                            self.drag_hover_idx = Some(compute_drag_slot(
+                                p.y,
+                                pt_top_y,
+                                pt_pitch,
+                                max_slot,
+                                self.drag_hover_idx,
+                            ));
+                        }
+
+                        let mut visual_p = 0usize;
+                        for i in 0..pt_len {
+                            if let Some(src) = self.point_drag_src {
+                                if src == i {
+                                    continue;
+                                }
+                                if self.drag_hover_idx == Some(visual_p) {
+                                    let _ = draw_drop_slot_placeholder(
+                                        ui,
+                                        ("pt_slot", visual_p),
+                                        32.0,
+                                        &pal,
+                                    );
+                                }
+                            }
+
+                            let is_sel = self.sel_points.contains(i);
+                            let pt = &mut self.clicker.points[i];
+                            let is_en = pt.enabled;
+                            let row_fill = if !is_en {
+                                pal.bg_disabled
+                            } else if is_sel {
+                                pal.accent.linear_multiply(0.20)
+                            } else {
+                                pal.bg_row
+                            };
+                            let row_stroke = if is_sel {
+                                pal.accent
+                            } else {
+                                pal.border.linear_multiply(0.75)
+                            };
+                            let mut child_hit = false;
+                            let row_resp = egui::Frame::none()
+                                .fill(row_fill)
+                                .rounding(Rounding::same(6.0))
+                                .stroke(Stroke::new(1.0_f32, row_stroke))
+                                .inner_margin(egui::Margin::symmetric(9.0, 5.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let handle = ui.add(
+                                            egui::Label::new(
+                                                RichText::new("⠿")
+                                                    .color(pal.text_muted)
+                                                    .size(15.0),
+                                            )
+                                            .sense(egui::Sense::click_and_drag()),
+                                        );
+                                        if self.point_drag_src.is_none()
+                                            && (handle.is_pointer_button_down_on()
+                                                || handle.drag_started())
+                                        {
+                                            self.point_drag_src = Some(i);
+                                            self.drag_hover_idx = Some(i);
+                                            self.drag_ghost_label = pt.note.clone();
+                                            child_hit = true;
+                                        }
+
+                                        let cb = ui.checkbox(&mut pt.enabled, "");
+                                        if cb.clicked() || cb.changed() {
+                                            child_hit = true;
+                                        }
+                                        changed |= cb.changed();
+                                        ui.label(
+                                            RichText::new(format!("{}.", i + 1))
+                                                .color(pal.text_muted),
+                                        );
+                                        let te = ui.add(
+                                            egui::TextEdit::singleline(&mut pt.note)
+                                                .desired_width(68.0)
+                                                .hint_text("備註"),
+                                        );
+                                        if te.hovered() || te.has_focus() {
+                                            child_hit = true;
+                                        }
+                                        changed |= te.changed();
+
+                                        if ui
+                                            .small_button(if pt.use_window_coord {
+                                                t.clicker_window
+                                            } else {
+                                                t.clicker_screen
+                                            })
+                                            .clicked()
+                                        {
+                                            pt.use_window_coord = !pt.use_window_coord;
+                                            changed = true;
+                                            child_hit = true;
+                                        }
+
+                                        let (rx, ry) = if pt.use_window_coord {
+                                            (
+                                                ui.add(
+                                                    egui::DragValue::new(&mut pt.client_x)
+                                                        .prefix("X:"),
+                                                ),
+                                                ui.add(
+                                                    egui::DragValue::new(&mut pt.client_y)
+                                                        .prefix("Y:"),
+                                                ),
+                                            )
+                                        } else {
+                                            (
+                                                ui.add(
+                                                    egui::DragValue::new(&mut pt.x).prefix("X:"),
+                                                ),
+                                                ui.add(
+                                                    egui::DragValue::new(&mut pt.y).prefix("Y:"),
+                                                ),
+                                            )
+                                        };
+                                        if rx.hovered() || ry.hovered() {
+                                            child_hit = true;
+                                        }
+                                        changed |= rx.changed() || ry.changed();
+
+                                        let cur_label = match (pt.button, pt.double_click) {
+                                            (MouseButton::Left, false) => t.clicker_left,
+                                            (MouseButton::Left, true) => t.clicker_left_dbl,
+                                            (MouseButton::Right, false) => t.clicker_right,
+                                            (MouseButton::Right, true) => t.clicker_right_dbl,
+                                            (MouseButton::Middle, _) => t.clicker_middle,
+                                        };
+                                        let cb_act =
+                                            egui::ComboBox::from_id_salt(format!("pt_act_{}", i))
+                                                .selected_text(cur_label)
+                                                .width(72.0)
+                                                .show_ui(ui, |ui| {
+                                                    for (lbl, b, dbl) in [
+                                                        (t.clicker_left, MouseButton::Left, false),
+                                                        (t.clicker_left_dbl, MouseButton::Left, true),
+                                                        (t.clicker_right, MouseButton::Right, false),
+                                                        (t.clicker_right_dbl, MouseButton::Right, true),
+                                                        (t.clicker_middle, MouseButton::Middle, false),
+                                                    ] {
+                                                        if ui
+                                                            .selectable_label(
+                                                                pt.button == b
+                                                                    && pt.double_click == dbl,
+                                                                lbl,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            pt.button = b;
+                                                            pt.double_click = dbl;
+                                                            changed = true;
+                                                        }
+                                                    }
+                                                });
+                                        if cb_act.response.hovered() {
+                                            child_hit = true;
+                                        }
+
+                                        let dd = ui.add(
+                                            egui::DragValue::new(&mut pt.delay_ms)
+                                                .range(1..=60000)
+                                                .suffix("ms"),
+                                        );
+                                        if dd.hovered() {
+                                            child_hit = true;
+                                        }
+                                        changed |= dd.changed();
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if red_delete_button(ui, "✕", &pal).clicked() {
+                                                    remove_idx = Some(i);
+                                                    child_hit = true;
+                                                }
+                                                let rep = crosshair_button(
+                                                    ui,
+                                                    20.0,
+                                                    pal.bg_card,
+                                                    pal.accent,
+                                                );
+                                                if rep.is_pointer_button_down_on() {
+                                                    repick_idx = Some(i);
+                                                    child_hit = true;
+                                                }
+                                                if !pt.target_exe.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(&pt.target_exe)
+                                                            .size(11.0)
+                                                            .color(pal.dot_on),
+                                                    );
+                                                }
+                                                if !is_en {
+                                                    ui.label(
+                                                        RichText::new("[已停用]")
+                                                            .size(11.0)
+                                                            .color(pal.text_muted),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+
+                            let rr = row_resp.response.rect;
+                            row_rects.push((i, rr));
+                            row_child_hit.push(child_hit);
+                            if self.scroll_to_item == Some((ListTarget::ClickPoints, i)) {
+                                row_resp.response.scroll_to_me(Some(egui::Align::Center));
+                                self.scroll_to_item = None;
+                            }
+                            if self.settings.highlight_new_item {
+                                if let Some((ListTarget::ClickPoints, fi, ts)) = self.flash_item {
+                                    if fi == i {
+                                        paint_new_item_glow(
+                                            ui,
+                                            rr,
+                                            ts.elapsed().as_secs_f32(),
+                                            &pal,
+                                        );
+                                    }
+                                }
+                            }
+
+                            visual_p += 1;
+                            ui.add_space(3.0);
+                        }
+                        if self.point_drag_src.is_some() && self.drag_hover_idx == Some(visual_p) {
+                            let _ =
+                                draw_drop_slot_placeholder(ui, ("pt_slot", visual_p), 32.0, &pal);
+                        }
+                        if pt_len > 0 && self.point_drag_src.is_some() {
+                            let measured = (ui.cursor().top() - pt_top_y) / (pt_len as f32);
+                            if measured > 15.0 && measured < 120.0 {
+                                self.drag_measured_pitch = measured;
+                            }
+                        }
+                    });
+
+                self.handle_list_pointer_interaction(
+                    ui,
+                    ListTarget::ClickPoints,
+                    scroll_out.inner_rect,
+                    &row_rects,
+                    &row_child_hit,
+                    self.point_drag_src.is_some(),
+                );
+
+                let cur_en = self
+                    .sel_points
+                    .cursor
+                    .and_then(|i| self.clicker.points.get(i))
+                    .map(|p| p.enabled)
+                    .unwrap_or(true);
+                let has_pc = !self.point_clipboard.is_empty();
+                self.render_floating_context_menu(
+                    ui.ctx(),
+                    ListTarget::ClickPoints,
+                    |ui, close| {
+                        if ui
+                            .button(if cur_en { "停用選定" } else { "啟用選定" })
+                            .clicked()
+                        {
+                            ctx_toggle = true;
+                            *close = true;
+                        }
+                        if ui.button("剪下 (Ctrl+X)").clicked() {
+                            ctx_cut = true;
+                            *close = true;
+                        }
+                        if ui.button("複製 (Ctrl+C)").clicked() {
+                            ctx_copy = true;
+                            *close = true;
+                        }
+                        if has_pc && ui.button("貼上 (Ctrl+V)").clicked() {
+                            ctx_paste = true;
+                            *close = true;
+                        }
+                        ui.separator();
+                        if ui
+                            .button(RichText::new("刪除選定").color(pal.danger))
+                            .clicked()
+                        {
+                            ctx_del_sel = true;
+                            *close = true;
+                        }
+                    },
+                );
+
+                if ui.input(|inp| inp.pointer.any_released()) {
+                    if let (Some(src), Some(slot)) = (self.point_drag_src, self.drag_hover_idx) {
+                        move_pt = Some((src, slot));
+                    }
+                    self.point_drag_src = None;
+                    self.drag_hover_idx = None;
+                    self.drag_ghost_label.clear();
+                }
+                if let Some(idx) = repick_idx {
+                    self.start_drag(DragMode::ClickPointRepick(idx));
+                }
+                if let Some((from, slot)) = move_pt {
+                    self.push_clicker_undo();
+                    if apply_visual_reorder(&mut self.clicker.points, from, slot).is_some() {
+                        self.sel_points.clear();
+                        changed = true;
+                    }
+                }
+                if ctx_toggle {
+                    self.push_clicker_undo();
+                    for i in self.sel_points.sorted_indices() {
+                        if let Some(pt) = self.clicker.points.get_mut(i) {
+                            pt.enabled = !pt.enabled;
+                        }
+                    }
+                    changed = true;
+                }
+                if ctx_copy || ctx_cut {
+                    let idxs = self.sel_points.sorted_indices();
+                    self.point_clipboard = idxs
+                        .iter()
+                        .filter_map(|&i| self.clicker.points.get(i).cloned())
+                        .collect();
+                    if ctx_cut {
+                        self.push_clicker_undo();
+                        for i in idxs.into_iter().rev() {
+                            if i < self.clicker.points.len() {
+                                self.clicker.points.remove(i);
+                            }
+                        }
+                        self.sel_points.clear();
+                        changed = true;
+                    }
+                }
+                if ctx_paste && !self.point_clipboard.is_empty() {
+                    self.push_clicker_undo();
+                    let ins = insert_index_for(
+                        &self.sel_points.items,
+                        self.sel_points.cursor,
+                        self.clicker.points.len(),
+                    );
+                    for (off, pt) in self.point_clipboard.iter().cloned().enumerate() {
+                        self.clicker.points.insert(ins + off, pt);
+                    }
+                    self.sel_points.select_only(ins);
+                    self.trigger_item_highlight(ListTarget::ClickPoints, ins);
+                    changed = true;
+                }
+                if ctx_del_sel {
+                    self.push_clicker_undo();
+                    for i in self.sel_points.sorted_indices().into_iter().rev() {
+                        if i < self.clicker.points.len() {
+                            self.clicker.points.remove(i);
+                        }
+                    }
+                    self.sel_points.clear();
+                    changed = true;
+                }
+                if let Some(rm) = remove_idx {
+                    self.push_clicker_undo();
+                    self.clicker.points.remove(rm);
+                    self.sel_points.clear();
+                    changed = true;
+                }
+            }
+        });
+
+        if changed {
+            self.sync_clicker_and_save();
+        }
+    }
+
+    fn render_modals(&mut self, ctx: &egui::Context) {
+        let pal = self.pal;
+
+        if let Some((ridx, sidx)) = self.step_comment_target {
+            egui::Window::new(format!("步驟 {:02} 留言", sidx + 1))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label("輸入此步驟的簡短留言（不影響巨集執行，可在「📌 備註」快速跳轉）：");
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.step_comment_draft)
+                            .desired_width(260.0),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("確定").clicked() {
+                            self.push_undo_snapshot();
+                            if let Some(rule) = self.profile.rules.get_mut(ridx) {
+                                if let Some(st) = rule.steps.get_mut(sidx) {
+                                    st.comment = self.step_comment_draft.trim().to_string();
+                                }
+                            }
+                            self.step_comment_target = None;
+                            self.sync_and_save();
+                        }
+                        if ui.button("清除留言").clicked() {
+                            self.push_undo_snapshot();
+                            if let Some(rule) = self.profile.rules.get_mut(ridx) {
+                                if let Some(st) = rule.steps.get_mut(sidx) {
+                                    st.comment.clear();
+                                }
+                            }
+                            self.step_comment_target = None;
+                            self.sync_and_save();
+                        }
+                        if ui.button("取消").clicked() {
+                            self.step_comment_target = None;
+                        }
+                    });
+                });
+        }
+
+        if self.show_new_profile_modal {
+            egui::Window::new("新增設定檔與指定程式")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("指定程式 (EXE):");
+                        let exe_edit = ui.add(
+                            egui::TextEdit::singleline(&mut self.new_profile_exe)
+                                .desired_width(150.0)
+                                .hint_text("可選，例如 app.exe"),
+                        );
+                        if exe_edit.changed() {
+                            let stem = self
+                                .new_profile_exe
+                                .strip_suffix(".exe")
+                                .or_else(|| self.new_profile_exe.strip_suffix(".EXE"))
+                                .unwrap_or(&self.new_profile_exe)
+                                .to_string();
+                            if !stem.is_empty() {
+                                self.new_profile_name = stem;
+                            }
+                        }
+                        let drag_w = crosshair_button(ui, 22.0, pal.accent, pal.accent_fg());
+                        if drag_w.is_pointer_button_down_on() {
+                            self.start_drag(DragMode::TargetWindow);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("設定檔名稱:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_profile_name)
+                                .desired_width(150.0)
+                                .hint_text("預設跟隨程式名"),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("建立").clicked() {
+                            let exe = self.new_profile_exe.trim().to_string();
+                            let name = if self.new_profile_name.trim().is_empty() {
+                                if !exe.is_empty() {
+                                    exe.strip_suffix(".exe")
+                                        .or_else(|| exe.strip_suffix(".EXE"))
+                                        .unwrap_or(&exe)
+                                        .to_string()
+                                } else {
+                                    format!("Profile {}", self.profiles.len() + 1)
+                                }
+                            } else {
+                                self.new_profile_name.trim().to_string()
+                            };
+
+                            let mut prof = MacroProfile::blank(&name);
+                            if !exe.is_empty() {
+                                prof.saved_target_exe = exe.clone();
+                                prof.scope = ScopeMode::Process {
+                                    process_name: exe.clone(),
+                                    window_title: String::new(),
+                                };
+                            }
+
+                            if let Some((target_file, target_name)) =
+                                self.find_duplicate_profile(&name, &exe, None)
+                            {
+                                self.pending_merge = Some(PendingMerge::CreateNewCollision {
+                                    incoming: prof,
+                                    target_file,
+                                    target_name,
+                                });
+                                self.show_new_profile_modal = false;
+                            } else if let Ok(fname) = config::save_imported_profile(&prof) {
+                                self.profiles.push((fname.clone(), prof));
+                                self.switch_profile(&fname);
+                                self.new_profile_name.clear();
+                                self.new_profile_exe.clear();
+                                self.show_new_profile_modal = false;
+                            }
+                        }
+                        if ui.button("取消").clicked() {
+                            self.show_new_profile_modal = false;
+                        }
+                    });
+                });
+        }
+
+        if self.show_new_clicker_modal {
+            egui::Window::new("新增滑鼠設定檔")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("檔案名稱:");
+                        ui.text_edit_singleline(&mut self.new_clicker_name);
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("建立").clicked() {
+                            let stem = MacroProfile::sanitize_filename(
+                                if self.new_clicker_name.trim().is_empty() {
+                                    "mouse_preset"
+                                } else {
+                                    self.new_clicker_name.trim()
+                                },
+                            );
+                            let fname = format!("{}.json", stem);
+                            let cfg = AutoClickerConfig::default();
+                            if config::save_clicker_preset(&config::clickers_dir().join(&fname), &cfg)
+                                .is_ok()
+                            {
+                                self.clicker = cfg;
+                                self.settings.active_clicker_file = fname.clone();
+                                config::save_settings(&self.settings);
+                                self.clicker_presets = config::list_clicker_presets();
+                                self.sync_clicker_and_save();
+                                self.toast(format!("已建立滑鼠檔 {}", stem));
+                            }
+                            self.show_new_clicker_modal = false;
+                        }
+                        if ui.button("取消").clicked() {
+                            self.show_new_clicker_modal = false;
+                        }
+                    });
+                });
+        }
+
+        if self.show_delete_clicker_modal {
+            let cur_stem = self
+                .settings
+                .active_clicker_file
+                .strip_suffix(".json")
+                .unwrap_or(&self.settings.active_clicker_file)
+                .to_string();
+            egui::Window::new("確認刪除滑鼠設定檔")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(format!("確定要永久刪除滑鼠設定檔「{}」嗎？", cur_stem));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if red_delete_button(ui, "確定刪除", &pal).clicked() {
+                            let old =
+                                config::clickers_dir().join(&self.settings.active_clicker_file);
+                            let _ = std::fs::remove_file(old);
+                            self.clicker_presets = config::list_clicker_presets();
+                            if let Some(first) = self.clicker_presets.first().cloned() {
+                                self.settings.active_clicker_file = first.clone();
+                                self.clicker = config::load_clicker_preset(
+                                    &config::clickers_dir().join(&first),
+                                )
+                                .unwrap_or_default();
+                                config::save_settings(&self.settings);
+                                self.sync_clicker_and_save();
+                            }
+                            self.show_delete_clicker_modal = false;
+                            self.toast("已刪除滑鼠檔");
+                        }
+                        if ui.button("取消").clicked() {
+                            self.show_delete_clicker_modal = false;
+                        }
+                    });
+                });
+        }
+
+        if self.show_rename_modal {
+            egui::Window::new("重新命名與指定程式")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    let mut scope_changed = false;
+                    ui.horizontal(|ui| {
+                        ui.label("指定程式 (EXE):");
+                        if self.profile.saved_target_exe.is_empty() {
+                            if let ScopeMode::Process { process_name, .. } = &self.profile.scope {
+                                self.profile.saved_target_exe = process_name.clone();
+                            }
+                        }
+                        let exe_edit = ui.add(
+                            egui::TextEdit::singleline(&mut self.profile.saved_target_exe)
+                                .desired_width(150.0)
+                                .hint_text("例如 app.exe"),
+                        );
+                        if exe_edit.changed() {
+                            let stem = self
+                                .profile
+                                .saved_target_exe
+                                .strip_suffix(".exe")
+                                .or_else(|| self.profile.saved_target_exe.strip_suffix(".EXE"))
+                                .unwrap_or(&self.profile.saved_target_exe)
+                                .to_string();
+                            if !stem.is_empty() {
+                                self.rename_draft = stem;
+                            }
+                            if let ScopeMode::Process { process_name, .. } = &mut self.profile.scope
+                            {
+                                *process_name = self.profile.saved_target_exe.clone();
+                            }
+                            scope_changed = true;
+                        }
+                        let drag_w = crosshair_button(ui, 22.0, pal.accent, pal.accent_fg());
+                        if drag_w.is_pointer_button_down_on() {
+                            self.start_drag(DragMode::TargetWindow);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("設定檔名稱:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.rename_draft).desired_width(150.0),
+                        );
+                    });
+                    if scope_changed {
+                        self.sync_and_save();
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("確定").clicked() {
+                            self.show_rename_modal = false;
+                            self.attempt_rename_profile();
+                        }
+                        if ui.button("取消").clicked() {
+                            self.rename_draft = self.profile.name.clone();
+                            self.show_rename_modal = false;
+                        }
+                    });
+                });
+        }
+
+        if self.show_clicker_rename_modal {
+            egui::Window::new("重新命名滑鼠設定檔")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("新名稱:");
+                        ui.text_edit_singleline(&mut self.clicker_rename_draft);
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("確定").clicked() {
+                            let stem = MacroProfile::sanitize_filename(&self.clicker_rename_draft);
+                            let new_file = format!("{}.json", stem);
+                            let old_path =
+                                config::clickers_dir().join(&self.settings.active_clicker_file);
+                            let new_path = config::clickers_dir().join(&new_file);
+                            if old_path.exists() && std::fs::rename(&old_path, &new_path).is_ok() {
+                                self.settings.active_clicker_file = new_file;
+                                config::save_settings(&self.settings);
+                                self.clicker_presets = config::list_clicker_presets();
+                                self.toast("已重新命名滑鼠檔");
+                            }
+                            self.show_clicker_rename_modal = false;
+                        }
+                        if ui.button("取消").clicked() {
+                            self.show_clicker_rename_modal = false;
+                        }
+                    });
+                });
+        }
+
+        if self.show_delete_profile_modal {
+            egui::Window::new("確認刪除設定檔")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(format!("確定要永久刪除設定檔「{}」嗎？", self.profile.name));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if red_delete_button(ui, "確定刪除", &pal).clicked() {
+                            let old = self.active_file.clone();
+                            let _ = config::delete_profile(&old);
+                            self.profiles = config::load_all_profiles();
+                            let next = self.profiles[0].0.clone();
+                            self.switch_profile(&next);
+                            self.show_delete_profile_modal = false;
+                            self.toast("已刪除設定檔");
+                        }
+                        if ui.button("取消").clicked() {
+                            self.show_delete_profile_modal = false;
+                        }
+                    });
+                });
+        }
+
+        if let Some(merge) = self.pending_merge.clone() {
+            match merge {
+                PendingMerge::Rename {
+                    target_file,
+                    target_name,
+                } => {
+                    egui::Window::new("偵測到相同程式或名稱 — 是否合併？")
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                        .show(ctx, |ui| {
+                            ui.label(format!(
+                                "已存在「{}」，確定合併並取代舊檔？（同名鍵位將保留原設定）",
+                                target_name
+                            ));
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("確定合併").clicked() {
+                                    let old_file = self.active_file.clone();
+                                    let src = self.profile.clone();
+                                    if let Some((_, tgt)) =
+                                        self.profiles.iter_mut().find(|(f, _)| *f == target_file)
+                                    {
+                                        config::merge_profiles(tgt, &src);
+                                        let _ = config::save_profile(&target_file, tgt);
+                                    }
+                                    let _ = config::delete_profile(&old_file);
+                                    self.profiles = config::load_all_profiles();
+                                    self.switch_profile(&target_file);
+                                    self.pending_merge = None;
+                                    self.toast(format!("已合併至 {} 並移除重複檔", target_name));
+                                }
+                                if ui.button("取消").clicked() {
+                                    self.rename_draft = self.profile.name.clone();
+                                    self.pending_merge = None;
+                                }
+                            });
+                        });
+                }
+                PendingMerge::ImportCollision {
+                    incoming,
+                    target_file,
+                    target_name,
+                } => {
+                    egui::Window::new("匯入檔與現有設定檔相同 — 是否合併？")
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                        .show(ctx, |ui| {
+                            ui.label(format!(
+                                "匯入「{}」與現有「{}」名稱或程式相同，是否合併？\n（衝突鍵位保留現有設定，不會產生重複檔案）",
+                                incoming.name, target_name
+                            ));
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("確定合併（保留我的鍵位）").clicked() {
+                                    if let Some((_, tgt)) =
+                                        self.profiles.iter_mut().find(|(f, _)| *f == target_file)
+                                    {
+                                        config::merge_profiles(tgt, &incoming);
+                                        let _ = config::save_profile(&target_file, tgt);
+                                    }
+                                    self.profiles = config::load_all_profiles();
+                                    self.switch_profile(&target_file);
+                                    self.pending_merge = None;
+                                    self.toast(format!("已合併匯入至 {}", target_name));
+                                }
+                                if ui.button("取消").clicked() {
+                                    self.pending_merge = None;
+                                }
+                            });
+                        });
+                }
+                PendingMerge::ImportKeyOverlap { incoming } => {
+                    egui::Window::new("偵測到相同鍵位 — 是否合併？")
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                        .show(ctx, |ui| {
+                            ui.label(format!("匯入設定檔：「{}」", incoming.name));
+                            ui.add_space(6.0);
+                            if ui.button("保留我的鍵位，補入新鍵位（推薦）").clicked() {
+                                self.pending_merge = None;
+                                self.finalize_import(incoming.clone(), true);
+                            }
+                            ui.add_space(4.0);
+                            if ui.button("改用匯入檔的鍵位").clicked() {
+                                self.pending_merge = None;
+                                self.finalize_import(incoming, false);
+                            }
+                            ui.add_space(4.0);
+                            if ui.button("取消").clicked() {
+                                self.pending_merge = None;
+                            }
+                        });
+                }
+                PendingMerge::CreateNewCollision {
+                    incoming,
+                    target_file,
+                    target_name,
+                } => {
+                    egui::Window::new("已存在相同程式或名稱 — 是否合併？")
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                        .show(ctx, |ui| {
+                            ui.label(format!(
+                                "已存在設定檔「{}」，是否直接合併並切換至該設定檔？",
+                                target_name
+                            ));
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("確定合併並切換").clicked() {
+                                    if let Some((_, tgt)) =
+                                        self.profiles.iter_mut().find(|(f, _)| *f == target_file)
+                                    {
+                                        config::merge_profiles(tgt, &incoming);
+                                        let _ = config::save_profile(&target_file, tgt);
+                                    }
+                                    self.profiles = config::load_all_profiles();
+                                    self.switch_profile(&target_file);
+                                    self.pending_merge = None;
+                                    self.toast(format!("已合併並切換至 {}", target_name));
+                                }
+                                if ui.button("取消").clicked() {
+                                    self.pending_merge = None;
+                                }
+                            });
+                        });
+                }
+            }
+        }
+
+        if self.show_consolidate_modal {
+            egui::Window::new("合併選定鍵位")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("保留名稱:");
+                        ui.text_edit_singleline(&mut self.consolidate_name);
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("保留按鍵:");
+                        for idx in self.sel_binds.sorted_indices() {
+                            if let Some(b) = self.profile.key_bindings.get(idx) {
+                                if ui
+                                    .small_button(format!("{} ({})", b.name, b.combo.display()))
+                                    .clicked()
+                                {
+                                    self.consolidate_name = b.name.clone();
+                                    self.consolidate_combo = b.combo.clone();
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("確定合併並同步").clicked() {
+                            self.push_undo_snapshot();
+                            let indices = self.sel_binds.sorted_indices();
+                            config::consolidate_key_bindings(
+                                &mut self.profile,
+                                &indices,
+                                self.consolidate_name.trim().to_string(),
+                                self.consolidate_combo.clone(),
+                            );
+                            self.sel_binds.clear();
+                            self.show_consolidate_modal = false;
+                            self.sync_and_save();
+                            self.toast("已合併並同步全部巨集");
+                        }
+                        if ui.button("取消").clicked() {
+                            self.show_consolidate_modal = false;
+                        }
+                    });
+                });
+        }
+    }
+}
+
+pub(super) fn insert_index_for(
+    sel: &HashSet<usize>,
+    fallback: Option<usize>,
+    len: usize,
+) -> usize {
+    if let Some(&m) = sel.iter().max() {
+        (m + 1).min(len)
+    } else if let Some(f) = fallback {
+        (f + 1).min(len)
+    } else {
+        len
+    }
+}
+
+/// Returns true if hovered/interacted so parent row click doesn't conflict.
+pub(super) fn press_mode_selector(
+    ui: &mut egui::Ui,
+    id: String,
+    mode: &mut PressMode,
+    changed: &mut bool,
+) -> bool {
+    let lbl = match mode {
+        PressMode::Tap => "點擊",
+        PressMode::Down => "按住",
+        PressMode::Up => "鬆開",
+    };
+    let cb = egui::ComboBox::from_id_salt(id)
+        .selected_text(lbl)
+        .width(56.0)
+        .show_ui(ui, |ui| {
+            *changed |= ui.selectable_value(mode, PressMode::Tap, "點擊").changed();
+            *changed |= ui.selectable_value(mode, PressMode::Down, "按住").changed();
+            *changed |= ui.selectable_value(mode, PressMode::Up, "鬆開").changed();
+        });
+    cb.response.hovered() || cb.response.clicked()
+}
+
+pub(super) fn toggle_steps_game_keybinds(
+    steps: &mut [MacroStep],
+    targets: &[usize],
+    bindings: &[KeyBinding],
+) -> (usize, usize) {
+    let mut to_game = 0usize;
+    for &si in targets {
+        if let Some(st) = steps.get_mut(si) {
+            if let MacroAction::KeyTap {
+                combo,
+                press_mode,
+                repeat_mode,
+                count,
+                hold_ms,
+                release_ms,
+            } = &st.action
+            {
+                if let Some(b) = bindings.iter().find(|b| b.combo == *combo) {
+                    st.action = MacroAction::NamedTap {
+                        action_name: b.name.clone(),
+                        press_mode: *press_mode,
+                        repeat_mode: *repeat_mode,
+                        count: *count,
+                        hold_ms: *hold_ms,
+                        release_ms: *release_ms,
+                    };
+                    to_game += 1;
+                }
+            }
+        }
+    }
+    if to_game > 0 {
+        return (to_game, 0);
+    }
+
+    let mut to_raw = 0usize;
+    for &si in targets {
+        if let Some(st) = steps.get_mut(si) {
+            if let MacroAction::NamedTap {
+                action_name,
+                press_mode,
+                repeat_mode,
+                count,
+                hold_ms,
+                release_ms,
+            } = &st.action
+            {
+                if let Some(b) = bindings.iter().find(|b| b.name == *action_name) {
+                    st.action = MacroAction::KeyTap {
+                        combo: b.combo.clone(),
+                        press_mode: *press_mode,
+                        repeat_mode: *repeat_mode,
+                        count: *count,
+                        hold_ms: *hold_ms,
+                        release_ms: *release_ms,
+                    };
+                    to_raw += 1;
+                }
+            }
+        }
+    }
+    (0, to_raw)
+}
+
+pub(super) fn compute_drag_slot(
+    pointer_y: f32,
+    list_top_y: f32,
+    row_pitch: f32,
+    max_slot: usize,
+    prev_slot: Option<usize>,
+) -> usize {
+    if max_slot == 0 || row_pitch <= 1.0 {
+        return 0;
+    }
+    let rel = (pointer_y - list_top_y) / row_pitch;
+    let raw = rel.floor().clamp(0.0, max_slot as f32) as usize;
+    if let Some(prev) = prev_slot {
+        let prev_clamped = prev.min(max_slot);
+        if raw != prev_clamped {
+            let boundary = if raw > prev_clamped {
+                (prev_clamped as f32) + 1.12
+            } else {
+                (prev_clamped as f32) - 0.12
+            };
+            if (raw > prev_clamped && rel < boundary) || (raw < prev_clamped && rel > boundary) {
+                return prev_clamped;
+            }
+        }
+    }
+    raw
+}
+
+pub(super) fn apply_visual_reorder<T>(list: &mut Vec<T>, from: usize, slot: usize) -> Option<usize> {
+    if from >= list.len() {
+        return None;
+    }
+    let dest = slot.min(list.len() - 1);
+    if dest == from {
+        return None;
+    }
+    let item = list.remove(from);
+    list.insert(dest, item);
+    Some(dest)
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::*;
+
+    #[test]
+    fn test_drag_slot_monotonic_and_zero_flicker() {
+        let top = 100.0;
+        let pitch = 38.0;
+        let mut slot = Some(0);
+        let mut prev_val = 0usize;
+        for y in 80..=320 {
+            let next = compute_drag_slot(y as f32, top, pitch, 4, slot);
+            assert!(next >= prev_val, "oscillated downward at y={}", y);
+            prev_val = next;
+            slot = Some(next);
+        }
+        assert_eq!(prev_val, 4);
+
+        for y in (80..=320).rev() {
+            let next = compute_drag_slot(y as f32, top, pitch, 4, slot);
+            assert!(next <= prev_val, "oscillated upward at y={}", y);
+            prev_val = next;
+            slot = Some(next);
+        }
+        assert_eq!(prev_val, 0);
+    }
+
+    #[test]
+    fn test_visual_reorder_exact_positions() {
+        let mut v = vec!["A", "B", "C", "D"];
+        apply_visual_reorder(&mut v, 0, 1);
+        assert_eq!(v, vec!["B", "A", "C", "D"]);
+        apply_visual_reorder(&mut v, 3, 0);
+        assert_eq!(v, vec!["D", "B", "A", "C"]);
+        apply_visual_reorder(&mut v, 1, 3);
+        assert_eq!(v, vec!["D", "A", "C", "B"]);
+    }
+
+    #[test]
+    fn test_insert_index_selected_vs_blank() {
+        let mut s = HashSet::new();
+        assert_eq!(insert_index_for(&s, None, 5), 5);
+        assert_eq!(insert_index_for(&s, Some(2), 5), 3);
+        s.insert(1);
+        s.insert(3);
+        assert_eq!(insert_index_for(&s, Some(0), 5), 4);
+    }
+
+    #[test]
+    fn test_unified_list_selection_click_shift_arrows() {
+        let mut sel = ListSel::default();
+        // Multi-select via Ctrl+Click
+        sel.click(1, false, false);
+        sel.click(3, true, false);
+        assert_eq!(sel.sorted_indices(), vec![1, 3]);
+        // Plain click collapses back to single selection (#7!)
+        sel.click(2, false, false);
+        assert_eq!(sel.sorted_indices(), vec![2]);
+        // Shift+Down extends contiguous selection (#11!)
+        sel.move_arrow(1, 6, true);
+        sel.move_arrow(1, 6, true);
+        assert_eq!(sel.sorted_indices(), vec![2, 3, 4]);
+        // Shift+Up shrinks back
+        sel.move_arrow(-1, 6, true);
+        assert_eq!(sel.sorted_indices(), vec![2, 3]);
+        // Plain Down collapses to single next item
+        sel.move_arrow(1, 6, false);
+        assert_eq!(sel.sorted_indices(), vec![4]);
+        // Right-click outside selects only target; inside keeps selection
+        sel.click(1, false, false);
+        sel.click(3, false, true);
+        assert_eq!(sel.sorted_indices(), vec![1, 2, 3]);
+        sel.right_click(2);
+        assert_eq!(sel.sorted_indices(), vec![1, 2, 3]);
+        sel.right_click(5);
+        assert_eq!(sel.sorted_indices(), vec![5]);
+    }
+}
+
+fn handle_frameless_resize(ctx: &egui::Context) {
+    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+        return;
+    }
+    let rect = ctx.screen_rect();
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let margin = 6.0;
+    let left = pos.x <= rect.left() + margin;
+    let right = pos.x >= rect.right() - margin;
+    let top = pos.y <= rect.top() + margin;
+    let bottom = pos.y >= rect.bottom() - margin;
+
+    let dir = match (left, right, top, bottom) {
+        (true, _, true, _) => Some(egui::ResizeDirection::NorthWest),
+        (_, true, true, _) => Some(egui::ResizeDirection::NorthEast),
+        (true, _, _, true) => Some(egui::ResizeDirection::SouthWest),
+        (_, true, _, true) => Some(egui::ResizeDirection::SouthEast),
+        (true, _, _, _) => Some(egui::ResizeDirection::West),
+        (_, true, _, _) => Some(egui::ResizeDirection::East),
+        (_, _, true, _) => Some(egui::ResizeDirection::North),
+        (_, _, _, true) => Some(egui::ResizeDirection::South),
+        _ => None,
+    };
+
+    if let Some(d) = dir {
+        let icon = match d {
+            egui::ResizeDirection::NorthWest | egui::ResizeDirection::SouthEast => {
+                egui::CursorIcon::ResizeNwSe
+            }
+            egui::ResizeDirection::NorthEast | egui::ResizeDirection::SouthWest => {
+                egui::CursorIcon::ResizeNeSw
+            }
+            egui::ResizeDirection::East | egui::ResizeDirection::West => {
+                egui::CursorIcon::ResizeHorizontal
+            }
+            egui::ResizeDirection::North | egui::ResizeDirection::South => {
+                egui::CursorIcon::ResizeVertical
+            }
+        };
+        ctx.set_cursor_icon(icon);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
+        }
+    }
+}
+
+fn load_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let bytes = include_bytes!("../assets/icon.png");
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let color_img = egui::ColorImage::from_rgba_unmultiplied(size, &img.into_raw());
+    Some(ctx.load_texture("yumekey_logo", color_img, egui::TextureOptions::LINEAR))
+}
