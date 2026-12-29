@@ -98,7 +98,7 @@ impl EngineState {
             active_profile_file: active_file,
             profile_hotkeys,
             pending_profile_switch: None,
-            master_enabled: false,
+            master_enabled: true,
             paused: false,
             typing_active: false,
             caret_typing: false,
@@ -159,7 +159,7 @@ impl EngineState {
     }
 
     pub fn is_typing_now(&self) -> bool {
-        self.profile.typing_guard_enabled && (self.typing_active || self.caret_typing)
+        self.profile.typing_guard_enabled && self.caret_typing
     }
 
     /// Shortcut blocking (Win / Alt+Tab / Alt+Esc) is strictly active ONLY when master macro switch is ON!
@@ -1035,15 +1035,27 @@ pub fn format_duration_ms(ms: u64) -> String {
 // =========================================================================
 
 /// Checks Windows IME input state (`ImmGetDefaultIMEWnd` + `WM_IME_CONTROL` `IMC_GETOPENSTATUS`)
-/// AND Win32 text caret (`GetGUIThreadInfo`) so macros pause when Windows IME is ready to type! (#10)
+/// AND active Win32 text caret (`GetGUIThreadInfo`) so macros pause while typing and
+/// immediately resume once the input box / IME closes.
 fn is_windows_ime_or_typing_active() -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.is_null() {
             return false;
         }
-        // 1. Check Windows IME open status (e.g., Chinese/Japanese/Korean input enabled)
-        let ime_wnd = ImmGetDefaultIMEWnd(hwnd);
+        let mut pid: u32 = 0;
+        let tid = GetWindowThreadProcessId(hwnd, &mut pid);
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        let has_gui_info = tid != 0 && GetGUIThreadInfo(tid, &mut info) != 0;
+
+        // 1. Check Windows IME open status on focused control (or foreground window)
+        let target_hwnd = if has_gui_info && !info.hwndFocus.is_null() {
+            info.hwndFocus
+        } else {
+            hwnd
+        };
+        let ime_wnd = ImmGetDefaultIMEWnd(target_hwnd);
         if !ime_wnd.is_null() {
             const IMC_GETOPENSTATUS: WPARAM = 0x0005;
             let mut result: usize = 0;
@@ -1060,13 +1072,13 @@ fn is_windows_ime_or_typing_active() -> bool {
                 return true;
             }
         }
-        // 2. Fallback: Check Win32 text caret
-        let mut pid: u32 = 0;
-        let tid = GetWindowThreadProcessId(hwnd, &mut pid);
-        if tid != 0 {
-            let mut info: GUITHREADINFO = std::mem::zeroed();
-            info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-            if GetGUIThreadInfo(tid, &mut info) != 0 && !info.hwndCaret.is_null() {
+        // 2. Check active Win32 text caret (ignore stale/hidden zero-sized carets)
+        if has_gui_info && !info.hwndCaret.is_null() {
+            const GUI_CARETBLINKING: u32 = 0x0000_0001;
+            let caret_visible = (info.flags & GUI_CARETBLINKING) != 0
+                || info.rcCaret.right > info.rcCaret.left
+                || info.rcCaret.bottom > info.rcCaret.top;
+            if caret_visible {
                 return true;
             }
         }
@@ -1503,14 +1515,8 @@ fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, 
         s.last_event = if s.clicker_running { "連點開啟".into() } else { "連點關閉".into() };
     }
 
-    // Optional Enter chat toggle (in addition to automatic Win32 Caret detection #18)
-    if s.profile.typing_guard_enabled && s.master_enabled && s.target_matched && !s.caret_typing {
-        if vk == VK_RETURN as u32 {
-            s.typing_active = !s.typing_active;
-        } else if vk == VK_ESCAPE as u32 && s.typing_active {
-            s.typing_active = false;
-        }
-    }
+    // Typing state is driven solely by real-time Windows IME / Caret detection (`caret_typing`),
+    // so macros automatically pause while typing and immediately resume after finishing typing.
 
     // Rule triggers (Toggle & Once)
     if s.master_enabled && !s.paused && !s.is_typing_now() && s.target_matched {
@@ -1690,8 +1696,8 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 let shift = has_shift(&s.physical_down);
                 let alt = alt_flag || has_alt(&s.physical_down) || is_async_down(VK_MENU as u32);
 
-                // Release bypass_until_mod_up only when physical Alt & Ctrl are actually released (#8!)
-                if s.bypass_until_mod_up && is_up && !alt && !ctrl {
+                // Release bypass_until_mod_up immediately when physical Alt & Ctrl are released
+                if s.bypass_until_mod_up && is_up && !has_alt(&s.physical_down) && !ctrl {
                     s.bypass_until_mod_up = false;
                 }
 
@@ -1727,13 +1733,15 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                                 }
                                 return 1;
                             }
-                            GuardMode::Allow => {
-                                // Keep macros bypassed while Alt remains held so Alt + Tab -> Tab -> Tab works! (#8)
+                            GuardMode::Allow | GuardMode::Default => {
+                                // When Lock Alt+Tab is OFF, pressing Alt+Tab automatically bypasses
+                                // macros until Alt is released so Alt/Tab macros never break Windows switching!
                                 s.bypass_until_mod_up = true;
-                                s.last_event = "保留系統 Alt+Tab".into();
+                                if is_down && !alt_flag {
+                                    send_key(KeyCode::LAlt, true, true);
+                                }
                                 return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
                             }
-                            GuardMode::Default => {}
                         }
                     }
 
@@ -2117,7 +2125,7 @@ fn run_clicker_loop(state_arc: Arc<Mutex<EngineState>>) {
 
 fn should_continue_loop(state_arc: &Arc<Mutex<EngineState>>) -> bool {
     if let Ok(s) = state_arc.lock() {
-        s.master_enabled && !s.paused && !s.is_typing_now()
+        s.master_enabled && !s.paused && !s.is_typing_now() && !s.bypass_until_mod_up
     } else {
         false
     }
