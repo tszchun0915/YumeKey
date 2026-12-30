@@ -498,7 +498,9 @@ unsafe extern "system" fn enum_own_win_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     GetWindowThreadProcessId(hwnd, &mut pid);
     if pid == search.pid {
         let mut rect: RECT = std::mem::zeroed();
-        if GetWindowRect(hwnd, &mut rect) != 0 && (rect.right - rect.left) > 200 {
+        if IsIconic(hwnd) != 0
+            || (GetWindowRect(hwnd, &mut rect) != 0 && (rect.right - rect.left) > 200)
+        {
             search.found = hwnd;
             return 0;
         }
@@ -816,7 +818,7 @@ Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction Silent
     bytes.extend_from_slice(script.as_bytes());
     std::fs::write(&script_path, bytes).map_err(|e| format!("無法寫入更新腳本: {}", e))?;
 
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const DETACHED_PROCESS: u32 = 0x0000_0200; // CREATE_NEW_PROCESS_GROUP (never DETACHED_PROCESS: it cancels CREATE_NO_WINDOW and flashes a console)
     std::process::Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -1131,7 +1133,7 @@ pub fn rename_current_exe_and_restart(new_exe_name: &str) -> Result<(), String> 
         dst = esc(&target),
         dir = esc(dir),
     );
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const DETACHED_PROCESS: u32 = 0x0000_0200; // CREATE_NEW_PROCESS_GROUP (never DETACHED_PROCESS: it cancels CREATE_NO_WINDOW and flashes a console)
     std::process::Command::new("powershell.exe")
         .args([
             "-NoProfile",

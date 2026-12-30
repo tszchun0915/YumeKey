@@ -29,11 +29,10 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     };
 
-    let saved_zoom = std::fs::read_to_string(config::settings_path())
+    let loaded_settings = std::fs::read_to_string(config::settings_path())
         .ok()
-        .and_then(|s| serde_json::from_str::<config::AppSettings>(&s).ok())
-        .map(|s| s.ui_zoom)
-        .unwrap_or(1.10);
+        .and_then(|s| serde_json::from_str::<config::AppSettings>(&s).ok());
+    let saved_zoom = loaded_settings.as_ref().map(|s| s.ui_zoom).unwrap_or(1.10);
     let ratio = (saved_zoom / 1.10).clamp(0.75, 1.45);
     let init_w = (1180.0 * ratio).round();
     let init_h = (790.0 * ratio).round();

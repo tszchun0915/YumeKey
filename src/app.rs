@@ -1639,6 +1639,15 @@ impl YumeKeyApp {
 
 impl eframe::App for YumeKeyApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Minimize on the very FIRST frame, while eframe's window is still hidden, so it is
+        // shown directly in the taskbar instead of flashing on screen and then minimizing.
+        static STARTUP_MIN_SENT: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if self.settings.start_minimized
+            && !STARTUP_MIN_SENT.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
         if !self.hwnd_registered {
             let hwnd = engine::find_own_main_hwnd();
             if hwnd != 0 {
@@ -1651,11 +1660,10 @@ impl eframe::App for YumeKeyApp {
 
         if self.hwnd_registered && !self.startup_window_applied {
             self.startup_window_applied = true;
-            // Apply the EXACT same optimal window size formula as clicking [最佳視窗] after pixels_per_point is active!
-            let opt_sz = optimal_inner_size(self.settings.ui_zoom);
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(opt_sz));
-            if self.settings.start_minimized {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            if !self.settings.start_minimized {
+                // Apply the EXACT same optimal window size formula as clicking [最佳視窗] after pixels_per_point is active!
+                let opt_sz = optimal_inner_size(self.settings.ui_zoom);
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(opt_sz));
             }
         }
 
