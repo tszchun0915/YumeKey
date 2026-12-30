@@ -34,6 +34,16 @@ pub struct Palette {
     pub is_light: bool,
 }
 
+pub fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    Color32::from_rgb(
+        (a.r() as f32 * inv + b.r() as f32 * t).round() as u8,
+        (a.g() as f32 * inv + b.g() as f32 * t).round() as u8,
+        (a.b() as f32 * inv + b.b() as f32 * t).round() as u8,
+    )
+}
+
 fn rgb_to_hsl(c: Color32) -> (f32, f32, f32) {
     let r = c.r() as f32 / 255.0;
     let g = c.g() as f32 / 255.0;
@@ -384,14 +394,14 @@ impl Palette {
                 danger: Color32::from_rgb(204, 42, 68),
                 is_light: false,
             },
-            // 幻紫: 柔霧淺幻紫（加強邊框與選取對比 #3）
+            // 幻紫: 柔霧淺幻紫（線條柔和清晰、不刺眼）
             _ => Self {
                 bg_root: Color32::from_rgb(243, 239, 249),
                 bg_bar: Color32::from_rgb(234, 227, 245),
                 bg_card: Color32::from_rgb(250, 247, 253),
                 bg_row: Color32::from_rgb(239, 233, 247),
-                bg_disabled: Color32::from_rgb(224, 217, 235),
-                border: Color32::from_rgb(184, 164, 214),
+                bg_disabled: Color32::from_rgb(220, 213, 231),
+                border: Color32::from_rgb(200, 185, 224),
                 text_main: Color32::from_rgb(48, 38, 66),
                 text_muted: Color32::from_rgb(114, 98, 140),
                 accent: Color32::from_rgb(158, 98, 214),
@@ -442,11 +452,98 @@ impl Palette {
         }
     }
 
+    pub fn soft_border(&self) -> Color32 {
+        mix_color(self.bg_card, self.border, 0.54)
+    }
+
+    pub fn input_border(&self) -> Color32 {
+        mix_color(self.bg_card, self.border, 0.78)
+    }
+
+    pub fn disabled_fill(&self) -> Color32 {
+        if self.is_light {
+            mix_color(self.bg_disabled, Color32::from_rgb(154, 148, 168), 0.14)
+        } else {
+            self.bg_disabled
+        }
+    }
+
+    pub fn disabled_hover_fill(&self) -> Color32 {
+        let dis = self.disabled_fill();
+        if self.is_light {
+            mix_color(dis, self.text_muted, 0.10)
+        } else {
+            mix_color(dis, self.border, 0.18)
+        }
+    }
+
+    /// Unified row/card fill & stroke for enabled vs disabled items:
+    /// - Disabled hover stays strictly muted in the disabled color family (never turns bright like enabled!)
+    /// - Disabled selection mixes `disabled_fill` + `accent` so both "disabled" and "selected" are unmistakable!
+    pub fn item_surface(
+        &self,
+        enabled_base: Color32,
+        enabled: bool,
+        selected: bool,
+        hovered: bool,
+    ) -> (Color32, Stroke) {
+        if enabled {
+            if selected {
+                (
+                    mix_color(
+                        enabled_base,
+                        self.accent,
+                        if self.is_light { 0.18 } else { 0.24 },
+                    ),
+                    Stroke::new(1.3_f32, self.accent),
+                )
+            } else if hovered {
+                (
+                    mix_color(
+                        enabled_base,
+                        self.accent,
+                        if self.is_light { 0.07 } else { 0.12 },
+                    ),
+                    Stroke::new(0.85_f32, mix_color(self.soft_border(), self.accent, 0.42)),
+                )
+            } else {
+                (enabled_base, Stroke::new(0.7_f32, self.soft_border()))
+            }
+        } else {
+            let dis = self.disabled_fill();
+            if selected {
+                (
+                    mix_color(dis, self.accent, if self.is_light { 0.34 } else { 0.36 }),
+                    Stroke::new(1.35_f32, mix_color(self.text_muted, self.accent, 0.74)),
+                )
+            } else if hovered {
+                (
+                    self.disabled_hover_fill(),
+                    Stroke::new(0.75_f32, mix_color(dis, self.border, 0.55)),
+                )
+            } else {
+                (
+                    dis,
+                    Stroke::new(0.65_f32, mix_color(dis, self.border, 0.42)),
+                )
+            }
+        }
+    }
+
     /// Applies palette + text scale + UI zoom with strict foreground stroke lock (immune to Windows Dark/Light mode! #1, #29, #30)
     pub fn apply(&self, ctx: &egui::Context, text_scale: f32, ui_zoom: f32) {
         ctx.set_zoom_factor(ui_zoom.clamp(0.85, 1.50));
         let ts = text_scale.clamp(0.80, 1.45);
-        ctx.style_mut(|s| {
+        ctx.options_mut(|o| {
+            o.theme_preference = if self.is_light {
+                egui::ThemePreference::Light
+            } else {
+                egui::ThemePreference::Dark
+            };
+        });
+        // Mutate BOTH Light and Dark styles so `selectable_labels = false` prevents I-beam text cursor
+        // on non-editable labels & `ⓘ` icons in every theme!
+        ctx.all_styles_mut(|s| {
             s.interaction.selectable_labels = false;
             s.interaction.tooltip_delay = 0.06;
             s.animation_time = 0.18;
@@ -457,13 +554,15 @@ impl Palette {
             s.text_styles.insert(TextStyle::Monospace, FontId::monospace(12.0 * ts));
         });
 
+        let soft_b = self.soft_border();
+        let input_b = self.input_border();
         let mut v = if self.is_light {
             egui::Visuals::light()
         } else {
             egui::Visuals::dark()
         };
         v.window_fill = self.bg_root;
-        v.window_stroke = Stroke::new(1.0_f32, self.border);
+        v.window_stroke = Stroke::new(0.8_f32, soft_b);
         v.panel_fill = self.bg_root;
         v.faint_bg_color = self.bg_row;
         v.extreme_bg_color = if self.is_light {
@@ -472,49 +571,39 @@ impl Palette {
             self.bg_root
         };
         v.widgets.noninteractive.bg_fill = self.bg_card;
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, self.border);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(0.7_f32, soft_b);
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, self.text_main);
         v.widgets.inactive.bg_fill = self.bg_row;
         v.widgets.inactive.weak_bg_fill = self.bg_row;
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, self.border);
+        v.widgets.inactive.bg_stroke = Stroke::new(0.7_f32, input_b);
         v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, self.text_main);
-        v.widgets.hovered.bg_fill = if self.is_light {
-            self.border.linear_multiply(0.92)
-        } else {
-            self.border.linear_multiply(0.85)
-        };
+        v.widgets.hovered.bg_fill = mix_color(
+            self.bg_row,
+            self.accent,
+            if self.is_light { 0.11 } else { 0.17 },
+        );
         v.widgets.hovered.weak_bg_fill = v.widgets.hovered.bg_fill;
-        v.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, self.accent);
+        v.widgets.hovered.bg_stroke = Stroke::new(0.9_f32, mix_color(self.border, self.accent, 0.58));
         v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, self.text_main);
-        v.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(
-            self.accent.r(),
-            self.accent.g(),
-            self.accent.b(),
-            92,
+        v.widgets.active.bg_fill = mix_color(
+            self.bg_row,
+            self.accent,
+            if self.is_light { 0.22 } else { 0.30 },
         );
         v.widgets.active.weak_bg_fill = v.widgets.active.bg_fill;
-        v.widgets.active.bg_stroke = Stroke::new(1.5_f32, self.accent);
+        v.widgets.active.bg_stroke = Stroke::new(1.1_f32, self.accent);
         v.widgets.active.fg_stroke = Stroke::new(1.0_f32, self.text_main);
         v.widgets.open.bg_fill = self.bg_card;
-        v.widgets.open.bg_stroke = Stroke::new(1.2_f32, self.accent);
+        v.widgets.open.bg_stroke = Stroke::new(0.95_f32, self.accent);
         v.widgets.open.fg_stroke = Stroke::new(1.0_f32, self.text_main);
         v.selection.bg_fill = Color32::from_rgba_unmultiplied(
             self.accent.r(),
             self.accent.g(),
             self.accent.b(),
-            if self.is_light { 96 } else { 116 },
+            if self.is_light { 88 } else { 110 },
         );
-        v.selection.stroke = Stroke::new(1.5_f32, self.accent);
+        v.selection.stroke = Stroke::new(1.25_f32, self.accent);
         v.override_text_color = Some(self.text_main);
-        // Critical (#1, #29): Disable egui 0.29 System theme auto-switching AND write our exact visuals
-        // into BOTH Dark and Light theme slots so Windows Dark/Light mode can NEVER alter text colors!
-        ctx.options_mut(|o| {
-            o.theme_preference = if self.is_light {
-                egui::ThemePreference::Light
-            } else {
-                egui::ThemePreference::Dark
-            };
-        });
         ctx.set_visuals_of(egui::Theme::Dark, v.clone());
         ctx.set_visuals_of(egui::Theme::Light, v);
     }
@@ -523,22 +612,16 @@ impl Palette {
         egui::Frame::none()
             .fill(self.bg_card)
             .rounding(Rounding::same(8.0))
-            .stroke(Stroke::new(1.0_f32, self.border))
+            .stroke(Stroke::new(0.75_f32, self.soft_border()))
             .inner_margin(egui::Margin::same(11.0))
     }
 
     pub fn row(&self, highlighted: bool) -> egui::Frame {
+        let (fill, stroke) = self.item_surface(self.bg_row, true, highlighted, false);
         egui::Frame::none()
-            .fill(self.bg_row)
+            .fill(fill)
             .rounding(Rounding::same(6.0))
-            .stroke(Stroke::new(
-                1.0_f32,
-                if highlighted {
-                    self.accent
-                } else {
-                    self.border.linear_multiply(0.75)
-                },
-            ))
+            .stroke(stroke)
             .inner_margin(egui::Margin::symmetric(9.0, 5.0))
     }
 }
@@ -790,12 +873,16 @@ pub fn compact_text_option(
     ui.add(
         egui::Button::new(text)
             .fill(if selected {
-                pal.accent.linear_multiply(0.16)
+                mix_color(
+                    pal.bg_card,
+                    pal.accent,
+                    if pal.is_light { 0.16 } else { 0.24 },
+                )
             } else {
                 Color32::TRANSPARENT
             })
             .stroke(if selected {
-                Stroke::new(1.0_f32, pal.accent.linear_multiply(0.55))
+                Stroke::new(0.85_f32, mix_color(pal.soft_border(), pal.accent, 0.55))
             } else {
                 Stroke::NONE
             })
@@ -1049,7 +1136,7 @@ fn paint_keycap(
         rect,
         Rounding::same(3.5),
         bg,
-        Stroke::new(1.0_f32, pal.border),
+        Stroke::new(0.7_f32, pal.soft_border()),
     );
     ui.painter().text(
         rect.center(),
@@ -1163,12 +1250,13 @@ fn draw_mouse_visual(ui: &mut egui::Ui, sim: &SimulatedState, detailed: bool, pa
     let (rect, _) = ui.allocate_exact_size(Vec2::new(96.0, 122.0), egui::Sense::hover());
     let p = ui.painter();
 
+    let soft_b = pal.soft_border();
     let body = Rect::from_min_size(rect.min + Vec2::new(14.0, 4.0), Vec2::new(72.0, 108.0));
     p.rect(
         body,
         Rounding::same(28.0),
         pal.bg_row,
-        Stroke::new(1.4_f32, pal.border),
+        Stroke::new(1.0_f32, soft_b),
     );
 
     let (lbg, lfg) = key_paint_colors(KeyCode::MouseLeft, sim, detailed, pal);
@@ -1176,7 +1264,7 @@ fn draw_mouse_visual(ui: &mut egui::Ui, sim: &SimulatedState, detailed: bool, pa
         Pos2::new(body.left() + 4.0, body.top() + 4.0),
         Pos2::new(body.center().x - 2.0, body.top() + 46.0),
     );
-    p.rect(lbtn, Rounding::same(14.0), lbg, Stroke::new(1.0_f32, pal.border));
+    p.rect(lbtn, Rounding::same(14.0), lbg, Stroke::new(0.7_f32, soft_b));
     p.text(lbtn.center(), egui::Align2::CENTER_CENTER, "左", FontId::proportional(10.5), lfg);
 
     let (rbg, rfg) = key_paint_colors(KeyCode::MouseRight, sim, detailed, pal);
@@ -1184,7 +1272,7 @@ fn draw_mouse_visual(ui: &mut egui::Ui, sim: &SimulatedState, detailed: bool, pa
         Pos2::new(body.center().x + 2.0, body.top() + 4.0),
         Pos2::new(body.right() - 4.0, body.top() + 46.0),
     );
-    p.rect(rbtn, Rounding::same(14.0), rbg, Stroke::new(1.0_f32, pal.border));
+    p.rect(rbtn, Rounding::same(14.0), rbg, Stroke::new(0.7_f32, soft_b));
     p.text(rbtn.center(), egui::Align2::CENTER_CENTER, "右", FontId::proportional(10.5), rfg);
 
     let (mbg, mfg) = if sim.scroll_up || sim.scroll_down {
@@ -1197,7 +1285,7 @@ fn draw_mouse_visual(ui: &mut egui::Ui, sim: &SimulatedState, detailed: bool, pa
         key_paint_colors(KeyCode::MouseMiddle, sim, detailed, pal)
     };
     let wheel = Rect::from_center_size(Pos2::new(body.center().x, body.top() + 26.0), Vec2::new(12.0, 26.0));
-    p.rect(wheel, Rounding::same(5.0), mbg, Stroke::new(1.0_f32, pal.border));
+    p.rect(wheel, Rounding::same(5.0), mbg, Stroke::new(0.7_f32, soft_b));
     let w_txt = if sim.scroll_up {
         "▲"
     } else if sim.scroll_down {
@@ -1209,12 +1297,12 @@ fn draw_mouse_visual(ui: &mut egui::Ui, sim: &SimulatedState, detailed: bool, pa
 
     let (x1bg, x1fg) = key_paint_colors(KeyCode::MouseX1, sim, detailed, pal);
     let x1 = Rect::from_min_size(Pos2::new(rect.left() + 2.0, body.top() + 48.0), Vec2::new(11.0, 18.0));
-    p.rect(x1, Rounding::same(3.0), x1bg, Stroke::new(1.0_f32, pal.border));
+    p.rect(x1, Rounding::same(3.0), x1bg, Stroke::new(0.7_f32, soft_b));
     p.text(x1.center(), egui::Align2::CENTER_CENTER, "4", FontId::proportional(8.5), x1fg);
 
     let (x2bg, x2fg) = key_paint_colors(KeyCode::MouseX2, sim, detailed, pal);
     let x2 = Rect::from_min_size(Pos2::new(rect.left() + 2.0, body.top() + 70.0), Vec2::new(11.0, 18.0));
-    p.rect(x2, Rounding::same(3.0), x2bg, Stroke::new(1.0_f32, pal.border));
+    p.rect(x2, Rounding::same(3.0), x2bg, Stroke::new(0.7_f32, soft_b));
     p.text(x2.center(), egui::Align2::CENTER_CENTER, "5", FontId::proportional(8.5), x2fg);
 
     if let Some((mx, my)) = sim.move_pos {

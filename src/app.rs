@@ -283,6 +283,7 @@ pub struct YumeKeyApp {
     // Notes state (#5, #12)
     pub(super) note_textures: HashMap<String, egui::TextureHandle>,
     pub(super) note_last_cursor: Option<(usize, usize)>,
+    pub(super) note_view_mode: u8,
     // Custom Theme Creator state
     pub(super) show_custom_theme_creator: bool,
     pub(super) custom_theme_draft: CustomTheme,
@@ -487,6 +488,7 @@ impl YumeKeyApp {
             scroll_to_item: None,
             note_textures: HashMap::new(),
             note_last_cursor: None,
+            note_view_mode: 1,
             show_custom_theme_creator: false,
             custom_theme_draft: CustomTheme::default(),
             step_comment_target: None,
@@ -597,8 +599,10 @@ impl YumeKeyApp {
         if self.settings.show_hints {
             ui.add(
                 egui::Label::new(RichText::new("ⓘ").size(12.0).color(self.pal.text_muted))
+                    .selectable(false)
                     .sense(egui::Sense::hover()),
             )
+            .on_hover_cursor(egui::CursorIcon::Default)
             .on_hover_text(tip);
         }
     }
@@ -1923,6 +1927,7 @@ impl eframe::App for YumeKeyApp {
                             .add(
                                 egui::Button::new(RichText::new("✕").size(13.0))
                                     .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
                                     .min_size(Vec2::new(26.0, 22.0)),
                             )
                             .clicked()
@@ -1940,6 +1945,7 @@ impl eframe::App for YumeKeyApp {
                                     RichText::new(if is_max { "❐" } else { "☐" }).size(12.0),
                                 )
                                 .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
                                 .min_size(Vec2::new(26.0, 22.0)),
                             )
                             .clicked()
@@ -1950,6 +1956,7 @@ impl eframe::App for YumeKeyApp {
                             .add(
                                 egui::Button::new(RichText::new("─").size(12.0))
                                     .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
                                     .min_size(Vec2::new(26.0, 22.0)),
                             )
                             .clicked()
@@ -2039,7 +2046,7 @@ impl eframe::App for YumeKeyApp {
                                 &mut self.settings.auto_switch_profile,
                                 RichText::new("Auto").size(11.5).color(auto_col),
                             )
-                            .on_hover_text("自動偵測前景視窗，符合 .exe / 正則規則時自動切換對應設定檔")
+                            .on_hover_text(t.tip_auto_switch)
                             .changed()
                         {
                             config::save_settings(&self.settings);
@@ -2049,12 +2056,18 @@ impl eframe::App for YumeKeyApp {
                 });
             });
 
-        // Admin Warning Banner
+        // Admin Warning Banner — follows active theme palette cleanly in both light & dark modes!
         if !self.is_admin {
+            let admin_bg = crate::theme::mix_color(
+                pal.bg_bar,
+                pal.accent,
+                if pal.is_light { 0.11 } else { 0.16 },
+            );
             egui::TopBottomPanel::top("admin_warn")
                 .frame(
                     egui::Frame::none()
-                        .fill(Color32::from_rgb(56, 40, 18))
+                        .fill(admin_bg)
+                        .stroke(Stroke::new(0.75_f32, pal.soft_border()))
                         .inner_margin(egui::Margin::symmetric(12.0, 4.0)),
                 )
                 .show(ctx, |ui| {
@@ -2062,7 +2075,8 @@ impl eframe::App for YumeKeyApp {
                         ui.label(
                             RichText::new(t.warn_not_admin)
                                 .size(11.5)
-                                .color(Color32::from_rgb(245, 194, 88)),
+                                .strong()
+                                .color(pal.text_main),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
@@ -2073,6 +2087,7 @@ impl eframe::App for YumeKeyApp {
                                             .color(pal.accent_fg()),
                                     )
                                     .fill(pal.accent)
+                                    .stroke(Stroke::NONE)
                                     .rounding(Rounding::same(5.0))
                                     .small(),
                                 )
@@ -2085,17 +2100,19 @@ impl eframe::App for YumeKeyApp {
                 });
         }
 
-        // Update Available Top Banner (matching Admin warning banner style!)
+        // Update Available Top Banner — follows active theme palette cleanly!
         if let Some(upd) = self.available_update.clone() {
             if !self.update_banner_dismissed {
+                let upd_bg = crate::theme::mix_color(
+                    pal.bg_bar,
+                    pal.dot_on,
+                    if pal.is_light { 0.11 } else { 0.15 },
+                );
                 egui::TopBottomPanel::top("update_banner")
                     .frame(
                         egui::Frame::none()
-                            .fill(if pal.is_light {
-                                pal.accent.linear_multiply(0.18)
-                            } else {
-                                Color32::from_rgb(24, 42, 62)
-                            })
+                            .fill(upd_bg)
+                            .stroke(Stroke::new(0.75_f32, pal.soft_border()))
                             .inner_margin(egui::Margin::symmetric(12.0, 4.0)),
                     )
                     .show(ctx, |ui| {
@@ -2110,11 +2127,8 @@ impl eframe::App for YumeKeyApp {
                                     upd.version,
                                 ))
                                 .size(11.5)
-                                .color(if pal.is_light {
-                                    pal.text_main
-                                } else {
-                                    Color32::from_rgb(138, 212, 255)
-                                }),
+                                .strong()
+                                .color(pal.text_main),
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -2127,6 +2141,7 @@ impl eframe::App for YumeKeyApp {
                                                     .color(pal.text_muted),
                                             )
                                             .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE)
                                             .small(),
                                         )
                                         .clicked()
@@ -2147,6 +2162,7 @@ impl eframe::App for YumeKeyApp {
                                                     .color(pal.accent_fg()),
                                             )
                                             .fill(pal.accent)
+                                            .stroke(Stroke::NONE)
                                             .rounding(Rounding::same(5.0))
                                             .small(),
                                         )
@@ -2165,6 +2181,7 @@ impl eframe::App for YumeKeyApp {
                                                     .color(pal.text_muted),
                                             )
                                             .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE)
                                             .small(),
                                         )
                                         .on_hover_text(&upd.url)
@@ -2185,7 +2202,7 @@ impl eframe::App for YumeKeyApp {
                 egui::Frame::none()
                     .fill(pal.bg_root)
                     .inner_margin(egui::Margin::symmetric(14.0, 6.0))
-                    .stroke(Stroke::new(1.0_f32, pal.border)),
+                    .stroke(Stroke::new(0.75_f32, pal.soft_border())),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -2205,6 +2222,7 @@ impl eframe::App for YumeKeyApp {
                                     },
                                 ))
                                 .fill(if active { pal.accent } else { Color32::TRANSPARENT })
+                                .stroke(Stroke::NONE)
                                 .rounding(Rounding::same(6.0))
                                 .min_size(Vec2::new(82.0, 26.0)),
                             )
@@ -2224,7 +2242,7 @@ impl eframe::App for YumeKeyApp {
                                     .color(pal.text_main),
                             )
                             .fill(pal.bg_card)
-                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .stroke(Stroke::new(0.75_f32, pal.soft_border()))
                             .rounding(Rounding::same(6.0))
                             .min_size(Vec2::new(82.0, 26.0)),
                         );
@@ -2257,7 +2275,10 @@ impl eframe::App for YumeKeyApp {
                                     ),
                                 )
                                 .fill(if is_open { pal.accent } else { pal.bg_card })
-                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .stroke(Stroke::new(
+                                    0.75_f32,
+                                    if is_open { pal.accent } else { pal.soft_border() },
+                                ))
                                 .rounding(Rounding::same(6.0))
                                 .min_size(Vec2::new(124.0, 26.0)),
                             );
@@ -2279,18 +2300,20 @@ impl eframe::App for YumeKeyApp {
                 });
             });
 
-        // Left Vertical Sidebar for 巨集 (wider 138px prevents overflow/black gap in English/Thai!)
+        // Left Vertical Sidebar for 巨集 (164px uniform width prevents overflow & black seam across all 5 languages!)
         if self.tab == SurfaceTab::Macro {
             egui::SidePanel::left("macro_left_nav")
                 .resizable(false)
-                .exact_width(138.0)
+                .exact_width(164.0)
                 .frame(
                     egui::Frame::none()
                         .fill(pal.bg_bar)
                         .inner_margin(egui::Margin::symmetric(8.0, 10.0))
-                        .stroke(Stroke::new(1.0_f32, pal.border)),
+                        .stroke(Stroke::new(0.75_f32, pal.soft_border())),
                 )
                 .show(ctx, |ui| {
+                    ui.set_max_width(148.0);
+                    let btn_w = ui.available_width().max(132.0);
                     for (sub, lbl) in [
                         (MacroSubTab::List, t.nav_macro),
                         (MacroSubTab::Keybinds, t.nav_keybinds),
@@ -2309,8 +2332,9 @@ impl eframe::App for YumeKeyApp {
                                 } else {
                                     Color32::TRANSPARENT
                                 })
+                                .stroke(Stroke::NONE)
                                 .rounding(Rounding::same(6.0))
-                                .min_size(Vec2::new(108.0, 30.0)),
+                                .min_size(Vec2::new(btn_w, 30.0)),
                             )
                             .clicked()
                         {
@@ -2321,20 +2345,21 @@ impl eframe::App for YumeKeyApp {
                         ui.add_space(4.0);
                     }
 
-                    // Bottom section: Direct ⚙ 設定 + ⌨ 設定檔熱鍵 + compact 打字暫停 / 鎖 Alt+Tab toggles
+                    // Bottom section: Direct ⚙ 設定 + ⌨ 設定檔快捷鍵 + compact 打字暫停 / 鎖 Alt+Tab toggles
                     let mut guard_changed = false;
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                        let b_w = ui.available_width().max(132.0);
                         if ui
                             .add(
                                 egui::Button::new(
                                     RichText::new(format!("⚙ {}", t.nav_settings))
-                                        .size(13.0)
+                                        .size(12.5)
                                         .color(pal.text_main),
                                 )
                                 .fill(pal.bg_row)
-                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .stroke(Stroke::new(0.75_f32, pal.soft_border()))
                                 .rounding(Rounding::same(6.0))
-                                .min_size(Vec2::new(108.0, 30.0)),
+                                .min_size(Vec2::new(b_w, 28.0)),
                             )
                             .clicked()
                         {
@@ -2353,11 +2378,11 @@ impl eframe::App for YumeKeyApp {
                                         .color(pal.text_main),
                                 )
                                 .fill(pal.bg_row)
-                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .stroke(Stroke::new(0.75_f32, pal.soft_border()))
                                 .rounding(Rounding::same(6.0))
-                                .min_size(Vec2::new(108.0, 26.0)),
+                                .min_size(Vec2::new(b_w, 28.0)),
                             )
-                            .on_hover_text("快速前往「設定檔快捷鍵」與「巨集開關」設定")
+                            .on_hover_text(t.tip_profile_shortcuts)
                             .clicked()
                         {
                             self.tab = SurfaceTab::Settings;
@@ -2395,10 +2420,7 @@ impl eframe::App for YumeKeyApp {
                                 };
                                 guard_changed = true;
                             }
-                            self.hint_icon(
-                                ui,
-                                "當同時按下 Alt 與 Tab 時不切換視窗；關閉巨集總開關時會同步暫停封鎖",
-                            );
+                            self.hint_icon(ui, t.tip_lock_alttab);
                         });
 
                         ui.add_space(2.0);
@@ -2416,9 +2438,10 @@ impl eframe::App for YumeKeyApp {
                                 .add(
                                     egui::Button::new(RichText::new("⚙").size(11.0))
                                         .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE)
                                         .small(),
                                 )
-                                .on_hover_text("進階打字行為設定（暫停 / 保持 / 切換打字設定檔 / Alt+Tab 封鎖）");
+                                .on_hover_text(t.tip_typing_pause);
                             if cfg_btn.clicked() {
                                 if self.show_typing_popup {
                                     self.show_typing_popup = false;
@@ -2433,10 +2456,7 @@ impl eframe::App for YumeKeyApp {
                                     );
                                 }
                             }
-                            self.hint_icon(
-                                ui,
-                                "偵測到打字輸入狀態時的行為（可點 ⚙ 切換暫停、保持或使用打字專用設定檔）",
-                            );
+                            self.hint_icon(ui, t.tip_typing_pause);
                         });
                     });
 
@@ -2445,7 +2465,7 @@ impl eframe::App for YumeKeyApp {
                     }
                 });
         } else if self.tab == SurfaceTab::Settings {
-            let nav_w = (126.0 * settings_anim).max(16.0);
+            let nav_w = (164.0 * settings_anim).max(16.0);
             egui::SidePanel::left("settings_left_nav")
                 .resizable(false)
                 .exact_width(nav_w)
@@ -2453,10 +2473,12 @@ impl eframe::App for YumeKeyApp {
                     egui::Frame::none()
                         .fill(pal.bg_bar)
                         .inner_margin(egui::Margin::symmetric(8.0, 10.0))
-                        .stroke(Stroke::new(1.0_f32, pal.border)),
+                        .stroke(Stroke::new(0.75_f32, pal.soft_border())),
                 )
                 .show(ctx, |ui| {
+                    ui.set_max_width((nav_w - 16.0).max(16.0));
                     ui.multiply_opacity(settings_anim.clamp(0.15, 1.0));
+                    let sbtn_w = ui.available_width().max(120.0);
                     for (sub, lbl) in [
                         (SettingsSubTab::ThemeZoom, t.set_tab_theme),
                         (SettingsSubTab::SystemLang, t.set_tab_sys_lang),
@@ -2477,8 +2499,9 @@ impl eframe::App for YumeKeyApp {
                                 } else {
                                     Color32::TRANSPARENT
                                 })
+                                .stroke(Stroke::NONE)
                                 .rounding(Rounding::same(6.0))
-                                .min_size(Vec2::new(108.0, 30.0)),
+                                .min_size(Vec2::new(sbtn_w, 30.0)),
                             )
                             .clicked()
                         {
@@ -2718,22 +2741,24 @@ impl YumeKeyApp {
                         )
                     };
                     let is_sel = self.sel_macros.contains(idx);
-                    let card_fill = if !enabled {
-                        pal.bg_disabled
-                    } else if is_sel {
-                        pal.accent.linear_multiply(0.18)
-                    } else {
-                        pal.bg_card
-                    };
-                    let card_stroke = if is_sel { pal.accent } else { pal.border };
+                    let row_id = ui.make_persistent_id(("macro_card_hov", idx));
+                    let was_hovered = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<bool>(row_id))
+                        .unwrap_or(false);
+                    let (card_fill, card_stroke) =
+                        pal.item_surface(pal.bg_card, enabled, is_sel, was_hovered);
                     let mut child_hit = false;
 
                     let card_resp = egui::Frame::none()
                         .fill(card_fill)
                         .rounding(Rounding::same(8.0))
-                        .stroke(Stroke::new(1.0_f32, card_stroke))
+                        .stroke(card_stroke)
                         .inner_margin(egui::Margin::same(10.0))
                         .show(ui, |ui| {
+                            if !enabled {
+                                ui.multiply_opacity(0.76);
+                            }
                             ui.horizontal(|ui| {
                                 let handle = ui.add(
                                     egui::Label::new(
@@ -2793,7 +2818,7 @@ impl YumeKeyApp {
                                                         .color(pal.text_muted),
                                                 )
                                                 .fill(pal.bg_row)
-                                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                                .stroke(Stroke::new(0.7_f32, pal.soft_border()))
                                                 .rounding(Rounding::same(5.0))
                                                 .min_size(Vec2::new(46.0, 24.0)),
                                             )
@@ -2828,7 +2853,7 @@ impl YumeKeyApp {
                                                     ),
                                                 )
                                                 .fill(if is_cap { pal.accent } else { pal.bg_row })
-                                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                                .stroke(Stroke::new(0.7_f32, pal.soft_border()))
                                                 .rounding(Rounding::same(5.0))
                                                 .min_size(Vec2::new(72.0, 24.0)),
                                             )
@@ -2847,6 +2872,11 @@ impl YumeKeyApp {
                         });
 
                     let rr = card_resp.response.rect;
+                    let now_hov = ui.rect_contains_pointer(rr);
+                    if now_hov != was_hovered {
+                        ui.ctx().data_mut(|d| d.insert_temp(row_id, now_hov));
+                        ui.ctx().request_repaint();
+                    }
                     row_rects.push((idx, rr));
                     row_child_hit.push(child_hit);
                     if self.scroll_to_item == Some((ListTarget::MacroList, idx)) {
@@ -2893,41 +2923,41 @@ impl YumeKeyApp {
         let mut ctx_rename: Option<usize> = None;
         self.render_floating_context_menu(ui.ctx(), ListTarget::MacroList, |ui, close| {
             if ui
-                .button(if cur_en { "停用選定" } else { "啟用選定" })
+                .button(if cur_en { t.ctx_disable_sel } else { t.ctx_enable_sel })
                 .clicked()
             {
                 ctx_toggle = true;
                 *close = true;
             }
             if let Some(i) = cur_idx {
-                if ui.button("✏ 重新命名 (F2)").clicked() {
+                if ui.button(t.ctx_rename_f2).clicked() {
                     ctx_rename = Some(i);
                     *close = true;
                 }
-                if ui.button("在編輯器開啟").clicked() {
+                if ui.button(t.ctx_open_editor).clicked() {
                     ctx_edit = Some(i);
                     *close = true;
                 }
             }
-            if ui.button("複製副本").clicked() {
+            if ui.button(t.ctx_duplicate).clicked() {
                 ctx_dup = true;
                 *close = true;
             }
-            if ui.button("剪下 (Ctrl+X)").clicked() {
+            if ui.button(t.ctx_cut).clicked() {
                 ctx_cut = true;
                 *close = true;
             }
-            if ui.button("複製 (Ctrl+C)").clicked() {
+            if ui.button(t.ctx_copy).clicked() {
                 ctx_copy = true;
                 *close = true;
             }
-            if has_rc && ui.button("貼上 (Ctrl+V)").clicked() {
+            if has_rc && ui.button(t.ctx_paste).clicked() {
                 ctx_paste = true;
                 *close = true;
             }
             ui.separator();
             if ui
-                .button(RichText::new("刪除選定").color(pal.danger))
+                .button(RichText::new(t.ctx_delete_sel).color(pal.danger))
                 .clicked()
             {
                 ctx_del = true;
@@ -3354,21 +3384,21 @@ impl YumeKeyApp {
                     ctx_consolidate = true;
                     *close = true;
                 }
-                if ui.button("剪下 (Ctrl+X)").clicked() {
+                if ui.button(t.ctx_cut).clicked() {
                     ctx_cut = true;
                     *close = true;
                 }
-                if ui.button("複製 (Ctrl+C)").clicked() {
+                if ui.button(t.ctx_copy).clicked() {
                     ctx_copy = true;
                     *close = true;
                 }
-                if has_bc && ui.button("貼上 (Ctrl+V)").clicked() {
+                if has_bc && ui.button(t.ctx_paste).clicked() {
                     ctx_paste = true;
                     *close = true;
                 }
                 ui.separator();
                 if ui
-                    .button(RichText::new("刪除選定").color(pal.danger))
+                    .button(RichText::new(t.ctx_delete_sel).color(pal.danger))
                     .clicked()
                 {
                     ctx_del_sel = true;
@@ -3737,25 +3767,23 @@ impl YumeKeyApp {
                             let is_sel = self.sel_points.contains(i);
                             let pt = &mut self.clicker.points[i];
                             let is_en = pt.enabled;
-                            let row_fill = if !is_en {
-                                pal.bg_disabled
-                            } else if is_sel {
-                                pal.accent.linear_multiply(0.20)
-                            } else {
-                                pal.bg_row
-                            };
-                            let row_stroke = if is_sel {
-                                pal.accent
-                            } else {
-                                pal.border.linear_multiply(0.75)
-                            };
+                            let pt_hov_id = ui.make_persistent_id(("pt_row_hov", i));
+                            let pt_was_hov = ui
+                                .ctx()
+                                .data(|d| d.get_temp::<bool>(pt_hov_id))
+                                .unwrap_or(false);
+                            let (row_fill, row_stroke) =
+                                pal.item_surface(pal.bg_row, is_en, is_sel, pt_was_hov);
                             let mut child_hit = false;
                             let row_resp = egui::Frame::none()
                                 .fill(row_fill)
                                 .rounding(Rounding::same(6.0))
-                                .stroke(Stroke::new(1.0_f32, row_stroke))
+                                .stroke(row_stroke)
                                 .inner_margin(egui::Margin::symmetric(9.0, 5.0))
                                 .show(ui, |ui| {
+                                    if !is_en {
+                                        ui.multiply_opacity(0.72);
+                                    }
                                     ui.horizontal(|ui| {
                                         let handle = ui.add(
                                             egui::Label::new(
@@ -3906,7 +3934,7 @@ impl YumeKeyApp {
                                                 }
                                                 if !is_en {
                                                     ui.label(
-                                                        RichText::new("[已停用]")
+                                                        RichText::new(t.status_disabled_tag)
                                                             .size(11.0)
                                                             .color(pal.text_muted),
                                                     );
@@ -3917,6 +3945,11 @@ impl YumeKeyApp {
                                 });
 
                             let rr = row_resp.response.rect;
+                            let pt_now_hov = ui.rect_contains_pointer(rr);
+                            if pt_now_hov != pt_was_hov {
+                                ui.ctx().data_mut(|d| d.insert_temp(pt_hov_id, pt_now_hov));
+                                ui.ctx().request_repaint();
+                            }
                             row_rects.push((i, rr));
                             row_child_hit.push(child_hit);
                             if self.scroll_to_item == Some((ListTarget::ClickPoints, i)) {
@@ -3972,27 +4005,27 @@ impl YumeKeyApp {
                     ListTarget::ClickPoints,
                     |ui, close| {
                         if ui
-                            .button(if cur_en { "停用選定" } else { "啟用選定" })
+                            .button(if cur_en { t.ctx_disable_sel } else { t.ctx_enable_sel })
                             .clicked()
                         {
                             ctx_toggle = true;
                             *close = true;
                         }
-                        if ui.button("剪下 (Ctrl+X)").clicked() {
+                        if ui.button(t.ctx_cut).clicked() {
                             ctx_cut = true;
                             *close = true;
                         }
-                        if ui.button("複製 (Ctrl+C)").clicked() {
+                        if ui.button(t.ctx_copy).clicked() {
                             ctx_copy = true;
                             *close = true;
                         }
-                        if has_pc && ui.button("貼上 (Ctrl+V)").clicked() {
+                        if has_pc && ui.button(t.ctx_paste).clicked() {
                             ctx_paste = true;
                             *close = true;
                         }
                         ui.separator();
                         if ui
-                            .button(RichText::new("刪除選定").color(pal.danger))
+                            .button(RichText::new(t.ctx_delete_sel).color(pal.danger))
                             .clicked()
                         {
                             ctx_del_sel = true;
@@ -4085,6 +4118,7 @@ impl YumeKeyApp {
 
     fn render_modals(&mut self, ctx: &egui::Context) {
         let pal = self.pal;
+        let t = self.t();
 
         // Update Progress Modal with Auto-Relaunch checkbox + Cancel / Finish & Close (#2)
         if self.show_update_modal {
@@ -4193,7 +4227,7 @@ impl YumeKeyApp {
                             ui.set_min_width(240.0);
                             ui.set_max_width(255.0);
                             ui.horizontal(|ui| {
-                                ui.label(pal.styled("打字偵測行為設定", TextRole::Heading2, false));
+                                ui.label(pal.styled(t.typing_popup_title, TextRole::Heading2, false));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if ui.small_button("✕").clicked() {
                                         close_typing = true;
@@ -4213,17 +4247,17 @@ impl YumeKeyApp {
                                 self.profile.typing_behavior,
                                 crate::config::TypingBehavior::SwitchProfile(_)
                             );
-                            if ui.radio(is_pause, "暫停巨集（預設）").clicked() && !is_pause {
+                            if ui.radio(is_pause, t.typing_opt_pause).clicked() && !is_pause {
                                 self.profile.typing_behavior =
                                     crate::config::TypingBehavior::PauseMacros;
                                 typing_changed = true;
                             }
-                            if ui.radio(is_keep, "保持巨集運作").clicked() && !is_keep {
+                            if ui.radio(is_keep, t.typing_opt_keep).clicked() && !is_keep {
                                 self.profile.typing_behavior =
                                     crate::config::TypingBehavior::KeepRunning;
                                 typing_changed = true;
                             }
-                            if ui.radio(is_switch, "切換至打字專用設定檔").clicked() && !is_switch {
+                            if ui.radio(is_switch, t.typing_opt_switch).clicked() && !is_switch {
                                 let chosen = if !self.profile.typing_switch_target.is_empty()
                                     && self.profile.typing_switch_target != self.active_file
                                 {
@@ -4252,7 +4286,7 @@ impl YumeKeyApp {
                                 .iter()
                                 .find(|(f, _)| *f == cur_tf)
                                 .map(|(_, p)| p.name.clone())
-                                .unwrap_or_else(|| "（選擇打字專用設定檔）".to_string());
+                                .unwrap_or_else(|| t.typing_select_profile.to_string());
                             ui.add_space(2.0);
                             let dd_btn = ui.add(
                                 egui::Button::new(
@@ -4267,7 +4301,7 @@ impl YumeKeyApp {
                                 .fill(pal.bg_row)
                                 .stroke(Stroke::new(
                                     1.0_f32,
-                                    if self.typing_dropdown_open { pal.accent } else { pal.border },
+                                    if self.typing_dropdown_open { pal.accent } else { pal.soft_border() },
                                 ))
                                 .rounding(Rounding::same(5.0))
                                 .min_size(Vec2::new(220.0, 24.0)),
@@ -4277,7 +4311,7 @@ impl YumeKeyApp {
                             }
 
                             ui.label(
-                                RichText::new("※ 離開輸入框或關閉遊戲會自動切回，防死循環")
+                                RichText::new(t.typing_safe_note)
                                     .size(10.5)
                                     .color(pal.text_muted),
                             );
@@ -4285,7 +4319,7 @@ impl YumeKeyApp {
                             typing_changed |= ui
                                 .checkbox(
                                     &mut self.profile.typing_unlock_alt_tab,
-                                    "打字期間暫時解除鎖 Alt+Tab",
+                                    t.typing_unlock_alttab,
                                 )
                                 .changed();
                         });
@@ -4333,7 +4367,7 @@ impl YumeKeyApp {
                                         }
                                         if !has_any {
                                             ui.label(
-                                                RichText::new("（請先新增其他設定檔）")
+                                                RichText::new(t.typing_no_other_profile)
                                                     .size(11.0)
                                                     .color(pal.text_muted),
                                             );
@@ -4457,7 +4491,7 @@ impl YumeKeyApp {
         }
 
         if self.show_new_profile_modal {
-            egui::Window::new("新增設定檔與指定程式")
+            egui::Window::new(t.modal_new_profile)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -4465,20 +4499,20 @@ impl YumeKeyApp {
                     ui.set_min_width(360.0);
                     // Unified 3-mode selector: 單項 | 多項 | 正則式
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("匹配模式:").size(11.5).color(pal.text_muted));
-                        ui.selectable_value(&mut self.new_profile_scope_mode, 0, "單項");
-                        ui.selectable_value(&mut self.new_profile_scope_mode, 1, "多項");
-                        ui.selectable_value(&mut self.new_profile_scope_mode, 2, "正則式");
+                        ui.label(RichText::new(t.modal_match_mode).size(11.5).color(pal.text_muted));
+                        ui.selectable_value(&mut self.new_profile_scope_mode, 0, t.modal_mode_single);
+                        ui.selectable_value(&mut self.new_profile_scope_mode, 1, t.modal_mode_multi);
+                        ui.selectable_value(&mut self.new_profile_scope_mode, 2, t.modal_mode_regex);
                         if self.new_profile_scope_mode == 2 {
                             match engine::validate_regex(&self.new_profile_exe) {
                                 Ok(()) => {
-                                    ui.label(RichText::new("✓ 有效").size(11.0).color(pal.dot_on));
+                                    ui.label(RichText::new(t.modal_regex_valid).size(11.0).color(pal.dot_on));
                                 }
                                 Err(_) => {
-                                    ui.label(RichText::new("✕ 語法錯誤").size(11.0).color(pal.dot_off));
+                                    ui.label(RichText::new(t.modal_regex_invalid).size(11.0).color(pal.dot_off));
                                 }
                             }
-                            if ui.small_button("? 教學").clicked() {
+                            if ui.small_button(t.modal_regex_help_btn).clicked() {
                                 self.show_regex_help_modal = true;
                             }
                         }
@@ -4486,9 +4520,9 @@ impl YumeKeyApp {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label(if self.new_profile_scope_mode == 2 {
-                            "正則規則:"
+                            t.modal_regex_rule
                         } else {
-                            "指定程式 (EXE):"
+                            t.modal_target_exe
                         });
                         let exe_edit = ui.add(
                             egui::TextEdit::singleline(&mut self.new_profile_exe)
@@ -4520,20 +4554,20 @@ impl YumeKeyApp {
                     if self.new_profile_scope_mode == 1 {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("多選程式:").size(11.5).color(pal.text_muted));
+                            ui.label(RichText::new(t.modal_multi_exe).size(11.5).color(pal.text_muted));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.extra_exe_draft)
                                     .desired_width(130.0)
-                                    .hint_text("新增額外 .exe"),
+                                    .hint_text(t.modal_add_exe_hint),
                             );
-                            if ui.small_button("+ 加入").clicked() {
+                            if ui.small_button(t.modal_btn_add).clicked() {
                                 let v = self.extra_exe_draft.trim().to_string();
                                 if !v.is_empty() && !self.new_profile_extra_exes.contains(&v) {
                                     self.new_profile_extra_exes.push(v);
                                     self.extra_exe_draft.clear();
                                 }
                             }
-                            if ui.small_button("📋 執行中視窗").clicked() {
+                            if ui.small_button(t.modal_running_windows).clicked() {
                                 self.show_running_exes_picker = !self.show_running_exes_picker;
                                 if self.show_running_exes_picker {
                                     self.running_exes_cache = engine::list_running_window_exes();
@@ -4606,16 +4640,15 @@ impl YumeKeyApp {
                     }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label("設定檔名稱:");
+                        ui.label(t.modal_profile_name);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.new_profile_name)
-                                .desired_width(180.0)
-                                .hint_text("預設跟隨程式名"),
+                                .desired_width(180.0),
                         );
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("建立").clicked() {
+                        if ui.button(t.modal_btn_create).clicked() {
                             let exe = self.new_profile_exe.trim().to_string();
                             let name = if self.new_profile_name.trim().is_empty() {
                                 if !exe.is_empty() && self.new_profile_scope_mode != 2 {
@@ -4753,7 +4786,7 @@ impl YumeKeyApp {
         }
 
         if self.show_rename_modal {
-            egui::Window::new("重新命名與指定程式")
+            egui::Window::new(t.modal_rename_profile)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -4763,11 +4796,11 @@ impl YumeKeyApp {
 
                     // Unified 3-mode selector: 單項 | 多項 | 正則式
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("匹配模式:").size(11.5).color(pal.text_muted));
+                        ui.label(RichText::new(t.modal_match_mode).size(11.5).color(pal.text_muted));
                         let prev_mode = self.rename_scope_mode;
-                        ui.selectable_value(&mut self.rename_scope_mode, 0, "單項");
-                        ui.selectable_value(&mut self.rename_scope_mode, 1, "多項");
-                        ui.selectable_value(&mut self.rename_scope_mode, 2, "正則式");
+                        ui.selectable_value(&mut self.rename_scope_mode, 0, t.modal_mode_single);
+                        ui.selectable_value(&mut self.rename_scope_mode, 1, t.modal_mode_multi);
+                        ui.selectable_value(&mut self.rename_scope_mode, 2, t.modal_mode_regex);
                         if prev_mode != self.rename_scope_mode {
                             if let ScopeMode::Process {
                                 extra_processes,
@@ -4785,13 +4818,13 @@ impl YumeKeyApp {
                         if self.rename_scope_mode == 2 {
                             match engine::validate_regex(&self.profile.saved_target_exe) {
                                 Ok(()) => {
-                                    ui.label(RichText::new("✓ 有效").size(11.0).color(pal.dot_on));
+                                    ui.label(RichText::new(t.modal_regex_valid).size(11.0).color(pal.dot_on));
                                 }
                                 Err(_) => {
-                                    ui.label(RichText::new("✕ 語法錯誤").size(11.0).color(pal.dot_off));
+                                    ui.label(RichText::new(t.modal_regex_invalid).size(11.0).color(pal.dot_off));
                                 }
                             }
-                            if ui.small_button("? 教學").clicked() {
+                            if ui.small_button(t.modal_regex_help_btn).clicked() {
                                 self.show_regex_help_modal = true;
                             }
                         }
@@ -4800,9 +4833,9 @@ impl YumeKeyApp {
 
                     ui.horizontal(|ui| {
                         ui.label(if self.rename_scope_mode == 2 {
-                            "正則規則:"
+                            t.modal_regex_rule
                         } else {
-                            "主程式 (EXE):"
+                            t.modal_main_exe
                         });
                         if self.profile.saved_target_exe.is_empty() {
                             if let ScopeMode::Process { process_name, .. } = &self.profile.scope {
@@ -4854,16 +4887,16 @@ impl YumeKeyApp {
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("多選程式:")
+                                    RichText::new(t.modal_multi_exe)
                                         .size(11.5)
                                         .color(pal.text_muted),
                                 );
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.extra_exe_draft)
                                         .desired_width(130.0)
-                                        .hint_text("新增額外 .exe"),
+                                        .hint_text(t.modal_add_exe_hint),
                                 );
-                                if ui.small_button("+ 加入").clicked() {
+                                if ui.small_button(t.modal_btn_add).clicked() {
                                     let v = self.extra_exe_draft.trim().to_string();
                                     if !v.is_empty() && !extra_processes.contains(&v) {
                                         extra_processes.push(v);
@@ -4871,7 +4904,7 @@ impl YumeKeyApp {
                                         scope_changed = true;
                                     }
                                 }
-                                if ui.small_button("📋 執行中視窗").clicked() {
+                                if ui.small_button(t.modal_running_windows).clicked() {
                                     self.show_running_exes_picker = !self.show_running_exes_picker;
                                     if self.show_running_exes_picker {
                                         self.running_exes_cache =
@@ -4952,7 +4985,7 @@ impl YumeKeyApp {
 
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label("設定檔名稱:");
+                        ui.label(t.modal_profile_name);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.rename_draft).desired_width(180.0),
                         );
@@ -4962,12 +4995,12 @@ impl YumeKeyApp {
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("確定").clicked() {
+                        if ui.button(t.modal_btn_ok).clicked() {
                             self.show_rename_modal = false;
                             self.show_running_exes_picker = false;
                             self.attempt_rename_profile();
                         }
-                        if ui.button("取消").clicked() {
+                        if ui.button(t.modal_btn_cancel).clicked() {
                             self.rename_draft = self.profile.name.clone();
                             self.show_rename_modal = false;
                             self.show_running_exes_picker = false;
@@ -4979,7 +5012,7 @@ impl YumeKeyApp {
         // Regex Syntax Cheat Sheet Floating Window (#9)
         if self.show_regex_help_modal {
             let mut open = self.show_regex_help_modal;
-            egui::Window::new("正則表達式語法教學")
+            egui::Window::new(t.regex_help_title)
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
@@ -4987,7 +5020,7 @@ impl YumeKeyApp {
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.label(
-                            RichText::new("正則表達式可用於彈性匹配多個程式名稱或視窗標題（自動不分大小寫）。")
+                            RichText::new(t.regex_help_intro)
                                 .size(11.5)
                                 .color(pal.text_muted),
                         );
@@ -5005,29 +5038,29 @@ impl YumeKeyApp {
                             });
                         };
 
-                        ui.label(pal.styled("基礎模式", TextRole::Heading2, false));
-                        row(ui, ".", "匹配任意單個字元");
-                        row(ui, "\\d / \\D", "匹配一個數字 / 非數字字元");
-                        row(ui, "\\w / \\W", "匹配字母、數字或底線 / 非單詞字元");
-                        row(ui, "\\s", "匹配一個空白字元");
-                        row(ui, "[abc] / [^abc]", "匹配 a、b、c 任一 / 非 a、b、c");
-                        row(ui, "[A-Z] / [0-9]", "匹配任意大寫字母 / 數字 0 到 9");
+                        ui.label(pal.styled(t.regex_sec_basic, TextRole::Heading2, false));
+                        row(ui, ".", "Any single character / 任意單個字元");
+                        row(ui, "\\d / \\D", "Digit / non-digit (數字 / 非數字)");
+                        row(ui, "\\w / \\W", "Word char / non-word (字母數字底線)");
+                        row(ui, "\\s", "Whitespace (空白字元)");
+                        row(ui, "[abc] / [^abc]", "Any of a,b,c / not a,b,c");
+                        row(ui, "[A-Z] / [0-9]", "Uppercase A-Z / Digit 0-9");
                         ui.add_space(6.0);
 
-                        ui.label(pal.styled("數量詞", TextRole::Heading2, false));
-                        row(ui, "*", "出現零次或多次");
-                        row(ui, "+", "出現一次或多次");
-                        row(ui, "?", "出現零次或一次");
-                        row(ui, "{n,m}", "出現 n 到 m 次之間");
+                        ui.label(pal.styled(t.regex_sec_quant, TextRole::Heading2, false));
+                        row(ui, "*", "0 or more (零次或多次)");
+                        row(ui, "+", "1 or more (一次或多次)");
+                        row(ui, "?", "0 or 1 (零次或一次)");
+                        row(ui, "{n,m}", "Between n and m times (n 到 m 次)");
                         ui.add_space(6.0);
 
-                        ui.label(pal.styled("錨點與分組", TextRole::Heading2, false));
-                        row(ui, "^ / $", "匹配開頭 / 結尾");
-                        row(ui, "(a|b)", "分組並匹配 a 或 b 任一項");
-                        row(ui, "(?:...)", "非捕獲分組");
+                        ui.label(pal.styled(t.regex_sec_anchor, TextRole::Heading2, false));
+                        row(ui, "^ / $", "Start / End of string (開頭 / 結尾)");
+                        row(ui, "(a|b)", "Match a or b (匹配 a 或 b)");
+                        row(ui, "(?:...)", "Non-capturing group (非捕獲分組)");
                         ui.add_space(6.0);
 
-                        ui.label(pal.styled("實用範例（點擊可直接複製）", TextRole::Heading2, false));
+                        ui.label(pal.styled(t.regex_sec_examples, TextRole::Heading2, false));
                         for (pat, desc) in [
                             ("^(trgame|talesrunner)\\.exe$", "同時匹配 trgame.exe 或 talesrunner.exe"),
                             ("^10000$", "完全等於 \"10000\" 的字串"),

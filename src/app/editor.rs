@@ -216,22 +216,6 @@ impl YumeKeyApp {
                                                 self.drag_ghost_label = label.clone();
                                                 child_hit = true;
                                             }
-                                            let fill = if is_active {
-                                                pal.accent
-                                            } else if is_multi {
-                                                pal.accent.linear_multiply(0.24)
-                                            } else if !r_en {
-                                                pal.bg_disabled
-                                            } else {
-                                                Color32::TRANSPARENT
-                                            };
-                                            let txt_col = if is_active {
-                                                pal.accent_fg()
-                                            } else if r_en {
-                                                pal.text_main
-                                            } else {
-                                                pal.text_muted
-                                            };
                                             let disp = if r_en {
                                                 label.clone()
                                             } else {
@@ -243,20 +227,60 @@ impl YumeKeyApp {
                                                 Vec2::new(avail_w, 26.0),
                                                 egui::Sense::hover(),
                                             );
-                                            let hover_fill = if bresp.hovered() && !is_active {
-                                                pal.accent.linear_multiply(0.14)
+                                            let is_hov = bresp.hovered();
+                                            let (hover_fill, pill_stroke, txt_col) = if is_active {
+                                                if r_en {
+                                                    (pal.accent, Stroke::NONE, pal.accent_fg())
+                                                } else {
+                                                    // Active + disabled: desaturated mixed accent so it clearly still looks disabled!
+                                                    (
+                                                        crate::theme::mix_color(
+                                                            pal.disabled_fill(),
+                                                            pal.accent,
+                                                            0.54,
+                                                        ),
+                                                        Stroke::new(1.1_f32, pal.accent),
+                                                        pal.accent_fg(),
+                                                    )
+                                                }
+                                            } else if is_multi {
+                                                let (f, st) = pal.item_surface(
+                                                    pal.bg_card,
+                                                    r_en,
+                                                    true,
+                                                    is_hov,
+                                                );
+                                                let tc = if r_en {
+                                                    pal.text_main
+                                                } else {
+                                                    pal.text_muted
+                                                };
+                                                (f, st, tc)
+                                            } else if r_en {
+                                                let f = if is_hov {
+                                                    crate::theme::mix_color(
+                                                        pal.bg_card,
+                                                        pal.accent,
+                                                        if pal.is_light { 0.10 } else { 0.16 },
+                                                    )
+                                                } else {
+                                                    Color32::TRANSPARENT
+                                                };
+                                                (f, Stroke::NONE, pal.text_main)
                                             } else {
-                                                fill
+                                                // Disabled [停]: hover stays strictly muted grey (NEVER turns bright like enabled!)
+                                                let f = if is_hov {
+                                                    pal.disabled_hover_fill()
+                                                } else {
+                                                    pal.disabled_fill()
+                                                };
+                                                (f, Stroke::NONE, pal.text_muted)
                                             };
                                             ui.painter().rect(
                                                 brect,
                                                 Rounding::same(5.0),
                                                 hover_fill,
-                                                if is_multi && !is_active {
-                                                    Stroke::new(1.0_f32, pal.accent)
-                                                } else {
-                                                    Stroke::NONE
-                                                },
+                                                pill_stroke,
                                             );
                                             ui.painter().text(
                                                 brect.center(),
@@ -340,37 +364,37 @@ impl YumeKeyApp {
                             ListTarget::RuleList,
                             |ui, close| {
                                 if ui
-                                    .button(if any_en { "停用選定" } else { "啟用選定" })
+                                    .button(if any_en { t.ctx_disable_sel } else { t.ctx_enable_sel })
                                     .clicked()
                                 {
                                     ctx_rtog = true;
                                     *close = true;
                                 }
                                 if let Some(ci) = cur_r_idx {
-                                    if ui.button("✏ 重新命名 (F2)").clicked() {
+                                    if ui.button(t.ctx_rename_f2).clicked() {
                                         ctx_rrename = Some(ci);
                                         *close = true;
                                     }
                                 }
-                                if ui.button("複製副本").clicked() {
+                                if ui.button(t.ctx_duplicate).clicked() {
                                     ctx_rdup = true;
                                     *close = true;
                                 }
-                                if ui.button("剪下 (Ctrl+X)").clicked() {
+                                if ui.button(t.ctx_cut).clicked() {
                                     ctx_rcut = true;
                                     *close = true;
                                 }
-                                if ui.button("複製 (Ctrl+C)").clicked() {
+                                if ui.button(t.ctx_copy).clicked() {
                                     ctx_rcopy = true;
                                     *close = true;
                                 }
-                                if has_rc && ui.button("貼上 (Ctrl+V)").clicked() {
+                                if has_rc && ui.button(t.ctx_paste).clicked() {
                                     ctx_rpaste = true;
                                     *close = true;
                                 }
                                 ui.separator();
                                 if ui
-                                    .button(RichText::new("刪除選定").color(pal.danger))
+                                    .button(RichText::new(t.ctx_delete_sel).color(pal.danger))
                                     .clicked()
                                 {
                                     ctx_rdel = true;
@@ -952,17 +976,10 @@ impl YumeKeyApp {
                                 config::save_settings(&self.settings);
                             }
 
-                            if self.settings.show_hints {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new("ⓘ").size(12.0).color(pal.text_muted),
-                                    )
-                                    .sense(egui::Sense::hover()),
-                                )
-                                .on_hover_text(
-                                    "支援單擊單選、Ctrl/Shift 多選、↑↓ / Shift+↑↓、空白處框選與右鍵選單；開啟預覽面板時空白鍵播放/暫停，←/→ 調整播放位置",
-                                );
-                            }
+                            self.hint_icon(
+                                ui,
+                                "支援單擊單選、Ctrl/Shift 多選、↑↓ / Shift+↑↓、空白處框選與右鍵選單；開啟預覽面板時空白鍵播放/暫停，←/→ 調整播放位置",
+                            );
                         });
 
                         if let Some(new_items) = add_steps {
@@ -1073,36 +1090,72 @@ impl YumeKeyApp {
                                             if indent > 0.0 {
                                                 ui.add_space(indent);
                                             }
-                                            let row_fill = if !is_enabled {
-                                                pal.bg_disabled
-                                            } else if is_selected {
-                                                pal.accent.linear_multiply(0.24)
-                                            } else if is_inspected && self.preview_playing {
-                                                pal.dot_on.linear_multiply(0.20)
+                                            let st_hov_id =
+                                                ui.make_persistent_id(("step_row_hov", ridx, sidx));
+                                            let st_was_hov = ui
+                                                .ctx()
+                                                .data(|d| d.get_temp::<bool>(st_hov_id))
+                                                .unwrap_or(false);
+                                            let (row_fill, row_stroke) = if is_inspected
+                                                && self.preview_playing
+                                                && is_enabled
+                                            {
+                                                (
+                                                    crate::theme::mix_color(
+                                                        pal.bg_row,
+                                                        pal.dot_on,
+                                                        0.18,
+                                                    ),
+                                                    Stroke::new(1.25_f32, pal.dot_on),
+                                                )
+                                            } else if !is_enabled || is_selected {
+                                                pal.item_surface(
+                                                    pal.bg_row,
+                                                    is_enabled,
+                                                    is_selected || is_inspected,
+                                                    st_was_hov,
+                                                )
+                                            } else if is_inspected {
+                                                (
+                                                    crate::theme::mix_color(
+                                                        pal.bg_row,
+                                                        pal.accent,
+                                                        0.12,
+                                                    ),
+                                                    Stroke::new(1.15_f32, pal.accent),
+                                                )
                                             } else if is_comment {
-                                                pal.accent.linear_multiply(0.09)
+                                                (
+                                                    crate::theme::mix_color(
+                                                        pal.bg_row,
+                                                        pal.accent,
+                                                        0.07,
+                                                    ),
+                                                    Stroke::new(
+                                                        0.75_f32,
+                                                        crate::theme::mix_color(
+                                                            pal.soft_border(),
+                                                            pal.accent,
+                                                            0.35,
+                                                        ),
+                                                    ),
+                                                )
                                             } else {
-                                                pal.bg_row
+                                                pal.item_surface(
+                                                    pal.bg_row,
+                                                    true,
+                                                    false,
+                                                    st_was_hov,
+                                                )
                                             };
-                                            let row_stroke = if !is_enabled {
-                                                pal.border.linear_multiply(0.6)
-                                            } else if is_inspected && self.preview_playing {
-                                                pal.dot_on
-                                            } else if is_selected || is_inspected {
-                                                pal.accent
-                                            } else if is_comment {
-                                                pal.accent.linear_multiply(0.45)
-                                            } else {
-                                                pal.border.linear_multiply(0.75)
-                                            };
-                                            egui::Frame::none()
+                                            let step_frame = egui::Frame::none()
                                                 .fill(row_fill)
                                                 .rounding(Rounding::same(6.0))
-                                                .stroke(Stroke::new(1.0_f32, row_stroke))
+                                                .stroke(row_stroke)
                                                 .inner_margin(egui::Margin::symmetric(9.0, 5.0))
                                                 .show(ui, |ui| {
                                                     if !is_enabled {
-                                                        ui.multiply_opacity(0.42);
+                                                        ui.multiply_opacity(0.52);
                                                     }
                                                     let step_comment = r.steps[sidx].comment.clone();
                                                     ui.horizontal(|ui| {
@@ -1831,7 +1884,7 @@ impl YumeKeyApp {
                                                                 }
                                                                 if !is_enabled {
                                                                     ui.label(
-                                                                        RichText::new("[已停用]")
+                                                                        RichText::new(t.status_disabled_tag)
                                                                             .size(11.0)
                                                                             .color(pal.text_muted),
                                                                     );
@@ -1840,6 +1893,14 @@ impl YumeKeyApp {
                                                         );
                                                     });
                                                 });
+                                            let st_now_hov =
+                                                ui.rect_contains_pointer(step_frame.response.rect);
+                                            if st_now_hov != st_was_hov {
+                                                ui.ctx().data_mut(|d| {
+                                                    d.insert_temp(st_hov_id, st_now_hov)
+                                                });
+                                                ui.ctx().request_repaint();
+                                            }
                                         })
                                         .response;
 
@@ -1943,7 +2004,7 @@ impl YumeKeyApp {
                             ListTarget::Steps,
                             |ui, close| {
                                 if ui
-                                    .button(if step_en { "停用選定" } else { "啟用選定" })
+                                    .button(if step_en { t.ctx_disable_sel } else { t.ctx_enable_sel })
                                     .clicked()
                                 {
                                     ctx_step_toggle = true;
@@ -1957,25 +2018,25 @@ impl YumeKeyApp {
                                         }
                                     }
                                 }
-                                if ui.button("剪下 (Ctrl+X)").clicked() {
+                                if ui.button(t.ctx_cut).clicked() {
                                     ctx_step_cut = true;
                                     *close = true;
                                 }
-                                if ui.button("複製 (Ctrl+C)").clicked() {
+                                if ui.button(t.ctx_copy).clicked() {
                                     ctx_step_copy = true;
                                     *close = true;
                                 }
-                                if has_sc && ui.button("貼上 (Ctrl+V)").clicked() {
+                                if has_sc && ui.button(t.ctx_paste).clicked() {
                                     ctx_step_paste = true;
                                     *close = true;
                                 }
-                                if ui.button("⇄ 轉換遊戲按鍵 / 一般按鍵").clicked() {
+                                if ui.button(t.editor_match_game_keys).clicked() {
                                     ctx_step_convert = true;
                                     *close = true;
                                 }
                                 ui.separator();
                                 if ui
-                                    .button(RichText::new("刪除選定").color(pal.danger))
+                                    .button(RichText::new(t.ctx_delete_sel).color(pal.danger))
                                     .clicked()
                                 {
                                     ctx_step_del_sel = true;

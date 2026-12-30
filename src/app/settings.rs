@@ -577,11 +577,14 @@ impl YumeKeyApp {
             }
 
             SettingsSubTab::SystemLang => {
+                let card_w = (ui.available_width() - 12.0).clamp(420.0, 680.0);
                 // Language + Editor Default Delay Mode (#10, #14)
                 pal.card().show(ui, |ui| {
+                    ui.set_min_width(card_w);
+                    ui.set_max_width(card_w);
                     ui.horizontal(|ui| {
                         ui.label(pal.styled(t.set_tab_sys_lang, TextRole::Heading1, false));
-                        self.hint_icon(ui, "支援 5 種 Unicode 語系；非正體語系均標註 AI 翻譯");
+                        self.hint_icon(ui, "支援 5 種 Unicode 語系，即時切換介面語言與字體");
                     });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -662,6 +665,8 @@ impl YumeKeyApp {
 
                 // Default Step Delay Mode (#14)
                 pal.card().show(ui, |ui| {
+                    ui.set_min_width(card_w);
+                    ui.set_max_width(card_w);
                     ui.horizontal(|ui| {
                         ui.label(pal.styled(t.set_def_delay_title, TextRole::Heading1, false));
                         self.hint_icon(
@@ -721,8 +726,11 @@ impl YumeKeyApp {
             }
 
             SettingsSubTab::ToolsStartup => {
+                let card_w = (ui.available_width() - 12.0).clamp(420.0, 680.0);
                 // System Tools & Startup (#10, #22, #24, #25)
                 pal.card().show(ui, |ui| {
+                    ui.set_min_width(card_w);
+                    ui.set_max_width(card_w);
                     ui.horizontal(|ui| {
                         ui.label(pal.styled(t.set_kb_shortcuts, TextRole::Heading1, false));
                         self.hint_icon(ui, "快速開啟 Windows 鍵盤重複速度與協助工具篩選鍵設定");
@@ -740,11 +748,13 @@ impl YumeKeyApp {
                 ui.add_space(8.0);
 
                 pal.card().show(ui, |ui| {
+                    ui.set_min_width(card_w);
+                    ui.set_max_width(card_w);
                     ui.horizontal(|ui| {
                         ui.label(pal.styled(t.set_perm_startup, TextRole::Heading1, false));
                         self.hint_icon(
                             ui,
-                            "開機自動開啟支援管理員工作排程器；輕量化模式會在啟動時直接隱藏於系統列並保持管理員引擎運作",
+                            "開機自動開啟支援管理員工作排程器；可搭配「開啟後自動最小化」安靜於背景啟動",
                         );
                     });
                     ui.add_space(6.0);
@@ -805,42 +815,22 @@ impl YumeKeyApp {
 
                 ui.add_space(8.0);
 
-                // Fixed Emergency Panic Hotkeys Card (#4)
+                // Fixed Emergency Panic Hotkeys Card (#4) — 2 clean rows
                 pal.card().show(ui, |ui| {
+                    ui.set_min_width(card_w);
+                    ui.set_max_width(card_w);
                     ui.label(pal.styled(t.set_panic_title, TextRole::Heading2, false));
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Ctrl + Alt + Shift + Q")
-                                .monospace()
-                                .strong()
-                                .color(pal.dot_off),
-                        );
-                        ui.label(
-                            RichText::new(t.set_panic_quit)
-                                .size(11.5)
-                                .color(pal.text_main),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Ctrl + Alt + Shift + X")
-                                .monospace()
-                                .strong()
-                                .color(pal.accent),
-                        );
-                        ui.label(
-                            RichText::new(t.set_panic_stop)
-                                .size(11.5)
-                                .color(pal.text_main),
-                        );
-                    });
+                    ui.add_space(6.0);
+                    draw_emergency_shortcuts_rows(ui, t, &pal);
                 });
 
                 ui.add_space(8.0);
 
-                // Collapsed Advanced Branding Customization (#10)
+                // Collapsed Advanced Branding Customization (#10) — consistent card width & harmonious collapsing header
                 pal.card().show(ui, |ui| {
+                    ui.set_min_width(card_w);
+                    ui.set_max_width(card_w);
+                    style_clean_collapsing(ui, &pal);
                     egui::CollapsingHeader::new(
                         RichText::new(t.set_adv_branding_header)
                             .size(12.5)
@@ -1326,13 +1316,16 @@ impl YumeKeyApp {
             }
 
             SettingsSubTab::Guide => {
-                // Interactive, collapsible, unified-typography Guide with jump-links & flash highlight (#8-#12)
-                let h1 = |txt: &str| RichText::new(txt).size(15.0).strong().color(pal.text_main);
-                let h2 = |txt: &str| RichText::new(txt).size(13.0).strong().color(pal.text_main);
+                // Uniform card width so collapsing/expanding sections never causes uneven/jumping box widths!
+                let card_w = (ui.available_width() - 12.0).clamp(420.0, 680.0);
+                let h1 = |txt: &str| RichText::new(txt).size(14.5).strong().color(pal.text_main);
+                let h2 = |txt: &str| RichText::new(txt).size(12.8).strong().color(pal.text_main);
                 let body = |txt: &str| RichText::new(txt).size(11.5).color(pal.text_main);
                 let ex = |txt: &str| RichText::new(txt).size(11.0).color(pal.text_muted);
 
                 pal.card().show(ui, |ui| {
+                    ui.set_min_width(card_w);
+                    ui.set_max_width(card_w);
                     ui.horizontal(|ui| {
                         if let Some(tex) = &self.logo_texture {
                             ui.add(
@@ -1356,27 +1349,26 @@ impl YumeKeyApp {
 
                 ui.add_space(6.0);
 
-                // Section 1: Fixed Emergency Shortcuts (default OPEN)
+                // Section 1: Fixed Emergency Shortcuts — 2 clean rows!
                 pal.card().show(ui, |ui| {
+                    ui.set_min_width(card_w);
+                    ui.set_max_width(card_w);
+                    style_clean_collapsing(ui, &pal);
                     egui::CollapsingHeader::new(h1(t.set_panic_title))
                         .default_open(true)
                         .show(ui, |ui| {
-                            ui.add_space(2.0);
-                            ui.horizontal(|ui| {
-                                ui.add_space(6.0);
-                                ui.label(RichText::new("Ctrl + Alt + Shift + Q").monospace().strong().color(pal.dot_off));
-                                ui.label(body(t.set_panic_quit));
-                                ui.add_space(16.0);
-                                ui.label(RichText::new("Ctrl + Alt + Shift + X").monospace().strong().color(pal.accent));
-                                ui.label(body(t.set_panic_stop));
-                            });
+                            ui.add_space(4.0);
+                            draw_emergency_shortcuts_rows(ui, t, &pal);
                         });
                 });
 
                 ui.add_space(6.0);
 
-                // Section 2: Interactive Feature Chapters (collapsible sub-levels + horizontal summaries + jump links!)
+                // Section 2: Interactive Feature Chapters
                 pal.card().show(ui, |ui| {
+                    ui.set_min_width(card_w);
+                    ui.set_max_width(card_w);
+                    style_clean_collapsing(ui, &pal);
                     egui::CollapsingHeader::new(h1(t.guide_core_title))
                         .default_open(true)
                         .show(ui, |ui| {
@@ -1463,6 +1455,9 @@ impl YumeKeyApp {
 
                 // Section 3: Local Data Structure (default CLOSED + Open Folder link!)
                 pal.card().show(ui, |ui| {
+                    ui.set_min_width(card_w);
+                    ui.set_max_width(card_w);
+                    style_clean_collapsing(ui, &pal);
                     egui::CollapsingHeader::new(h1(t.guide_data_title))
                         .default_open(false)
                         .show(ui, |ui| {
@@ -1509,5 +1504,60 @@ impl YumeKeyApp {
             (self.pal.accent.r(), self.pal.accent.g(), self.pal.accent.b()),
             (self.pal.text_main.r(), self.pal.text_main.g(), self.pal.text_main.b()),
         );
+    }
+}
+
+/// Harmonious collapsing header visuals inside `pal.card()` — removes jarring outline boxes & muddy hover fills.
+fn style_clean_collapsing(ui: &mut egui::Ui, pal: &Palette) {
+    let v = ui.visuals_mut();
+    v.collapsing_header_frame = false;
+    v.widgets.inactive.bg_stroke = Stroke::NONE;
+    v.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+    v.widgets.hovered.bg_fill = crate::theme::mix_color(
+        pal.bg_card,
+        pal.accent,
+        if pal.is_light { 0.08 } else { 0.14 },
+    );
+    v.widgets.hovered.weak_bg_fill = v.widgets.hovered.bg_fill;
+    v.widgets.hovered.bg_stroke = Stroke::NONE;
+    v.widgets.active.bg_stroke = Stroke::NONE;
+    v.widgets.open.bg_fill = egui::Color32::TRANSPARENT;
+    v.widgets.open.weak_bg_fill = egui::Color32::TRANSPARENT;
+    v.widgets.open.bg_stroke = Stroke::NONE;
+}
+
+/// Unified 2-row emergency shortcut display with clean theme-matched key badges.
+fn draw_emergency_shortcuts_rows(
+    ui: &mut egui::Ui,
+    t: &crate::i18n::Strings,
+    pal: &Palette,
+) {
+    let badge_bg_q = crate::theme::mix_color(
+        pal.bg_row,
+        pal.dot_off,
+        if pal.is_light { 0.12 } else { 0.18 },
+    );
+    let badge_bg_x = crate::theme::mix_color(
+        pal.bg_row,
+        pal.accent,
+        if pal.is_light { 0.12 } else { 0.18 },
+    );
+    for (combo, col, bg, desc) in [
+        ("Ctrl + Alt + Shift + Q", pal.dot_off, badge_bg_q, t.set_panic_quit),
+        ("Ctrl + Alt + Shift + X", pal.accent, badge_bg_x, t.set_panic_stop),
+    ] {
+        ui.horizontal(|ui| {
+            egui::Frame::none()
+                .fill(bg)
+                .rounding(Rounding::same(5.0))
+                .stroke(Stroke::new(0.7_f32, pal.soft_border()))
+                .inner_margin(egui::Margin::symmetric(8.0, 2.5))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(combo).monospace().size(11.5).strong().color(col));
+                });
+            ui.add_space(4.0);
+            ui.label(RichText::new(desc).size(11.5).color(pal.text_main));
+        });
+        ui.add_space(3.0);
     }
 }
