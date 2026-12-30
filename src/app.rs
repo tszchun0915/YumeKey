@@ -419,11 +419,14 @@ impl YumeKeyApp {
             update_checking = true;
             let slot = Arc::clone(&update_rx);
             std::thread::spawn(move || {
-                let res = engine::check_github_release_update();
+                let res = engine::check_github_release_update_with_retry();
                 if let Ok(mut g) = slot.lock() {
                     *g = Some(res);
                 }
             });
+        }
+        if autostart {
+            std::thread::spawn(engine::refresh_autostart_if_stale);
         }
 
         Self {

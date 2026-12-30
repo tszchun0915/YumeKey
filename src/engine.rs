@@ -696,14 +696,21 @@ pub fn download_update_binary(
     let mut child = hidden_cmd("curl.exe")
         .args([
             "-fsSL",
+            "--connect-timeout",
+            "20",
+            "--retry",
+            "2",
             "--max-time",
-            "90",
+            "900",
             "-H",
             "User-Agent: YumeKey",
             "-o",
             &new_path.to_string_lossy(),
             exe_url,
         ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("下載失敗: {}", e))?;
 
@@ -764,8 +771,9 @@ pub fn download_update_binary(
     Ok(new_path)
 }
 
-/// Spawns hidden PowerShell helper that waits for this process to exit, swaps `YumeKey.exe`
-/// (keeping `YumeKey_Date/` untouched), and optionally relaunches `YumeKey.exe`.
+/// Swaps `YumeKey.exe` (keeping `YumeKey_Date/` untouched) via a detached hidden PowerShell helper script
+/// that waits for this process to exit, retries while antivirus/handles lock the file, logs to
+/// `YumeKey_Date/update.log`, and optionally relaunches the new exe.
 pub fn apply_downloaded_update(
     new_path: &std::path::Path,
     auto_relaunch: bool,
@@ -776,33 +784,37 @@ pub fn apply_downloaded_update(
         .ok_or_else(|| "無法取得程式目錄".to_string())?;
     let bak_path = exe_path.with_extension("exe.bak");
 
-    let pid = std::process::id();
     let esc = |p: &std::path::Path| p.to_string_lossy().replace('\'', "''");
-    let launch_cmd = if auto_relaunch {
-        "Start-Process -FilePath $exe -WorkingDirectory $dir;"
-    } else {
-        ""
-    };
-    let ps_script = format!(
-        "$p={pid}; $exe='{exe}'; $new='{newp}'; $bak='{bak}'; $dir='{dir}'; \
-         for($i=0;$i -lt 60;$i++){{ if(-not (Get-Process -Id $p -ErrorAction SilentlyContinue)){{ break }}; Start-Sleep -Milliseconds 250 }}; \
-         Start-Sleep -Milliseconds 300; \
-         try {{ \
-           if(Test-Path $bak){{ Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }}; \
-           Move-Item -LiteralPath $exe -Destination $bak -Force; \
-           Move-Item -LiteralPath $new -Destination $exe -Force; \
-           Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue; \
-           {launch} \
-         }} catch {{ \
-           if((Test-Path $bak) -and -not (Test-Path $exe)){{ Move-Item -LiteralPath $bak -Destination $exe -Force -ErrorAction SilentlyContinue }}; \
-         }}",
-        pid = pid,
-        exe = esc(&exe_path),
-        newp = esc(new_path),
-        bak = esc(&bak_path),
-        dir = esc(exe_dir),
-        launch = launch_cmd,
-    );
+    const TEMPLATE: &str = r#"$p=__PID__; $exe='__EXE__'; $new='__NEW__'; $bak='__BAK__'; $dir='__DIR__'; $relaunch=__RELAUNCH__
+$logdir=Join-Path $dir 'YumeKey_Date'; $log=Join-Path $logdir 'update.log'
+function Log($m){ try{ if(-not (Test-Path -LiteralPath $logdir)){ New-Item -ItemType Directory -Path $logdir -Force | Out-Null }; Add-Content -LiteralPath $log -Value ((Get-Date -Format 's')+' '+$m) }catch{} }
+for($i=0;$i -lt 120;$i++){ if(-not (Get-Process -Id $p -ErrorAction SilentlyContinue)){ break }; Start-Sleep -Milliseconds 250 }
+Start-Sleep -Milliseconds 400
+$ok=$false
+for($k=0;$k -lt 60 -and -not $ok;$k++){
+  try {
+    if(Test-Path -LiteralPath $bak){ Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }
+    Move-Item -LiteralPath $exe -Destination $bak -Force -ErrorAction Stop
+    try { Move-Item -LiteralPath $new -Destination $exe -Force -ErrorAction Stop; $ok=$true }
+    catch { Move-Item -LiteralPath $bak -Destination $exe -Force -ErrorAction SilentlyContinue; throw }
+  } catch { Log ('retry '+$k+': '+$_.Exception.Message); Start-Sleep -Milliseconds 500 }
+}
+if($ok){ Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue; Log 'update applied' } else { Log 'update FAILED, kept old version' }
+if($relaunch){ Start-Process -FilePath $exe -ArgumentList '--relaunch' -WorkingDirectory $dir }
+Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+"#;
+    let script = TEMPLATE
+        .replace("__PID__", &std::process::id().to_string())
+        .replace("__EXE__", &esc(&exe_path))
+        .replace("__NEW__", &esc(new_path))
+        .replace("__BAK__", &esc(&bak_path))
+        .replace("__DIR__", &esc(exe_dir))
+        .replace("__RELAUNCH__", if auto_relaunch { "$true" } else { "$false" });
+
+    let script_path = std::env::temp_dir().join(format!("yumekey_update_{}.ps1", std::process::id()));
+    let mut bytes: Vec<u8> = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(script.as_bytes());
+    std::fs::write(&script_path, bytes).map_err(|e| format!("無法寫入更新腳本: {}", e))?;
 
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     std::process::Command::new("powershell.exe")
@@ -812,14 +824,36 @@ pub fn apply_downloaded_update(
             "Bypass",
             "-WindowStyle",
             "Hidden",
-            "-Command",
-            &ps_script,
+            "-File",
+            &script_path.to_string_lossy(),
         ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
         .spawn()
         .map_err(|e| format!("無法啟動自動更新程序: {}", e))?;
 
+    // Remove tray icon so no ghost icon is left behind when this process exits.
+    crate::tray::TrayController::remove_icon();
     Ok(())
+}
+
+/// Checks GitHub up to 4 times (0s / 8s / 20s / 45s) so a slow network right after Windows login
+/// (autostart) doesn't silently skip the update check.
+pub fn check_github_release_update_with_retry() -> Result<Option<UpdateInfo>, String> {
+    let delays = [0u64, 8, 20, 45];
+    let mut last_err = String::new();
+    for d in delays {
+        if d > 0 {
+            thread::sleep(Duration::from_secs(d));
+        }
+        match check_github_release_update() {
+            Ok(v) => return Ok(v),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
 }
 
 pub fn open_url_in_browser(url: &str) {
@@ -1378,10 +1412,25 @@ pub fn is_autostart_enabled() -> bool {
         .unwrap_or(false)
 }
 
-/// Bulletproof Windows 10/11 autostart:
-/// - When Admin: creates elevated Task Scheduler task using exact `WindowsIdentity::GetCurrent().Name`
-///   (works with Microsoft Accounts / AzureAD / local accounts), with battery & no-timeout flags.
-/// - When Non-Admin: writes BOTH `HKCU\...\Run` AND Startup folder `.lnk` shortcut with WorkingDirectory.
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+fn delete_autostart_entries() {
+    let _ = hidden_cmd("schtasks.exe")
+        .args(["/Delete", "/TN", "YumeKey_AutoStart", "/F"])
+        .status();
+    let _ = hidden_cmd("reg.exe")
+        .args(["delete", RUN_KEY, "/v", "YumeKey", "/f"])
+        .status();
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let lnk = std::path::PathBuf::from(appdata)
+            .join(r"Microsoft\Windows\Start Menu\Programs\Startup\YumeKey.lnk");
+        let _ = std::fs::remove_file(lnk);
+    }
+}
+
+/// Windows autostart (exactly ONE entry, so no duplicate instance pops the window up at login):
+/// - Admin: elevated Task Scheduler task (`AtLogOn`, 10s delay so tray/network are ready, no battery/timeout limits).
+/// - Non-admin (or task creation failed): a single `HKCU\...\Run` entry.
 pub fn set_autostart(enable: bool) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
@@ -1393,90 +1442,84 @@ pub fn set_autostart(enable: bool) -> bool {
         .unwrap_or_default();
     let esc = |s: &str| s.replace('\'', "''");
 
-    if enable {
-        let tr = format!("\"{}\" --autostart", exe_str);
-        if is_running_as_admin() {
-            let _ = hidden_cmd("reg.exe")
-                .args([
-                    "delete",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "YumeKey",
-                    "/f",
-                ])
-                .status();
-            let ps = format!(
-                "$ErrorActionPreference='Stop'; \
-                 $u = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; \
-                 $a = New-ScheduledTaskAction -Execute '{exe}' -Argument '--autostart' -WorkingDirectory '{dir}'; \
-                 $t = New-ScheduledTaskTrigger -AtLogOn; \
-                 $p = New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Highest; \
-                 $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Days 0); \
-                 Register-ScheduledTask -TaskName 'YumeKey_AutoStart' -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null",
-                exe = esc(&exe_str),
-                dir = esc(&dir_str),
-            );
-            let ok = hidden_cmd("powershell.exe")
-                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if ok {
-                return true;
-            }
-        }
+    // Always clear previous entries first (stale paths / duplicates).
+    delete_autostart_entries();
+    if !enable {
+        return true;
+    }
 
-        // Fallback (non-admin): create Startup .lnk shortcut + HKCU Run
-        let ps_lnk = format!(
-            "$ws = New-Object -ComObject WScript.Shell; \
-             $lnk = $ws.CreateShortcut(\"$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\YumeKey.lnk\"); \
-             $lnk.TargetPath = '{exe}'; \
-             $lnk.Arguments = '--autostart'; \
-             $lnk.WorkingDirectory = '{dir}'; \
-             $lnk.Save()",
+    if is_running_as_admin() {
+        let ps = format!(
+            "$ErrorActionPreference='Stop'; \
+             $u = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; \
+             $a = New-ScheduledTaskAction -Execute '{exe}' -Argument '--autostart' -WorkingDirectory '{dir}'; \
+             $t = New-ScheduledTaskTrigger -AtLogOn -User $u; \
+             $t.Delay = 'PT10S'; \
+             $p = New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Highest; \
+             $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Seconds 0); \
+             Register-ScheduledTask -TaskName 'YumeKey_AutoStart' -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null",
             exe = esc(&exe_str),
             dir = esc(&dir_str),
         );
-        let lnk_ok = hidden_cmd("powershell.exe")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_lnk])
+        let ok = hidden_cmd("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+            .stdin(std::process::Stdio::null())
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
-        let reg_ok = hidden_cmd("reg.exe")
-            .args([
-                "add",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "YumeKey",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &tr,
-                "/f",
-            ])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        lnk_ok || reg_ok
-    } else {
-        let _ = hidden_cmd("schtasks.exe")
-            .args(["/Delete", "/TN", "YumeKey_AutoStart", "/F"])
-            .status();
-        let _ = hidden_cmd("reg.exe")
-            .args([
-                "delete",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "YumeKey",
-                "/f",
-            ])
-            .status();
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            let lnk = std::path::PathBuf::from(appdata)
-                .join(r"Microsoft\Windows\Start Menu\Programs\Startup\YumeKey.lnk");
-            let _ = std::fs::remove_file(lnk);
+        if ok && hidden_cmd("schtasks.exe")
+            .args(["/Query", "/TN", "YumeKey_AutoStart"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return true;
         }
-        true
+    }
+
+    let tr = format!("\"{}\" --autostart", exe_str);
+    hidden_cmd("reg.exe")
+        .args(["add", RUN_KEY, "/v", "YumeKey", "/t", "REG_SZ", "/d", &tr, "/f"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// If the exe was moved/renamed after autostart was enabled, the saved path is stale and Windows
+/// silently launches nothing. Re-register with the current path (best effort, background thread).
+pub fn refresh_autostart_if_stale() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe_lc = exe.display().to_string().to_lowercase();
+    let reg = hidden_cmd("reg.exe")
+        .args(["query", RUN_KEY, "/v", "YumeKey"])
+        .output();
+    let (reg_has, reg_ok) = match reg {
+        Ok(o) if o.status.success() => (
+            true,
+            String::from_utf8_lossy(&o.stdout)
+                .to_lowercase()
+                .contains(&exe_lc),
+        ),
+        _ => (false, false),
+    };
+    let task = hidden_cmd("schtasks.exe")
+        .args(["/Query", "/TN", "YumeKey_AutoStart", "/XML"])
+        .output();
+    let (task_has, task_ok) = match task {
+        Ok(o) if o.status.success() => {
+            let mut s = String::from_utf8_lossy(&o.stdout).to_lowercase();
+            if s.contains('\0') {
+                s = s.replace('\0', "");
+            }
+            (true, s.contains(&exe_lc))
+        }
+        _ => (false, false),
+    };
+    let admin = is_running_as_admin();
+    if (reg_has && !reg_ok) || (task_has && !task_ok && admin) {
+        let _ = set_autostart(true);
     }
 }
 

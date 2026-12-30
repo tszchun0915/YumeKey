@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use windows_sys::Win32::Foundation::*;
@@ -26,6 +26,29 @@ static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static ICON_ON: OnceLock<isize> = OnceLock::new();
 static ICON_OFF: OnceLock<isize> = OnceLock::new();
 static TRAY_STARTED: AtomicBool = AtomicBool::new(false);
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static MASTER_ON_STATE: AtomicBool = AtomicBool::new(true);
+
+/// (Re-)adds the tray icon; returns false if Explorer isn't ready yet (e.g. right after login).
+unsafe fn add_tray_icon(hwnd: HWND) -> bool {
+    let on = MASTER_ON_STATE.load(Ordering::SeqCst);
+    let icon = if on {
+        *ICON_ON.get().unwrap_or(&0) as HICON
+    } else {
+        *ICON_OFF.get().unwrap_or(&0) as HICON
+    };
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAYICON;
+    nid.hIcon = icon;
+    let wtip = to_wide("YumeKey");
+    let len = wtip.len().min(nid.szTip.len());
+    nid.szTip[..len].copy_from_slice(&wtip[..len]);
+    Shell_NotifyIconW(NIM_ADD, &nid) != 0
+}
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -89,6 +112,7 @@ impl TrayController {
     }
 
     pub fn set_status(master_on: bool) {
+        MASTER_ON_STATE.store(master_on, Ordering::SeqCst);
         let hwnd_val = TRAY_HWND
             .get()
             .and_then(|m| m.lock().ok().map(|v| *v))
@@ -199,18 +223,17 @@ unsafe fn run_tray_loop() {
     let _ = ICON_ON.set(on_icon as isize);
     let _ = ICON_OFF.set(off_icon as isize);
 
-    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-    nid.hWnd = hwnd;
-    nid.uID = 1;
-    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-    nid.uCallbackMessage = WM_TRAYICON;
-    // Default master is ON (#2)
-    nid.hIcon = on_icon;
-    let wtip = to_wide("YumeKey");
-    let len = wtip.len().min(nid.szTip.len());
-    nid.szTip[..len].copy_from_slice(&wtip[..len]);
-    Shell_NotifyIconW(NIM_ADD, &nid);
+    TASKBAR_CREATED_MSG.store(
+        RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr()),
+        Ordering::SeqCst,
+    );
+    // Right after Windows login Explorer may not be ready: retry up to ~30s.
+    for _ in 0..30 {
+        if add_tray_icon(hwnd) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 
     let mut msg: MSG = std::mem::zeroed();
     while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -218,6 +241,10 @@ unsafe fn run_tray_loop() {
         DispatchMessageW(&msg);
     }
 
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
     Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
@@ -227,6 +254,12 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let tb = TASKBAR_CREATED_MSG.load(Ordering::SeqCst);
+    if tb != 0 && msg == tb {
+        // Explorer (re)started: restore our tray icon.
+        add_tray_icon(hwnd);
+        return 0;
+    }
     if msg == WM_TRAYICON {
         let ev = (lparam as u32) & 0xFFFF;
         if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
