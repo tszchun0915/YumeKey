@@ -11,9 +11,45 @@ const OSD_TIMER_ID: usize = 1;
 
 struct OsdState {
     text: String,
-    dot_rgb: u32, // COLORREF (0x00BBGGRR)
+    dot_rgb: u32,    // COLORREF (0x00BBGGRR)
+    bg_rgb: u32,     // Dynamic theme background
+    border_rgb: u32, // Dynamic theme accent/border
+    text_rgb: u32,   // Dynamic theme foreground text
     expires_at: Instant,
     visible: bool,
+}
+
+fn rgb_to_colorref(c: (u8, u8, u8)) -> u32 {
+    (c.0 as u32) | ((c.1 as u32) << 8) | ((c.2 as u32) << 16)
+}
+
+/// Syncs the topmost bottom-right OSD toast colors with the active YumeKey theme!
+pub fn set_theme(bg: (u8, u8, u8), border: (u8, u8, u8), text: (u8, u8, u8)) {
+    let m = OSD_STATE.get_or_init(|| {
+        Mutex::new(OsdState {
+            text: String::new(),
+            dot_rgb: 0x0098D648,
+            bg_rgb: rgb_to_colorref(bg),
+            border_rgb: rgb_to_colorref(border),
+            text_rgb: rgb_to_colorref(text),
+            expires_at: Instant::now(),
+            visible: false,
+        })
+    });
+    if let Ok(mut s) = m.lock() {
+        s.bg_rgb = rgb_to_colorref(bg);
+        s.border_rgb = rgb_to_colorref(border);
+        s.text_rgb = rgb_to_colorref(text);
+    }
+    if let Some(hm) = OSD_HWND.get() {
+        if let Ok(hwnd_val) = hm.lock() {
+            if *hwnd_val != 0 {
+                unsafe {
+                    InvalidateRect(*hwnd_val as HWND, std::ptr::null(), 1);
+                }
+            }
+        }
+    }
 }
 
 static OSD_STATE: OnceLock<Mutex<OsdState>> = OnceLock::new();
@@ -29,6 +65,9 @@ pub fn start() {
         Mutex::new(OsdState {
             text: String::new(),
             dot_rgb: 0x0098D648,
+            bg_rgb: 0x002B1F24,
+            border_rgb: 0x00FC8AB2,
+            text_rgb: 0x00FFEEF2,
             expires_at: Instant::now(),
             visible: false,
         })
@@ -212,14 +251,18 @@ unsafe extern "system" fn osd_wnd_proc(
             };
             GetClientRect(hwnd, &mut rc);
 
-            let (text, dot_rgb) = OSD_STATE
+            let (text, dot_rgb, bg_rgb, border_rgb, text_rgb) = OSD_STATE
                 .get()
-                .and_then(|m| m.lock().ok().map(|s| (s.text.clone(), s.dot_rgb)))
-                .unwrap_or_else(|| (String::new(), 0x0098D648));
+                .and_then(|m| {
+                    m.lock()
+                        .ok()
+                        .map(|s| (s.text.clone(), s.dot_rgb, s.bg_rgb, s.border_rgb, s.text_rgb))
+                })
+                .unwrap_or_else(|| (String::new(), 0x0098D648, 0x002B1F24, 0x00FC8AB2, 0x00FFEEF2));
 
-            // Dark violet pill background + subtle accent border
-            let bg_brush = CreateSolidBrush(0x002B1F24); // RGB(36, 31, 43)
-            let border_pen = CreatePen(PS_SOLID as i32, 1, 0x00FC8AB2); // RGB(178, 138, 252)
+            // Dynamic theme pill background + accent border
+            let bg_brush = CreateSolidBrush(bg_rgb);
+            let border_pen = CreatePen(PS_SOLID as i32, 1, border_rgb);
             let old_brush = SelectObject(hdc, bg_brush as HGDIOBJ);
             let old_pen = SelectObject(hdc, border_pen as HGDIOBJ);
             RoundRect(hdc, 0, 0, rc.right, rc.bottom, 12, 12);
@@ -232,9 +275,9 @@ unsafe extern "system" fn osd_wnd_proc(
             let cy = rc.bottom / 2;
             Ellipse(hdc, 13, cy - 4, 21, cy + 4);
 
-            // Text
+            // Text (matches active theme text_main)
             SetBkMode(hdc, TRANSPARENT as i32);
-            SetTextColor(hdc, 0x00FFEEF2); // RGB(242, 238, 255)
+            SetTextColor(hdc, text_rgb);
             let font_name = to_wide("Microsoft JhengHei UI");
             let font = CreateFontW(
                 -14,

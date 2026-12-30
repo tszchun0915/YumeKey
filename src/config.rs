@@ -43,9 +43,13 @@ pub enum ThemeMode {
     Auto,
     PureBlack,
     PureWhite,
-    IcePeakBlue,
     #[serde(alias = "DreamVioletA", alias = "DreamVioletB")]
     DreamViolet,
+    #[serde(alias = "IcePeakBlue")]
+    BugcatCapoo,
+    NightRain,
+    Goblin,
+    GrayCat,
     MilkyWhite,
     ShibaGold,
     MachoPink,
@@ -207,7 +211,36 @@ pub enum ScopeMode {
     Process {
         process_name: String,
         window_title: String,
+        #[serde(default)]
+        extra_processes: Vec<String>,
+        #[serde(default)]
+        use_regex: bool,
     },
+}
+
+/// What YumeKey does when Windows typing / IME state is detected
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TypingBehavior {
+    PauseMacros,
+    KeepRunning,
+    SwitchProfile(String),
+}
+
+impl Default for TypingBehavior {
+    fn default() -> Self {
+        TypingBehavior::PauseMacros
+    }
+}
+
+/// Optional collapsed advanced branding / appearance customization
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AdvancedBranding {
+    #[serde(default)]
+    pub custom_window_title: String,
+    #[serde(default)]
+    pub custom_logo_path: String,
+    #[serde(default)]
+    pub custom_exe_name: String,
 }
 
 impl Default for ScopeMode {
@@ -549,6 +582,26 @@ pub enum MacroAction {
     Comment {
         text: String,
     },
+    /// Open a file, URL, or Windows feature via ShellExecuteW (independent of Win key lock)
+    OpenTarget {
+        target: String,
+        #[serde(default)]
+        args: String,
+        #[serde(default)]
+        run_as_admin: bool,
+        #[serde(default)]
+        focus_window_only: bool,
+        #[serde(default)]
+        delay_ms: u64,
+    },
+    /// Type or paste custom Unicode text
+    SendText {
+        text: String,
+        #[serde(default = "default_true")]
+        paste_mode: bool,
+        #[serde(default)]
+        delay_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -682,6 +735,13 @@ pub struct MacroProfile {
     pub record_hotkey: KeyCombo,
     #[serde(default)]
     pub typing_guard_enabled: bool,
+    #[serde(default)]
+    pub typing_behavior: TypingBehavior,
+    /// Remembered target profile for typing mode so the dropdown stays visible regardless of radio selection
+    #[serde(default)]
+    pub typing_switch_target: String,
+    #[serde(default = "default_true")]
+    pub typing_unlock_alt_tab: bool,
     pub game_guard: GameGuardConfig,
     pub rules: Vec<MacroRule>,
     #[serde(default)]
@@ -714,6 +774,9 @@ impl MacroProfile {
             record_hotkey_enabled: false,
             record_hotkey: KeyCombo::single(KeyCode::F9),
             typing_guard_enabled: false,
+            typing_behavior: TypingBehavior::PauseMacros,
+            typing_switch_target: String::new(),
+            typing_unlock_alt_tab: true,
             game_guard: GameGuardConfig::default(),
             rules: Vec::new(),
             auto_clicker: AutoClickerConfig::default(),
@@ -816,6 +879,9 @@ pub struct AppSettings {
     pub minimize_to_tray: bool,
     #[serde(default = "default_true")]
     pub check_updates_on_startup: bool,
+    /// Silently download, replace, and restart without prompting when an update is found (#14)
+    #[serde(default)]
+    pub auto_update_silent: bool,
     /// Start minimized to taskbar (#24)
     #[serde(default)]
     pub start_minimized: bool,
@@ -852,13 +918,19 @@ pub struct AppSettings {
     pub active_clicker_file: String,
     #[serde(default)]
     pub profile_hotkeys: Vec<ProfileHotkey>,
+    /// Auto-switch profile when foreground window matches a non-Global profile's process scope
+    #[serde(default)]
+    pub auto_switch_profile: bool,
+    /// Collapsed advanced branding customization (window title, logo, exe name)
+    #[serde(default)]
+    pub branding: AdvancedBranding,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             language: Language::ZhTW,
-            theme: ThemeMode::Auto,
+            theme: ThemeMode::DreamViolet,
             monochrome_mode: false,
             custom_themes: Vec::new(),
             ui_zoom: 1.10,
@@ -869,22 +941,25 @@ impl Default for AppSettings {
             last_input_delay_ms: 0,
             minimize_to_tray: true,
             check_updates_on_startup: true,
+            auto_update_silent: true,
             start_minimized: false,
             lightweight_mode: false,
-            recorder_enabled: false,
+            recorder_enabled: true,
             record_keyboard: true,
             record_mouse_click: false,
             record_mouse_pos: false,
-            show_step_preview: false,
+            show_step_preview: true,
             show_preview_mouse: true,
             preview_detailed: false,
             preview_target: PreviewTarget::Both,
-            preview_layout: PreviewLayout::Vertical,
+            preview_layout: PreviewLayout::Horizontal,
             preview_kb_first: true,
             active_profile_file: "blank.json".to_string(),
             startup_profile_file: "blank.json".to_string(),
             active_clicker_file: "default.json".to_string(),
             profile_hotkeys: Vec::new(),
+            auto_switch_profile: true,
+            branding: AdvancedBranding::default(),
         }
     }
 }

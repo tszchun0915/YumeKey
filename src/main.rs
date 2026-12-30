@@ -29,10 +29,19 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     };
 
+    let saved_zoom = std::fs::read_to_string(config::settings_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<config::AppSettings>(&s).ok())
+        .map(|s| s.ui_zoom)
+        .unwrap_or(1.10);
+    let ratio = (saved_zoom / 1.10).clamp(0.75, 1.45);
+    let init_w = (1180.0 * ratio).round();
+    let init_h = (790.0 * ratio).round();
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("YumeKey")
         .with_decorations(false)
-        .with_inner_size([1180.0, 790.0])
+        .with_inner_size([init_w, init_h])
         .with_min_inner_size([780.0, 520.0]);
 
     if let Some(icon) = load_window_icon() {

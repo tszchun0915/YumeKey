@@ -269,6 +269,20 @@ impl YumeKeyApp {
                                         .response;
 
                                     rule_rects.push((i, row_resp.rect));
+                                    if !child_hit
+                                        && ui.input(|inp| {
+                                            inp.pointer.button_double_clicked(
+                                                egui::PointerButton::Primary,
+                                            )
+                                        })
+                                        && ui
+                                            .input(|inp| inp.pointer.interact_pos())
+                                            .map(|p| row_resp.rect.contains(p))
+                                            .unwrap_or(false)
+                                    {
+                                        self.rename_rule_modal =
+                                            Some((i, self.profile.rules[i].name.clone()));
+                                    }
                                     rule_child_hit.push(child_hit);
                                     if self.scroll_to_item == Some((ListTarget::RuleList, i)) {
                                         row_resp.scroll_to_me(Some(egui::Align::Center));
@@ -333,6 +347,8 @@ impl YumeKeyApp {
                             .map(|r| r.enabled)
                             .unwrap_or(true);
                         let has_rc = !self.rule_clipboard.is_empty();
+                        let cur_r_idx = self.sel_rule_items.cursor;
+                        let mut ctx_rrename: Option<usize> = None;
                         self.render_floating_context_menu(
                             ui.ctx(),
                             ListTarget::RuleList,
@@ -343,6 +359,12 @@ impl YumeKeyApp {
                                 {
                                     ctx_rtog = true;
                                     *close = true;
+                                }
+                                if let Some(ci) = cur_r_idx {
+                                    if ui.button("✏ 重新命名 (F2)").clicked() {
+                                        ctx_rrename = Some(ci);
+                                        *close = true;
+                                    }
                                 }
                                 if ui.button("複製副本").clicked() {
                                     ctx_rdup = true;
@@ -389,6 +411,11 @@ impl YumeKeyApp {
                                 self.selected_rule_idx = dest;
                                 self.sel_rule_items.select_only(dest);
                                 changed = true;
+                            }
+                        }
+                        if let Some(ci) = ctx_rrename {
+                            if let Some(r) = self.profile.rules.get(ci) {
+                                self.rename_rule_modal = Some((ci, r.name.clone()));
                             }
                         }
                         if ctx_rtog {
@@ -846,6 +873,22 @@ impl YumeKeyApp {
                             if ui.small_button(t.editor_add_comment).clicked() {
                                 add_steps = Some(vec![MacroStep::new(MacroAction::Comment {
                                     text: String::new(),
+                                })]);
+                            }
+                            if ui.small_button("+ 打開").clicked() {
+                                add_steps = Some(vec![MacroStep::new(MacroAction::OpenTarget {
+                                    target: "ms-screenclip:".to_string(),
+                                    args: String::new(),
+                                    run_as_admin: false,
+                                    focus_window_only: false,
+                                    delay_ms: def_delay,
+                                })]);
+                            }
+                            if ui.small_button("+ 文字").clicked() {
+                                add_steps = Some(vec![MacroStep::new(MacroAction::SendText {
+                                    text: String::new(),
+                                    paste_mode: true,
+                                    delay_ms: def_delay,
                                 })]);
                             }
 
@@ -1642,6 +1685,124 @@ impl YumeKeyApp {
                                                                 );
                                                                 if te.hovered() || te.has_focus() {
                                                                     child_hit = true;
+                                                                }
+                                                                changed |= te.changed();
+                                                            }
+                                                            MacroAction::OpenTarget {
+                                                                target,
+                                                                run_as_admin,
+                                                                focus_window_only,
+                                                                delay_ms,
+                                                                ..
+                                                            } => {
+                                                                ui.label(
+                                                                    RichText::new("📂 打開")
+                                                                        .size(12.0)
+                                                                        .strong()
+                                                                        .color(pal.accent),
+                                                                );
+                                                                let presets: [(&str, &str); 9] = [
+                                                                    ("截圖工具", "ms-screenclip:"),
+                                                                    ("語音輸入", "__VOICE_TYPING__"),
+                                                                    ("PowerShell", "powershell.exe"),
+                                                                    ("Windows 設定", "ms-settings:"),
+                                                                    ("記事本", "notepad.exe"),
+                                                                    ("小算盤", "calc.exe"),
+                                                                    ("檔案總管", "explorer.exe"),
+                                                                    ("工作管理員", "taskmgr.exe"),
+                                                                    ("小畫家", "mspaint.exe"),
+                                                                ];
+                                                                let cur_p = presets
+                                                                    .iter()
+                                                                    .find(|(_, cmd)| cmd.eq_ignore_ascii_case(target.trim()))
+                                                                    .map(|(lbl, _)| *lbl)
+                                                                    .unwrap_or("常用功能");
+                                                                let cb = egui::ComboBox::from_id_salt(format!(
+                                                                    "open_pre_{}_{}",
+                                                                    ridx, sidx
+                                                                ))
+                                                                .selected_text(cur_p)
+                                                                .width(84.0)
+                                                                .show_ui(ui, |ui| {
+                                                                    for (lbl, cmd) in presets {
+                                                                        if ui.selectable_label(target.eq_ignore_ascii_case(cmd), lbl).clicked() {
+                                                                            *target = cmd.to_string();
+                                                                            changed = true;
+                                                                        }
+                                                                    }
+                                                                });
+                                                                if cb.response.hovered() || cb.response.clicked() {
+                                                                    child_hit = true;
+                                                                }
+                                                                if ui.small_button("📁").on_hover_text("選擇檔案或程式").clicked() {
+                                                                    child_hit = true;
+                                                                    if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                                                        *target = p.display().to_string();
+                                                                        changed = true;
+                                                                    }
+                                                                }
+                                                                let te = ui.add(
+                                                                    egui::TextEdit::singleline(target)
+                                                                        .desired_width(135.0)
+                                                                        .hint_text("程式 / 檔案 / 視窗名"),
+                                                                );
+                                                                let fc = ui
+                                                                    .checkbox(focus_window_only, RichText::new("轉移視窗").size(11.0))
+                                                                    .on_hover_text("若目標程式已開啟，直接將焦點切換到該視窗（未開啟則自動啟動）");
+                                                                let ad = ui
+                                                                    .checkbox(run_as_admin, RichText::new("管理員").size(11.0))
+                                                                    .on_hover_text("以系統管理員身分開啟");
+                                                                ui.label(RichText::new("等").size(11.0).color(pal.text_muted));
+                                                                let dv = ui.add(
+                                                                    egui::DragValue::new(delay_ms)
+                                                                        .range(0..=60000)
+                                                                        .suffix("ms"),
+                                                                );
+                                                                if te.hovered() || te.has_focus() || fc.hovered() || ad.hovered() || dv.hovered() || dv.dragged() {
+                                                                    child_hit = true;
+                                                                }
+                                                                if dv.changed() || fc.changed() || ad.changed() {
+                                                                    changed = true;
+                                                                }
+                                                                changed |= te.changed();
+                                                            }
+                                                            MacroAction::SendText {
+                                                                text,
+                                                                paste_mode,
+                                                                delay_ms,
+                                                            } => {
+                                                                ui.label(
+                                                                    RichText::new("💬 文字")
+                                                                        .size(12.0)
+                                                                        .strong()
+                                                                        .color(pal.accent),
+                                                                );
+                                                                let mode_lbl = if *paste_mode { "貼上" } else { "逐字" };
+                                                                if ui
+                                                                    .small_button(mode_lbl)
+                                                                    .on_hover_text("貼上：透過剪貼簿高速貼上並自動還原；逐字：Unicode 直接輸入")
+                                                                    .clicked()
+                                                                {
+                                                                    *paste_mode = !*paste_mode;
+                                                                    child_hit = true;
+                                                                    changed = true;
+                                                                }
+                                                                let te = ui.add(
+                                                                    egui::TextEdit::singleline(text)
+                                                                        .desired_width(210.0)
+                                                                        .hint_text("輸入要自動送出的文字"),
+                                                                );
+                                                                ui.label(RichText::new("等").size(11.0).color(pal.text_muted));
+                                                                let dv = ui.add(
+                                                                    egui::DragValue::new(delay_ms)
+                                                                        .range(0..=60000)
+                                                                        .suffix("ms"),
+                                                                );
+                                                                if te.hovered() || te.has_focus() || dv.hovered() || dv.dragged() {
+                                                                    child_hit = true;
+                                                                }
+                                                                if dv.changed() {
+                                                                    changed = true;
                                                                 }
                                                                 changed |= te.changed();
                                                             }

@@ -42,6 +42,7 @@ pub(super) enum SettingsSubTab {
     SystemLang,
     ToolsStartup,
     Hotkeys,
+    Guide,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,6 +295,10 @@ pub struct YumeKeyApp {
     pub(super) update_banner_dismissed: bool,
     pub(super) update_check_manual: bool,
     pub(super) update_checking: bool,
+    pub(super) update_downloading: bool,
+    pub(super) update_apply_rx: Arc<Mutex<Option<Result<(), String>>>>,
+    pub(super) ui_zoom_draft: f32,
+    pub(super) text_scale_draft: f32,
     // Modals & system states
     rename_draft: String,
     show_rename_modal: bool,
@@ -318,8 +323,20 @@ pub struct YumeKeyApp {
     status_toast: Option<(String, Instant)>,
     new_profile_name: String,
     new_profile_exe: String,
+    new_profile_extra_exes: Vec<String>,
+    new_profile_scope_mode: u8,
+    rename_scope_mode: u8,
+    pub(super) show_typing_popup: bool,
+    typing_popup_anchor: Pos2,
+    typing_dropdown_open: bool,
+    pub(super) rename_rule_modal: Option<(usize, String)>,
+    pub(super) guide_flash_section: Option<(&'static str, Instant)>,
     show_new_profile_modal: bool,
-    logo_texture: Option<egui::TextureHandle>,
+    show_regex_help_modal: bool,
+    extra_exe_draft: String,
+    running_exes_cache: Vec<(String, String)>,
+    show_running_exes_picker: bool,
+    pub(super) logo_texture: Option<egui::TextureHandle>,
 }
 
 impl YumeKeyApp {
@@ -359,8 +376,25 @@ impl YumeKeyApp {
         );
         TrayController::start();
         crate::osd::start();
+        crate::osd::set_theme(
+            (pal.bg_card.r(), pal.bg_card.g(), pal.bg_card.b()),
+            (pal.accent.r(), pal.accent.g(), pal.accent.b()),
+            (pal.text_main.r(), pal.text_main.g(), pal.text_main.b()),
+        );
 
-        let logo_texture = load_logo_texture(&cc.egui_ctx);
+        let ui_zoom_draft = settings.ui_zoom;
+        let text_scale_draft = settings.text_scale;
+        let logo_texture = load_logo_texture(&cc.egui_ctx, &settings.branding.custom_logo_path);
+        if !settings.branding.custom_window_title.trim().is_empty() {
+            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+                settings.branding.custom_window_title.trim().to_string(),
+            ));
+        }
+        let scopes: Vec<(String, ScopeMode)> = profiles
+            .iter()
+            .map(|(f, p)| (f.clone(), p.scope.clone()))
+            .collect();
+        engine.update_auto_switch(settings.auto_switch_profile, scopes);
         let is_admin = engine::is_running_as_admin();
         let perm_admin = engine::is_permanent_admin_enabled();
         let autostart = engine::is_autostart_enabled();
@@ -371,7 +405,9 @@ impl YumeKeyApp {
             sel_rule_items.select_only(0);
         }
 
+        engine::cleanup_old_update_files();
         let update_rx = Arc::new(Mutex::new(None));
+        let update_apply_rx = Arc::new(Mutex::new(None));
         let mut update_checking = false;
         if settings.check_updates_on_startup {
             update_checking = true;
@@ -451,6 +487,10 @@ impl YumeKeyApp {
             update_banner_dismissed: false,
             update_check_manual: false,
             update_checking,
+            update_downloading: false,
+            update_apply_rx,
+            ui_zoom_draft,
+            text_scale_draft,
             rename_draft,
             show_rename_modal: false,
             show_delete_profile_modal: false,
@@ -474,7 +514,19 @@ impl YumeKeyApp {
             status_toast: None,
             new_profile_name: String::new(),
             new_profile_exe: String::new(),
+            new_profile_extra_exes: Vec::new(),
+            new_profile_scope_mode: 0,
+            rename_scope_mode: 0,
+            show_typing_popup: false,
+            typing_popup_anchor: Pos2::ZERO,
+            typing_dropdown_open: false,
+            rename_rule_modal: None,
+            guide_flash_section: None,
             show_new_profile_modal: false,
+            show_regex_help_modal: false,
+            extra_exe_draft: String::new(),
+            running_exes_cache: Vec::new(),
+            show_running_exes_picker: false,
             logo_texture,
         }
     }
@@ -837,6 +889,21 @@ impl YumeKeyApp {
             .to_string()
     }
 
+    pub(super) fn sync_auto_switch_scopes(&self) {
+        let scopes: Vec<(String, ScopeMode)> = self
+            .profiles
+            .iter()
+            .map(|(f, p)| (f.clone(), p.scope.clone()))
+            .collect();
+        self.engine
+            .update_auto_switch(self.settings.auto_switch_profile, scopes);
+    }
+
+    pub(super) fn reload_logo(&mut self, ctx: &egui::Context) {
+        self.logo_texture =
+            load_logo_texture(ctx, &self.settings.branding.custom_logo_path);
+    }
+
     pub(super) fn sync_and_save(&mut self) {
         self.profile.game_guard.use_scancode = true;
         self.engine
@@ -844,6 +911,7 @@ impl YumeKeyApp {
         if let Some(entry) = self.profiles.iter_mut().find(|(f, _)| *f == self.active_file) {
             entry.1 = self.profile.clone();
         }
+        self.sync_auto_switch_scopes();
         let _ = config::save_profile(&self.active_file, &self.profile);
     }
 
@@ -1054,8 +1122,21 @@ impl YumeKeyApp {
             self.update_check_manual = false;
             match res {
                 Ok(Some(info)) => {
-                    self.update_banner_dismissed = false;
-                    self.available_update = Some(info);
+                    if self.settings.auto_update_silent && !self.update_downloading {
+                        // Silent auto-update without prompting (#14)
+                        self.update_downloading = true;
+                        let slot = Arc::clone(&self.update_apply_rx);
+                        let exe_url = info.exe_url.clone();
+                        std::thread::spawn(move || {
+                            let res = engine::download_and_apply_update(&exe_url);
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(res);
+                            }
+                        });
+                    } else {
+                        self.update_banner_dismissed = false;
+                        self.available_update = Some(info);
+                    }
                 }
                 Ok(None) => {
                     if manual {
@@ -1070,6 +1151,25 @@ impl YumeKeyApp {
                     if manual {
                         self.toast(e);
                     }
+                }
+            }
+        }
+
+        // Poll in-app background download & self-update result
+        let apply_done = if let Ok(mut g) = self.update_apply_rx.lock() {
+            g.take()
+        } else {
+            None
+        };
+        if let Some(res) = apply_done {
+            self.update_downloading = false;
+            match res {
+                Ok(()) => {
+                    config::save_settings(&self.settings);
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    self.toast(e);
                 }
             }
         }
@@ -1093,6 +1193,92 @@ impl YumeKeyApp {
                 TrayCommand::Exit => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     std::process::exit(0);
+                }
+            }
+        }
+
+        // Universal Space (toggle enabled on selected rows) & F2 (rename) keyboard shortcuts
+        if !ctx.wants_keyboard_input() && self.capture_target.is_none() {
+            let (space_pressed, f2_pressed) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Space),
+                    i.key_pressed(egui::Key::F2),
+                )
+            });
+            if space_pressed {
+                match self.focused_list {
+                    Some(ListTarget::MacroList) | Some(ListTarget::RuleList) => {
+                        let idxs = match self.focused_list {
+                            Some(ListTarget::RuleList) => self.sel_mut(ListTarget::RuleList).sorted_indices(),
+                            _ => self.sel_macros.sorted_indices(),
+                        };
+                        if !idxs.is_empty() {
+                            self.push_undo_snapshot();
+                            for idx in idxs {
+                                if let Some(r) = self.profile.rules.get_mut(idx) {
+                                    r.enabled = !r.enabled;
+                                }
+                            }
+                            self.sync_and_save();
+                        }
+                    }
+                    Some(ListTarget::ClickPoints) => {
+                        let idxs = self.sel_points.sorted_indices();
+                        if !idxs.is_empty() {
+                            self.push_clicker_undo();
+                            for idx in idxs {
+                                if let Some(pt) = self.clicker.points.get_mut(idx) {
+                                    pt.enabled = !pt.enabled;
+                                }
+                            }
+                            self.sync_clicker_and_save();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if f2_pressed {
+                match self.focused_list {
+                    Some(ListTarget::MacroList) => {
+                        if let Some(i) = self.sel_macros.cursor {
+                            if let Some(r) = self.profile.rules.get(i) {
+                                self.rename_rule_modal = Some((i, r.name.clone()));
+                            }
+                        }
+                    }
+                    Some(ListTarget::RuleList) => {
+                        if let Some(i) = self.sel_rule_items.cursor {
+                            if let Some(r) = self.profile.rules.get(i) {
+                                self.rename_rule_modal = Some((i, r.name.clone()));
+                            }
+                        }
+                    }
+                    _ => match self.tab {
+                        SurfaceTab::Macro => {
+                            self.rename_draft = self.profile.name.clone();
+                            self.rename_scope_mode = match &self.profile.scope {
+                                ScopeMode::Process { use_regex: true, .. } => 2,
+                                ScopeMode::Process { extra_processes, .. }
+                                    if !extra_processes.is_empty() =>
+                                {
+                                    1
+                                }
+                                _ => 0,
+                            };
+                            self.show_rename_modal = true;
+                        }
+                        SurfaceTab::Clicker => {
+                            let stem = self
+                                .settings
+                                .active_clicker_file
+                                .strip_suffix(".json")
+                                .unwrap_or(&self.settings.active_clicker_file)
+                                .to_string();
+                            self.clicker_rename_draft = stem;
+                            self.show_clicker_rename_modal = true;
+                        }
+                        _ => {}
+                    },
                 }
             }
         }
@@ -1240,9 +1426,19 @@ impl YumeKeyApp {
                                     self.toast(format!("新設定檔程式 → {}", stem));
                                 } else {
                                     self.profile.saved_target_exe = proc_name.clone();
+                                    let (prev_extra, prev_re) = match &self.profile.scope {
+                                        ScopeMode::Process {
+                                            extra_processes,
+                                            use_regex,
+                                            ..
+                                        } => (extra_processes.clone(), *use_regex),
+                                        ScopeMode::Global => (Vec::new(), false),
+                                    };
                                     self.profile.scope = ScopeMode::Process {
                                         process_name: proc_name.clone(),
                                         window_title: title.clone(),
+                                        extra_processes: prev_extra,
+                                        use_regex: prev_re,
                                     };
                                     if self.show_rename_modal {
                                         self.rename_draft = stem.clone();
@@ -1413,9 +1609,10 @@ impl eframe::App for YumeKeyApp {
 
         if self.hwnd_registered && !self.startup_window_applied {
             self.startup_window_applied = true;
-            if self.settings.lightweight_mode {
-                TrayController::hide_main_window();
-            } else if self.settings.start_minimized {
+            // Apply the EXACT same optimal window size formula as clicking [最佳視窗] after pixels_per_point is active!
+            let opt_sz = optimal_inner_size(self.settings.ui_zoom);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(opt_sz));
+            if self.settings.start_minimized {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
         }
@@ -1592,7 +1789,17 @@ impl eframe::App for YumeKeyApp {
                         );
                     }
 
-                    ui.label(pal.styled("YumeKey", TextRole::Title, true));
+                    let app_title = if self.settings.branding.custom_window_title.trim().is_empty()
+                    {
+                        "YumeKey"
+                    } else {
+                        self.settings.branding.custom_window_title.trim()
+                    };
+                    // Non-selectable title so dragging/double-clicking title bar never highlights "YumeKey" (#6)
+                    ui.add(
+                        egui::Label::new(pal.styled(app_title, TextRole::Title, true))
+                            .selectable(false),
+                    );
 
                     let cur_name = self.profile.name.clone();
                     let list: Vec<(String, String)> = self
@@ -1631,6 +1838,9 @@ impl eframe::App for YumeKeyApp {
                     {
                         self.new_profile_name.clear();
                         self.new_profile_exe.clear();
+                        self.new_profile_extra_exes.clear();
+                        self.new_profile_scope_mode = 0;
+                        self.show_running_exes_picker = false;
                         self.show_new_profile_modal = true;
                     }
                     if ui
@@ -1642,6 +1852,16 @@ impl eframe::App for YumeKeyApp {
                         .clicked()
                     {
                         self.rename_draft = self.profile.name.clone();
+                        self.rename_scope_mode = match &self.profile.scope {
+                            ScopeMode::Process { use_regex: true, .. } => 2,
+                            ScopeMode::Process { extra_processes, .. }
+                                if !extra_processes.is_empty() =>
+                            {
+                                1
+                            }
+                            _ => 0,
+                        };
+                        self.show_running_exes_picker = false;
                         self.show_rename_modal = true;
                     }
                     if self.profiles.len() > 1 && red_delete_button(ui, t.btn_del, &pal).clicked() {
@@ -1752,8 +1972,28 @@ impl eframe::App for YumeKeyApp {
                             self.profile.scope = ScopeMode::Process {
                                 process_name: exe,
                                 window_title: String::new(),
+                                extra_processes: Vec::new(),
+                                use_regex: false,
                             };
                             self.sync_and_save();
+                        }
+
+                        ui.add_space(4.0);
+                        let auto_col = if self.settings.auto_switch_profile {
+                            pal.accent
+                        } else {
+                            pal.text_muted
+                        };
+                        if ui
+                            .checkbox(
+                                &mut self.settings.auto_switch_profile,
+                                RichText::new("Auto").size(11.5).color(auto_col),
+                            )
+                            .on_hover_text("自動偵測前景視窗，符合 .exe / 正則規則時自動切換對應設定檔")
+                            .changed()
+                        {
+                            config::save_settings(&self.settings);
+                            self.sync_auto_switch_scopes();
                         }
                     });
                 });
@@ -1812,11 +2052,12 @@ impl eframe::App for YumeKeyApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "{} {}（{} v{}）",
+                                    "{}（{} v{} → {} {}）",
                                     t.update_banner_prefix,
-                                    upd.version,
                                     t.update_current_prefix,
-                                    engine::CURRENT_VERSION
+                                    engine::CURRENT_VERSION,
+                                    t.update_latest_prefix,
+                                    upd.version,
                                 ))
                                 .size(11.5)
                                 .color(if pal.is_light {
@@ -1842,10 +2083,16 @@ impl eframe::App for YumeKeyApp {
                                     {
                                         self.update_banner_dismissed = true;
                                     }
+                                    let btn_lbl = if self.update_downloading {
+                                        t.btn_updating_now
+                                    } else {
+                                        t.btn_download_update
+                                    };
                                     if ui
-                                        .add(
+                                        .add_enabled(
+                                            !self.update_downloading,
                                             egui::Button::new(
-                                                RichText::new(t.btn_download_update)
+                                                RichText::new(btn_lbl)
                                                     .size(11.5)
                                                     .color(pal.accent_fg()),
                                             )
@@ -1853,6 +2100,29 @@ impl eframe::App for YumeKeyApp {
                                             .rounding(Rounding::same(5.0))
                                             .small(),
                                         )
+                                        .clicked()
+                                    {
+                                        self.update_downloading = true;
+                                        let slot = Arc::clone(&self.update_apply_rx);
+                                        let exe_url = upd.exe_url.clone();
+                                        std::thread::spawn(move || {
+                                            let res = engine::download_and_apply_update(&exe_url);
+                                            if let Ok(mut g) = slot.lock() {
+                                                *g = Some(res);
+                                            }
+                                        });
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("🔗")
+                                                    .size(11.0)
+                                                    .color(pal.text_muted),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .small(),
+                                        )
+                                        .on_hover_text(&upd.url)
                                         .clicked()
                                     {
                                         engine::open_url_in_browser(&upd.url);
@@ -1900,30 +2170,28 @@ impl eframe::App for YumeKeyApp {
                         }
                     }
 
-                    // Right-side Quick Popup Button + Optimal Window Size Button (to its right!)
-                    if self.tab == SurfaceTab::Macro && self.macro_sub == MacroSubTab::Editor {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let opt_btn = ui.add(
-                                egui::Button::new(
-                                    RichText::new(t.btn_best_window)
-                                        .size(12.0)
-                                        .color(pal.text_main),
-                                )
-                                .fill(pal.bg_card)
-                                .stroke(Stroke::new(1.0_f32, pal.border))
-                                .rounding(Rounding::same(6.0))
-                                .min_size(Vec2::new(82.0, 26.0)),
-                            );
-                            if opt_btn.clicked() {
-                                let ratio = (self.settings.ui_zoom / 1.10).clamp(0.85, 1.35);
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-                                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-                                    (1180.0 * ratio).round(),
-                                    (790.0 * ratio).round(),
-                                )));
-                                self.toast(t.btn_best_window);
-                            }
+                    // Always-visible Top-Right Optimal Window Size Button (#18, #20) + Editor Quick Popup Button
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let opt_btn = ui.add(
+                            egui::Button::new(
+                                RichText::new(t.btn_best_window)
+                                    .size(12.0)
+                                    .color(pal.text_main),
+                            )
+                            .fill(pal.bg_card)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(82.0, 26.0)),
+                        );
+                        if opt_btn.clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                                optimal_inner_size(self.settings.ui_zoom),
+                            ));
+                            self.toast(t.btn_best_window);
+                        }
 
+                        if self.tab == SurfaceTab::Macro && self.macro_sub == MacroSubTab::Editor {
                             let popup_id = ui.make_persistent_id("editor_quick_settings_popup");
                             if !ctx.input(|i| i.focused) && self.capture_target.is_none() {
                                 ui.memory_mut(|m| {
@@ -1961,8 +2229,8 @@ impl eframe::App for YumeKeyApp {
                                     self.ui_editor_quick_popup(ui);
                                 },
                             );
-                        });
-                    }
+                        }
+                    });
                 });
             });
 
@@ -2008,7 +2276,7 @@ impl eframe::App for YumeKeyApp {
                         ui.add_space(4.0);
                     }
 
-                    // Bottom section: Direct ⚙ 設定 button + compact 打字暫停 / 鎖 Alt+Tab toggles + ⓘ (lightweight button removed!)
+                    // Bottom section: Direct ⚙ 設定 + ⌨ 設定檔熱鍵 + compact 打字暫停 / 鎖 Alt+Tab toggles
                     let mut guard_changed = false;
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                         if ui
@@ -2026,6 +2294,29 @@ impl eframe::App for YumeKeyApp {
                             .clicked()
                         {
                             self.tab = SurfaceTab::Settings;
+                            self.ctx_menu = None;
+                        }
+
+                        ui.add_space(4.0);
+
+                        // Direct shortcut to Global Profile Shortcuts right above Settings (#1, #16)
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(t.btn_profile_shortcuts)
+                                        .size(12.0)
+                                        .color(pal.text_main),
+                                )
+                                .fill(pal.bg_row)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(108.0, 26.0)),
+                            )
+                            .on_hover_text("快速前往「設定檔快捷鍵」與「巨集開關」設定")
+                            .clicked()
+                        {
+                            self.tab = SurfaceTab::Settings;
+                            self.settings_sub = SettingsSubTab::Hotkeys;
                             self.ctx_menu = None;
                         }
 
@@ -2067,7 +2358,7 @@ impl eframe::App for YumeKeyApp {
 
                         ui.add_space(2.0);
 
-                        // Compact Typing Guard toggle + ⓘ
+                        // Compact Typing Guard toggle + ⚙ 2-layer floating popup (#3, #4, #5)
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 3.0;
                             guard_changed |= ui
@@ -2076,9 +2367,30 @@ impl eframe::App for YumeKeyApp {
                                     RichText::new(t.sidebar_typing_pause).size(11.5),
                                 )
                                 .changed();
+                            let cfg_btn = ui
+                                .add(
+                                    egui::Button::new(RichText::new("⚙").size(11.0))
+                                        .fill(Color32::TRANSPARENT)
+                                        .small(),
+                                )
+                                .on_hover_text("進階打字行為設定（暫停 / 保持 / 切換打字設定檔 / Alt+Tab 封鎖）");
+                            if cfg_btn.clicked() {
+                                if self.show_typing_popup {
+                                    self.show_typing_popup = false;
+                                    self.typing_dropdown_open = false;
+                                    guard_changed = true;
+                                } else {
+                                    self.show_typing_popup = true;
+                                    self.typing_dropdown_open = false;
+                                    self.typing_popup_anchor = Pos2::new(
+                                        cfg_btn.rect.right() + 6.0,
+                                        (cfg_btn.rect.bottom() - 185.0).max(40.0),
+                                    );
+                                }
+                            }
                             self.hint_icon(
                                 ui,
-                                "偵測到打字輸入狀態時，暫時停止巨集並解除 Alt+Tab 封鎖（跟隨此設定檔儲存）",
+                                "偵測到打字輸入狀態時的行為（可點 ⚙ 切換暫停、保持或使用打字專用設定檔）",
                             );
                         });
                     });
@@ -2105,6 +2417,7 @@ impl eframe::App for YumeKeyApp {
                         (SettingsSubTab::SystemLang, t.set_tab_sys_lang),
                         (SettingsSubTab::ToolsStartup, t.set_tab_tools),
                         (SettingsSubTab::Hotkeys, t.set_tab_hotkeys),
+                        (SettingsSubTab::Guide, t.set_tab_guide),
                     ] {
                         let sel = self.settings_sub == sub;
                         if ui
@@ -2489,6 +2802,17 @@ impl YumeKeyApp {
                         });
 
                     let rr = card_resp.response.rect;
+                    // Double-click macro row to rename (#2)
+                    if !child_hit
+                        && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary))
+                        && ui
+                            .input(|i| i.pointer.interact_pos())
+                            .map(|p| rr.contains(p))
+                            .unwrap_or(false)
+                    {
+                        self.rename_rule_modal =
+                            Some((idx, self.profile.rules[idx].name.clone()));
+                    }
                     row_rects.push((idx, rr));
                     row_child_hit.push(child_hit);
                     if self.scroll_to_item == Some((ListTarget::MacroList, idx)) {
@@ -2532,6 +2856,7 @@ impl YumeKeyApp {
             .map(|r| r.enabled)
             .unwrap_or(true);
         let has_rc = !self.rule_clipboard.is_empty();
+        let mut ctx_rename: Option<usize> = None;
         self.render_floating_context_menu(ui.ctx(), ListTarget::MacroList, |ui, close| {
             if ui
                 .button(if cur_en { "停用選定" } else { "啟用選定" })
@@ -2541,6 +2866,10 @@ impl YumeKeyApp {
                 *close = true;
             }
             if let Some(i) = cur_idx {
+                if ui.button("✏ 重新命名 (F2)").clicked() {
+                    ctx_rename = Some(i);
+                    *close = true;
+                }
                 if ui.button("在編輯器開啟").clicked() {
                     ctx_edit = Some(i);
                     *close = true;
@@ -2585,6 +2914,11 @@ impl YumeKeyApp {
             if apply_visual_reorder(&mut self.profile.rules, from, slot).is_some() {
                 self.sel_macros.clear();
                 changed = true;
+            }
+        }
+        if let Some(i) = ctx_rename {
+            if let Some(r) = self.profile.rules.get(i) {
+                self.rename_rule_modal = Some((i, r.name.clone()));
             }
         }
         if let Some(i) = ctx_edit {
@@ -3718,6 +4052,247 @@ impl YumeKeyApp {
     fn render_modals(&mut self, ctx: &egui::Context) {
         let pal = self.pal;
 
+        // 2-Layer Floating Typing Behavior Popup + Right-Side Flyout Dropdown (#3, #4, #5)
+        if self.show_typing_popup {
+            let mut close_typing = !ctx.input(|i| i.focused);
+            let mut typing_changed = false;
+            let mut flyout_rect = Rect::NOTHING;
+
+            let area_resp = egui::Area::new(egui::Id::new("typing_behavior_floating_panel"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(self.typing_popup_anchor)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .fill(pal.bg_card)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(egui::Margin::same(10.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(240.0);
+                            ui.set_max_width(255.0);
+                            ui.horizontal(|ui| {
+                                ui.label(pal.styled("打字偵測行為設定", TextRole::Heading2, false));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("✕").clicked() {
+                                        close_typing = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            let is_pause = matches!(
+                                self.profile.typing_behavior,
+                                crate::config::TypingBehavior::PauseMacros
+                            );
+                            let is_keep = matches!(
+                                self.profile.typing_behavior,
+                                crate::config::TypingBehavior::KeepRunning
+                            );
+                            let is_switch = matches!(
+                                self.profile.typing_behavior,
+                                crate::config::TypingBehavior::SwitchProfile(_)
+                            );
+                            if ui.radio(is_pause, "暫停巨集（預設）").clicked() && !is_pause {
+                                self.profile.typing_behavior =
+                                    crate::config::TypingBehavior::PauseMacros;
+                                typing_changed = true;
+                            }
+                            if ui.radio(is_keep, "保持巨集運作").clicked() && !is_keep {
+                                self.profile.typing_behavior =
+                                    crate::config::TypingBehavior::KeepRunning;
+                                typing_changed = true;
+                            }
+                            if ui.radio(is_switch, "切換至打字專用設定檔").clicked() && !is_switch {
+                                let chosen = if !self.profile.typing_switch_target.is_empty()
+                                    && self.profile.typing_switch_target != self.active_file
+                                {
+                                    self.profile.typing_switch_target.clone()
+                                } else {
+                                    self.profiles
+                                        .iter()
+                                        .find(|(f, _)| *f != self.active_file)
+                                        .map(|(f, _)| f.clone())
+                                        .unwrap_or_default()
+                                };
+                                self.profile.typing_switch_target = chosen.clone();
+                                self.profile.typing_behavior =
+                                    crate::config::TypingBehavior::SwitchProfile(chosen);
+                                typing_changed = true;
+                            }
+
+                            let cur_tf = match &self.profile.typing_behavior {
+                                crate::config::TypingBehavior::SwitchProfile(f) if !f.is_empty() => {
+                                    f.clone()
+                                }
+                                _ => self.profile.typing_switch_target.clone(),
+                            };
+                            let cur_lbl = self
+                                .profiles
+                                .iter()
+                                .find(|(f, _)| *f == cur_tf)
+                                .map(|(_, p)| p.name.clone())
+                                .unwrap_or_else(|| "（選擇打字專用設定檔）".to_string());
+                            ui.add_space(2.0);
+                            let dd_btn = ui.add(
+                                egui::Button::new(
+                                    RichText::new(format!(
+                                        "{}  {}",
+                                        cur_lbl,
+                                        if self.typing_dropdown_open { "▸" } else { "▾" }
+                                    ))
+                                    .size(11.5)
+                                    .color(if is_switch { pal.text_main } else { pal.text_muted }),
+                                )
+                                .fill(pal.bg_row)
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if self.typing_dropdown_open { pal.accent } else { pal.border },
+                                ))
+                                .rounding(Rounding::same(5.0))
+                                .min_size(Vec2::new(220.0, 24.0)),
+                            );
+                            if dd_btn.clicked() {
+                                self.typing_dropdown_open = !self.typing_dropdown_open;
+                            }
+
+                            ui.label(
+                                RichText::new("※ 離開輸入框或關閉遊戲會自動切回，防死循環")
+                                    .size(10.5)
+                                    .color(pal.text_muted),
+                            );
+                            ui.separator();
+                            typing_changed |= ui
+                                .checkbox(
+                                    &mut self.profile.typing_unlock_alt_tab,
+                                    "打字期間暫時解除鎖 Alt+Tab",
+                                )
+                                .changed();
+                        });
+                });
+            let main_rect = area_resp.response.rect;
+
+            // Layer 2: Separate floating flyout dropdown to the RIGHT of the popup (never stretches parent!)
+            if self.typing_dropdown_open {
+                let cur_tf = match &self.profile.typing_behavior {
+                    crate::config::TypingBehavior::SwitchProfile(f) if !f.is_empty() => f.clone(),
+                    _ => self.profile.typing_switch_target.clone(),
+                };
+                let fly_pos = Pos2::new(main_rect.right() + 6.0, main_rect.top());
+                let fly_resp = egui::Area::new(egui::Id::new("typing_dropdown_flyout_panel"))
+                    .order(egui::Order::Tooltip)
+                    .fixed_pos(fly_pos)
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style())
+                            .fill(pal.bg_card)
+                            .stroke(Stroke::new(1.0_f32, pal.accent))
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(egui::Margin::same(6.0))
+                            .show(ui, |ui| {
+                                ui.set_min_width(155.0);
+                                ui.set_max_width(185.0);
+                                egui::ScrollArea::vertical()
+                                    .max_height(210.0)
+                                    .id_salt("typing_flyout_scroll")
+                                    .show(ui, |ui| {
+                                        let mut has_any = false;
+                                        for (f, p) in &self.profiles {
+                                            if *f == self.active_file {
+                                                continue;
+                                            }
+                                            has_any = true;
+                                            if ui.selectable_label(cur_tf == *f, &p.name).clicked() {
+                                                self.profile.typing_switch_target = f.clone();
+                                                self.profile.typing_behavior =
+                                                    crate::config::TypingBehavior::SwitchProfile(
+                                                        f.clone(),
+                                                    );
+                                                self.typing_dropdown_open = false;
+                                                typing_changed = true;
+                                            }
+                                        }
+                                        if !has_any {
+                                            ui.label(
+                                                RichText::new("（請先新增其他設定檔）")
+                                                    .size(11.0)
+                                                    .color(pal.text_muted),
+                                            );
+                                        }
+                                    });
+                            });
+                    });
+                flyout_rect = fly_resp.response.rect;
+            }
+
+            // Close when clicking outside BOTH the main popup and the flyout dropdown (#3, #5)
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                    let in_main = main_rect.contains(pos);
+                    let in_fly = self.typing_dropdown_open && flyout_rect.contains(pos);
+                    if !in_main && !in_fly {
+                        close_typing = true;
+                    }
+                }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                close_typing = true;
+            }
+
+            if typing_changed {
+                self.sync_and_save();
+            }
+            if close_typing {
+                self.show_typing_popup = false;
+                self.typing_dropdown_open = false;
+                self.sync_and_save();
+            }
+        }
+
+        // Rename Single Macro Modal (triggered by double-click, right-click, or F2 #2)
+        if let Some((ridx, mut draft)) = self.rename_rule_modal.take() {
+            let mut keep = true;
+            let mut commit = false;
+            egui::Window::new("重新命名巨集")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("新巨集名稱:");
+                        let te = ui.add(
+                            egui::TextEdit::singleline(&mut draft).desired_width(200.0),
+                        );
+                        te.request_focus();
+                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            commit = true;
+                            keep = false;
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("確定").clicked() {
+                            commit = true;
+                            keep = false;
+                        }
+                        if ui.button("取消").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            if commit {
+                let trimmed = draft.trim().to_string();
+                if !trimmed.is_empty() && ridx < self.profile.rules.len() {
+                    self.push_undo_snapshot();
+                    self.profile.rules[ridx].name = trimmed.clone();
+                    self.sync_and_save();
+                    self.toast(format!("已重新命名 → {}", trimmed));
+                }
+            } else if keep {
+                self.rename_rule_modal = Some((ridx, draft));
+            }
+        }
+
         if let Some((ridx, sidx)) = self.step_comment_target {
             egui::Window::new(format!("步驟 {:02} 留言", sidx + 1))
                 .collapsible(false)
@@ -3765,14 +4340,44 @@ impl YumeKeyApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
+                    ui.set_min_width(360.0);
+                    // Unified 3-mode selector: 單項 | 多項 | 正則式
                     ui.horizontal(|ui| {
-                        ui.label("指定程式 (EXE):");
+                        ui.label(RichText::new("匹配模式:").size(11.5).color(pal.text_muted));
+                        ui.selectable_value(&mut self.new_profile_scope_mode, 0, "單項");
+                        ui.selectable_value(&mut self.new_profile_scope_mode, 1, "多項");
+                        ui.selectable_value(&mut self.new_profile_scope_mode, 2, "正則式");
+                        if self.new_profile_scope_mode == 2 {
+                            match engine::validate_regex(&self.new_profile_exe) {
+                                Ok(()) => {
+                                    ui.label(RichText::new("✓ 有效").size(11.0).color(pal.dot_on));
+                                }
+                                Err(_) => {
+                                    ui.label(RichText::new("✕ 語法錯誤").size(11.0).color(pal.dot_off));
+                                }
+                            }
+                            if ui.small_button("? 教學").clicked() {
+                                self.show_regex_help_modal = true;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(if self.new_profile_scope_mode == 2 {
+                            "正則規則:"
+                        } else {
+                            "指定程式 (EXE):"
+                        });
                         let exe_edit = ui.add(
                             egui::TextEdit::singleline(&mut self.new_profile_exe)
-                                .desired_width(150.0)
-                                .hint_text("可選，例如 app.exe"),
+                                .desired_width(180.0)
+                                .hint_text(if self.new_profile_scope_mode == 2 {
+                                    "例如 ^(trgame|talesrunner)\\.exe$"
+                                } else {
+                                    "可選，例如 app.exe"
+                                }),
                         );
-                        if exe_edit.changed() {
+                        if exe_edit.changed() && self.new_profile_scope_mode != 2 {
                             let stem = self
                                 .new_profile_exe
                                 .strip_suffix(".exe")
@@ -3783,17 +4388,106 @@ impl YumeKeyApp {
                                 self.new_profile_name = stem;
                             }
                         }
-                        let drag_w = crosshair_button(ui, 22.0, pal.accent, pal.accent_fg());
-                        if drag_w.is_pointer_button_down_on() {
-                            self.start_drag(DragMode::TargetWindow);
+                        if self.new_profile_scope_mode != 2 {
+                            let drag_w = crosshair_button(ui, 22.0, pal.accent, pal.accent_fg());
+                            if drag_w.is_pointer_button_down_on() {
+                                self.start_drag(DragMode::TargetWindow);
+                            }
                         }
                     });
+                    if self.new_profile_scope_mode == 1 {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("多選程式:").size(11.5).color(pal.text_muted));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.extra_exe_draft)
+                                    .desired_width(130.0)
+                                    .hint_text("新增額外 .exe"),
+                            );
+                            if ui.small_button("+ 加入").clicked() {
+                                let v = self.extra_exe_draft.trim().to_string();
+                                if !v.is_empty() && !self.new_profile_extra_exes.contains(&v) {
+                                    self.new_profile_extra_exes.push(v);
+                                    self.extra_exe_draft.clear();
+                                }
+                            }
+                            if ui.small_button("📋 執行中視窗").clicked() {
+                                self.show_running_exes_picker = !self.show_running_exes_picker;
+                                if self.show_running_exes_picker {
+                                    self.running_exes_cache = engine::list_running_window_exes();
+                                }
+                            }
+                        });
+                        if !self.new_profile_extra_exes.is_empty() {
+                            let mut rm_idx = None;
+                            ui.horizontal_wrapped(|ui| {
+                                for (idx, ep) in self.new_profile_extra_exes.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(ep).size(11.0).color(pal.accent));
+                                        if ui.small_button("✕").clicked() {
+                                            rm_idx = Some(idx);
+                                        }
+                                    });
+                                }
+                            });
+                            if let Some(i) = rm_idx {
+                                self.new_profile_extra_exes.remove(i);
+                            }
+                        }
+                        if self.show_running_exes_picker {
+                            ui.add_space(4.0);
+                            egui::Frame::none()
+                                .fill(pal.bg_row)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .rounding(Rounding::same(6.0))
+                                .inner_margin(egui::Margin::same(6.0))
+                                .show(ui, |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .max_height(100.0)
+                                        .id_salt("new_prof_running_exes")
+                                        .show(ui, |ui| {
+                                            for (exe, title) in &self.running_exes_cache {
+                                                let selected = self
+                                                    .new_profile_exe
+                                                    .eq_ignore_ascii_case(exe)
+                                                    || self
+                                                        .new_profile_extra_exes
+                                                        .iter()
+                                                        .any(|e| e.eq_ignore_ascii_case(exe));
+                                                let mut chk = selected;
+                                                let short_t: String =
+                                                    title.chars().take(24).collect();
+                                                if ui
+                                                    .checkbox(
+                                                        &mut chk,
+                                                        format!("{} ({})", exe, short_t),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    if chk && !selected {
+                                                        if self.new_profile_exe.is_empty() {
+                                                            self.new_profile_exe = exe.clone();
+                                                        } else {
+                                                            self.new_profile_extra_exes
+                                                                .push(exe.clone());
+                                                        }
+                                                    } else if !chk {
+                                                        self.new_profile_extra_exes.retain(|e| {
+                                                            !e.eq_ignore_ascii_case(exe)
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        });
+                                });
+                        }
+                    }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label("設定檔名稱:");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.new_profile_name)
-                                .desired_width(150.0)
+                                .desired_width(180.0)
                                 .hint_text("預設跟隨程式名"),
                         );
                     });
@@ -3802,7 +4496,7 @@ impl YumeKeyApp {
                         if ui.button("建立").clicked() {
                             let exe = self.new_profile_exe.trim().to_string();
                             let name = if self.new_profile_name.trim().is_empty() {
-                                if !exe.is_empty() {
+                                if !exe.is_empty() && self.new_profile_scope_mode != 2 {
                                     exe.strip_suffix(".exe")
                                         .or_else(|| exe.strip_suffix(".EXE"))
                                         .unwrap_or(&exe)
@@ -3815,11 +4509,17 @@ impl YumeKeyApp {
                             };
 
                             let mut prof = MacroProfile::blank(&name);
-                            if !exe.is_empty() {
+                            if !exe.is_empty() || !self.new_profile_extra_exes.is_empty() {
                                 prof.saved_target_exe = exe.clone();
                                 prof.scope = ScopeMode::Process {
                                     process_name: exe.clone(),
                                     window_title: String::new(),
+                                    extra_processes: if self.new_profile_scope_mode == 1 {
+                                        self.new_profile_extra_exes.clone()
+                                    } else {
+                                        Vec::new()
+                                    },
+                                    use_regex: self.new_profile_scope_mode == 2,
                                 };
                             }
 
@@ -3837,11 +4537,14 @@ impl YumeKeyApp {
                                 self.switch_profile(&fname);
                                 self.new_profile_name.clear();
                                 self.new_profile_exe.clear();
+                                self.new_profile_extra_exes.clear();
                                 self.show_new_profile_modal = false;
                             }
+                            self.show_running_exes_picker = false;
                         }
                         if ui.button("取消").clicked() {
                             self.show_new_profile_modal = false;
+                            self.show_running_exes_picker = false;
                         }
                     });
                 });
@@ -3933,9 +4636,52 @@ impl YumeKeyApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
+                    ui.set_min_width(360.0);
                     let mut scope_changed = false;
+
+                    // Unified 3-mode selector: 單項 | 多項 | 正則式
                     ui.horizontal(|ui| {
-                        ui.label("指定程式 (EXE):");
+                        ui.label(RichText::new("匹配模式:").size(11.5).color(pal.text_muted));
+                        let prev_mode = self.rename_scope_mode;
+                        ui.selectable_value(&mut self.rename_scope_mode, 0, "單項");
+                        ui.selectable_value(&mut self.rename_scope_mode, 1, "多項");
+                        ui.selectable_value(&mut self.rename_scope_mode, 2, "正則式");
+                        if prev_mode != self.rename_scope_mode {
+                            if let ScopeMode::Process {
+                                extra_processes,
+                                use_regex,
+                                ..
+                            } = &mut self.profile.scope
+                            {
+                                *use_regex = self.rename_scope_mode == 2;
+                                if self.rename_scope_mode == 0 {
+                                    extra_processes.clear();
+                                }
+                                scope_changed = true;
+                            }
+                        }
+                        if self.rename_scope_mode == 2 {
+                            match engine::validate_regex(&self.profile.saved_target_exe) {
+                                Ok(()) => {
+                                    ui.label(RichText::new("✓ 有效").size(11.0).color(pal.dot_on));
+                                }
+                                Err(_) => {
+                                    ui.label(RichText::new("✕ 語法錯誤").size(11.0).color(pal.dot_off));
+                                }
+                            }
+                            if ui.small_button("? 教學").clicked() {
+                                self.show_regex_help_modal = true;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(if self.rename_scope_mode == 2 {
+                            "正則規則:"
+                        } else {
+                            "主程式 (EXE):"
+                        });
                         if self.profile.saved_target_exe.is_empty() {
                             if let ScopeMode::Process { process_name, .. } = &self.profile.scope {
                                 self.profile.saved_target_exe = process_name.clone();
@@ -3943,8 +4689,12 @@ impl YumeKeyApp {
                         }
                         let exe_edit = ui.add(
                             egui::TextEdit::singleline(&mut self.profile.saved_target_exe)
-                                .desired_width(150.0)
-                                .hint_text("例如 app.exe"),
+                                .desired_width(180.0)
+                                .hint_text(if self.rename_scope_mode == 2 {
+                                    "例如 ^(trgame|talesrunner)\\.exe$"
+                                } else {
+                                    "例如 trgame.exe"
+                                }),
                         );
                         if exe_edit.changed() {
                             let stem = self
@@ -3954,7 +4704,7 @@ impl YumeKeyApp {
                                 .or_else(|| self.profile.saved_target_exe.strip_suffix(".EXE"))
                                 .unwrap_or(&self.profile.saved_target_exe)
                                 .to_string();
-                            if !stem.is_empty() {
+                            if !stem.is_empty() && self.rename_scope_mode != 2 {
                                 self.rename_draft = stem;
                             }
                             if let ScopeMode::Process { process_name, .. } = &mut self.profile.scope
@@ -3963,16 +4713,126 @@ impl YumeKeyApp {
                             }
                             scope_changed = true;
                         }
-                        let drag_w = crosshair_button(ui, 22.0, pal.accent, pal.accent_fg());
-                        if drag_w.is_pointer_button_down_on() {
-                            self.start_drag(DragMode::TargetWindow);
+                        if self.rename_scope_mode != 2 {
+                            let drag_w = crosshair_button(ui, 22.0, pal.accent, pal.accent_fg());
+                            if drag_w.is_pointer_button_down_on() {
+                                self.start_drag(DragMode::TargetWindow);
+                            }
                         }
                     });
+
+                    // Multi-exe panel (shown when 多項 mode is active)
+                    if self.rename_scope_mode == 1 {
+                        if let ScopeMode::Process {
+                            process_name,
+                            extra_processes,
+                            ..
+                        } = &mut self.profile.scope
+                        {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("多選程式:")
+                                        .size(11.5)
+                                        .color(pal.text_muted),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.extra_exe_draft)
+                                        .desired_width(130.0)
+                                        .hint_text("新增額外 .exe"),
+                                );
+                                if ui.small_button("+ 加入").clicked() {
+                                    let v = self.extra_exe_draft.trim().to_string();
+                                    if !v.is_empty() && !extra_processes.contains(&v) {
+                                        extra_processes.push(v);
+                                        self.extra_exe_draft.clear();
+                                        scope_changed = true;
+                                    }
+                                }
+                                if ui.small_button("📋 執行中視窗").clicked() {
+                                    self.show_running_exes_picker = !self.show_running_exes_picker;
+                                    if self.show_running_exes_picker {
+                                        self.running_exes_cache =
+                                            engine::list_running_window_exes();
+                                    }
+                                }
+                            });
+
+                            if !extra_processes.is_empty() {
+                                let mut rm_idx = None;
+                                ui.horizontal_wrapped(|ui| {
+                                    for (idx, ep) in extra_processes.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(ep).size(11.0).color(pal.accent),
+                                            );
+                                            if ui.small_button("✕").clicked() {
+                                                rm_idx = Some(idx);
+                                            }
+                                        });
+                                    }
+                                });
+                                if let Some(i) = rm_idx {
+                                    extra_processes.remove(i);
+                                    scope_changed = true;
+                                }
+                            }
+
+                            if self.show_running_exes_picker {
+                                ui.add_space(4.0);
+                                egui::Frame::none()
+                                    .fill(pal.bg_row)
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .rounding(Rounding::same(6.0))
+                                    .inner_margin(egui::Margin::same(6.0))
+                                    .show(ui, |ui| {
+                                        egui::ScrollArea::vertical()
+                                            .max_height(110.0)
+                                            .id_salt("running_exes_scroll")
+                                            .show(ui, |ui| {
+                                                for (exe, title) in &self.running_exes_cache {
+                                                    let selected =
+                                                        process_name.eq_ignore_ascii_case(exe)
+                                                            || extra_processes.iter().any(|e| {
+                                                                e.eq_ignore_ascii_case(exe)
+                                                            });
+                                                    let mut chk = selected;
+                                                    let short_t: String =
+                                                        title.chars().take(24).collect();
+                                                    if ui
+                                                        .checkbox(
+                                                            &mut chk,
+                                                            format!("{} ({})", exe, short_t),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        if chk && !selected {
+                                                            if process_name.is_empty() {
+                                                                *process_name = exe.clone();
+                                                                self.profile.saved_target_exe =
+                                                                    exe.clone();
+                                                            } else {
+                                                                extra_processes.push(exe.clone());
+                                                            }
+                                                        } else if !chk {
+                                                            extra_processes.retain(|e| {
+                                                                !e.eq_ignore_ascii_case(exe)
+                                                            });
+                                                        }
+                                                        scope_changed = true;
+                                                    }
+                                                }
+                                            });
+                                    });
+                            }
+                        }
+                    }
+
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label("設定檔名稱:");
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.rename_draft).desired_width(150.0),
+                            egui::TextEdit::singleline(&mut self.rename_draft).desired_width(180.0),
                         );
                     });
                     if scope_changed {
@@ -3982,14 +4842,87 @@ impl YumeKeyApp {
                     ui.horizontal(|ui| {
                         if ui.button("確定").clicked() {
                             self.show_rename_modal = false;
+                            self.show_running_exes_picker = false;
                             self.attempt_rename_profile();
                         }
                         if ui.button("取消").clicked() {
                             self.rename_draft = self.profile.name.clone();
                             self.show_rename_modal = false;
+                            self.show_running_exes_picker = false;
                         }
                     });
                 });
+        }
+
+        // Regex Syntax Cheat Sheet Floating Window (#9)
+        if self.show_regex_help_modal {
+            let mut open = self.show_regex_help_modal;
+            egui::Window::new("正則表達式語法教學")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_size(Vec2::new(420.0, 480.0))
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.label(
+                            RichText::new("正則表達式可用於彈性匹配多個程式名稱或視窗標題（自動不分大小寫）。")
+                                .size(11.5)
+                                .color(pal.text_muted),
+                        );
+                        ui.add_space(6.0);
+
+                        let row = |ui: &mut egui::Ui, code: &str, desc: &str| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(code)
+                                        .monospace()
+                                        .strong()
+                                        .color(pal.accent),
+                                );
+                                ui.label(RichText::new(desc).size(11.5).color(pal.text_main));
+                            });
+                        };
+
+                        ui.label(pal.styled("基礎模式", TextRole::Heading2, false));
+                        row(ui, ".", "匹配任意單個字元");
+                        row(ui, "\\d / \\D", "匹配一個數字 / 非數字字元");
+                        row(ui, "\\w / \\W", "匹配字母、數字或底線 / 非單詞字元");
+                        row(ui, "\\s", "匹配一個空白字元");
+                        row(ui, "[abc] / [^abc]", "匹配 a、b、c 任一 / 非 a、b、c");
+                        row(ui, "[A-Z] / [0-9]", "匹配任意大寫字母 / 數字 0 到 9");
+                        ui.add_space(6.0);
+
+                        ui.label(pal.styled("數量詞", TextRole::Heading2, false));
+                        row(ui, "*", "出現零次或多次");
+                        row(ui, "+", "出現一次或多次");
+                        row(ui, "?", "出現零次或一次");
+                        row(ui, "{n,m}", "出現 n 到 m 次之間");
+                        ui.add_space(6.0);
+
+                        ui.label(pal.styled("錨點與分組", TextRole::Heading2, false));
+                        row(ui, "^ / $", "匹配開頭 / 結尾");
+                        row(ui, "(a|b)", "分組並匹配 a 或 b 任一項");
+                        row(ui, "(?:...)", "非捕獲分組");
+                        ui.add_space(6.0);
+
+                        ui.label(pal.styled("實用範例（點擊可直接複製）", TextRole::Heading2, false));
+                        for (pat, desc) in [
+                            ("^(trgame|talesrunner)\\.exe$", "同時匹配 trgame.exe 或 talesrunner.exe"),
+                            ("^10000$", "完全等於 \"10000\" 的字串"),
+                            ("^[A-Za-z0-9_]+$", "由字母、數字或底線組成"),
+                            ("\\d{3}-\\d{2}-\\d{4}", "三位數字-兩位數字-四位數字"),
+                        ] {
+                            ui.horizontal(|ui| {
+                                if ui.small_button(RichText::new(pat).monospace()).clicked() {
+                                    engine::clipboard_set_text(pat);
+                                    self.toast(format!("已複製正則: {}", pat));
+                                }
+                                ui.label(RichText::new(desc).size(11.0).color(pal.text_muted));
+                            });
+                        }
+                    });
+                });
+            self.show_regex_help_modal = open;
         }
 
         if self.show_clicker_rename_modal {
@@ -4501,10 +5434,28 @@ fn handle_frameless_resize(ctx: &egui::Context) {
     }
 }
 
-fn load_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let bytes = include_bytes!("../assets/icon.png");
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+pub(super) fn optimal_inner_size(ui_zoom: f32) -> Vec2 {
+    let ratio = (ui_zoom / 1.10).clamp(0.75, 1.45);
+    Vec2::new((1180.0 * ratio).round(), (790.0 * ratio).round())
+}
+
+fn load_logo_texture(ctx: &egui::Context, custom_path: &str) -> Option<egui::TextureHandle> {
+    let img = if !custom_path.trim().is_empty() {
+        image::open(custom_path.trim())
+            .ok()
+            .map(|i| i.to_rgba8())
+    } else {
+        None
+    }
+    .or_else(|| {
+        let bytes = include_bytes!("../assets/icon.png");
+        image::load_from_memory(bytes).ok().map(|i| i.to_rgba8())
+    })?;
     let size = [img.width() as usize, img.height() as usize];
     let color_img = egui::ColorImage::from_rgba_unmultiplied(size, &img.into_raw());
-    Some(ctx.load_texture("yumekey_logo", color_img, egui::TextureOptions::LINEAR))
+    Some(ctx.load_texture(
+        "yumekey_logo",
+        color_img,
+        egui::TextureOptions::LINEAR,
+    ))
 }

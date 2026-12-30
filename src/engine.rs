@@ -1,7 +1,7 @@
 use crate::config::{
     AutoClickerConfig, GuardMode, KeyBinding, LoopMode, MacroAction, MacroProfile, MacroStep,
     MasterHotkeyMode, MouseActionKind, MouseButton, PressMode, ProfileHotkey, ScopeMode,
-    TapRepeatMode, TriggerMode,
+    TapRepeatMode, TriggerMode, TypingBehavior,
 };
 use crate::keys::{KeyCode, KeyCombo};
 use std::collections::{HashMap, HashSet};
@@ -41,6 +41,10 @@ pub struct EngineState {
     pub active_profile_file: String,
     pub profile_hotkeys: Vec<ProfileHotkey>,
     pub pending_profile_switch: Option<String>,
+    pub auto_switch_profile: bool,
+    pub all_profile_scopes: Vec<(String, ScopeMode)>,
+    /// Single-level runtime typing profile overlay (prevents infinite loops when typing!)
+    pub typing_override_profile: Option<(String, MacroProfile)>,
     pub master_enabled: bool,
     pub paused: bool,
     pub typing_active: bool,
@@ -98,6 +102,9 @@ impl EngineState {
             active_profile_file: active_file,
             profile_hotkeys,
             pending_profile_switch: None,
+            auto_switch_profile: false,
+            all_profile_scopes: Vec::new(),
+            typing_override_profile: None,
             master_enabled: true,
             paused: false,
             typing_active: false,
@@ -162,9 +169,28 @@ impl EngineState {
         self.profile.typing_guard_enabled && self.caret_typing
     }
 
-    /// Shortcut blocking (Win / Alt+Tab / Alt+Esc) is strictly active ONLY when master macro switch is ON!
+    /// Whether macros are paused right now due to typing behavior (`PauseMacros`)
+    pub fn macros_paused_by_typing(&self) -> bool {
+        self.is_typing_now() && self.profile.typing_behavior == TypingBehavior::PauseMacros
+    }
+
+    /// Active rules & key bindings: uses single-level typing overlay profile when typing + SwitchProfile
+    pub fn active_rules_and_bindings(&self) -> (&[crate::config::MacroRule], &[KeyBinding]) {
+        if self.is_typing_now() {
+            if let Some((_, ref ov)) = self.typing_override_profile {
+                return (&ov.rules, &ov.key_bindings);
+            }
+        }
+        (&self.profile.rules, &self.profile.key_bindings)
+    }
+
+    /// Shortcut blocking (Win / Alt+Tab / Alt+Esc):
+    /// strictly OFF when master switch is OFF; during typing, respects `typing_unlock_alt_tab`!
     pub fn is_guard_active(&self) -> bool {
-        self.master_enabled && !self.paused && !self.is_typing_now() && self.target_matched
+        self.master_enabled
+            && !self.paused
+            && self.target_matched
+            && (!self.is_typing_now() || !self.profile.typing_unlock_alt_tab)
     }
 
     pub fn current_pressing_label(&self) -> String {
@@ -190,6 +216,7 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 static TOTAL_ACTIONS: AtomicU64 = AtomicU64::new(0);
 static KB_HOOK_OK: AtomicBool = AtomicBool::new(false);
 static KB_HOOK_EVENTS: AtomicU64 = AtomicU64::new(0);
+static HOOK_NEEDS_REINSTALL: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone)]
 pub struct MacroEngine {
@@ -254,8 +281,16 @@ impl MacroEngine {
         if let Ok(mut s) = self.state.lock() {
             s.profile = profile;
             s.active_profile_file = active_file;
+            s.typing_override_profile = None;
             s.toggle_active.clear();
             s.once_queue.clear();
+        }
+    }
+
+    pub fn update_auto_switch(&self, enabled: bool, scopes: Vec<(String, ScopeMode)>) {
+        if let Ok(mut s) = self.state.lock() {
+            s.auto_switch_profile = enabled;
+            s.all_profile_scopes = scopes;
         }
     }
 
@@ -543,6 +578,7 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct UpdateInfo {
     pub version: String,
     pub url: String,
+    pub exe_url: String,
 }
 
 pub fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
@@ -559,6 +595,16 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
     match (parse_semver(latest), parse_semver(current)) {
         (Some(l), Some(c)) => l > c,
         _ => false,
+    }
+}
+
+/// Remove leftover `.bak` / `.new` files from a previous self-update.
+pub fn cleanup_old_update_files() {
+    if let Ok(exe) = std::env::current_exe() {
+        let bak = exe.with_extension("exe.bak");
+        let newf = exe.with_extension("exe.new");
+        let _ = std::fs::remove_file(bak);
+        let _ = std::fs::remove_file(newf);
     }
 }
 
@@ -594,20 +640,468 @@ pub fn check_github_release_update() -> Result<Option<UpdateInfo>, String> {
         .and_then(|u| u.as_str())
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("https://github.com/{}/releases/latest", GITHUB_REPO));
+    let exe_url = v
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .and_then(|arr| {
+            arr.iter().find_map(|item| {
+                let name = item.get("name")?.as_str()?;
+                if name.eq_ignore_ascii_case("YumeKey.exe") {
+                    item.get("browser_download_url")?
+                        .as_str()
+                        .map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_else(|| {
+            format!(
+                "https://github.com/{}/releases/download/{}/YumeKey.exe",
+                GITHUB_REPO, tag
+            )
+        });
     if !tag.is_empty() && is_newer_version(&tag, CURRENT_VERSION) {
         Ok(Some(UpdateInfo {
             version: tag,
             url: html_url,
+            exe_url,
         }))
     } else {
         Ok(None)
     }
 }
 
+/// Downloads the new `YumeKey.exe` in the background, verifies it is a valid Windows PE binary,
+/// and spawns a hidden updater helper that waits for this process to exit, swaps the binary
+/// (keeping `YumeKey_Date/` untouched), and relaunches YumeKey automatically.
+pub fn download_and_apply_update(exe_url: &str) -> Result<(), String> {
+    let exe_path = std::env::current_exe().map_err(|e| format!("無法取得執行檔路徑: {}", e))?;
+    let exe_dir = exe_path
+        .parent()
+        .ok_or_else(|| "無法取得程式目錄".to_string())?;
+    let new_path = exe_path.with_extension("exe.new");
+    let bak_path = exe_path.with_extension("exe.bak");
+    let _ = std::fs::remove_file(&new_path);
+
+    let out = hidden_cmd("curl.exe")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "90",
+            "-H",
+            "User-Agent: YumeKey",
+            "-o",
+            &new_path.to_string_lossy(),
+            exe_url,
+        ])
+        .output()
+        .map_err(|e| format!("下載失敗: {}", e))?;
+
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&new_path);
+        return Err("下載新版本失敗，請檢查網路連線".to_string());
+    }
+
+    // Verify valid Windows PE binary (MZ magic + > 1 MB) before ever touching the live .exe
+    let meta = std::fs::metadata(&new_path).map_err(|_| "下載檔案無效".to_string())?;
+    if meta.len() < 1_000_000 {
+        let _ = std::fs::remove_file(&new_path);
+        return Err("下載檔案大小異常，已取消取代".to_string());
+    }
+    let mut header = [0u8; 2];
+    if let Ok(mut f) = std::fs::File::open(&new_path) {
+        use std::io::Read;
+        if f.read_exact(&mut header).is_err() || &header != b"MZ" {
+            let _ = std::fs::remove_file(&new_path);
+            return Err("下載檔案非有效執行檔，已取消取代".to_string());
+        }
+    } else {
+        return Err("無法讀取下載檔案".to_string());
+    }
+
+    // Spawn hidden PowerShell updater that waits for current PID, swaps exe, and relaunches
+    let pid = std::process::id();
+    let esc = |p: &std::path::Path| p.to_string_lossy().replace('\'', "''");
+    let ps_script = format!(
+        "$p={pid}; $exe='{exe}'; $new='{newp}'; $bak='{bak}'; $dir='{dir}'; \
+         for($i=0;$i -lt 60;$i++){{ if(-not (Get-Process -Id $p -ErrorAction SilentlyContinue)){{ break }}; Start-Sleep -Milliseconds 250 }}; \
+         Start-Sleep -Milliseconds 300; \
+         try {{ \
+           if(Test-Path $bak){{ Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }}; \
+           Move-Item -LiteralPath $exe -Destination $bak -Force; \
+           Move-Item -LiteralPath $new -Destination $exe -Force; \
+           Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue; \
+           Start-Process -FilePath $exe -WorkingDirectory $dir; \
+         }} catch {{ \
+           if((Test-Path $bak) -and -not (Test-Path $exe)){{ Move-Item -LiteralPath $bak -Destination $exe -Force -ErrorAction SilentlyContinue }}; \
+         }}",
+        pid = pid,
+        exe = esc(&exe_path),
+        newp = esc(&new_path),
+        bak = esc(&bak_path),
+        dir = esc(exe_dir),
+    );
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &ps_script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn()
+        .map_err(|e| format!("無法啟動自動更新程序: {}", e))?;
+
+    Ok(())
+}
+
 pub fn open_url_in_browser(url: &str) {
     let _ = hidden_cmd("cmd.exe")
         .args(["/c", "start", "", url])
         .spawn();
+}
+
+/// Opens any file, URL, or Windows feature (`ms-screenclip:`, `powershell.exe`, `__VOICE_TYPING__`, etc.)
+/// via `ShellExecuteW` (with optional `"runas"` admin elevation), OR brings an existing window to foreground
+/// when `focus_window_only` is true. Completely unaffected by Win-key blocking.
+pub fn open_target_shell(target: &str, args: &str, run_as_admin: bool, focus_window_only: bool) {
+    let t = target.trim();
+    if t.is_empty() {
+        return;
+    }
+    if t.eq_ignore_ascii_case("__VOICE_TYPING__") {
+        // Two-stage DISCL_NOWINKEY bypass:
+        // Stage 1: Briefly yield focus from game to Shell_TrayWnd so DirectInput releases DISCL_NOWINKEY
+        // Stage 2: Send Win+H to launch Windows Voice Typing, then restore focus back to the game window!
+        std::thread::spawn(|| unsafe {
+            let prev_hwnd = GetForegroundWindow();
+            let tray_class: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
+            let tray_hwnd = FindWindowW(tray_class.as_ptr(), std::ptr::null());
+            let yielded = !tray_hwnd.is_null() && tray_hwnd != prev_hwnd;
+            if yielded {
+                let _ = SetForegroundWindow(tray_hwnd);
+                thread::sleep(Duration::from_millis(45));
+            }
+
+            release_active_modifiers_for_text();
+            let mk = |vk: u16, up: bool| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16,
+                        dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                        time: 0,
+                        dwExtraInfo: INJECTED_MAGIC,
+                    },
+                },
+            };
+            let down_win = mk(VK_LWIN, false);
+            SendInput(1, &down_win, std::mem::size_of::<INPUT>() as i32);
+            thread::sleep(Duration::from_millis(15));
+            let down_h = mk(b'H' as u16, false);
+            SendInput(1, &down_h, std::mem::size_of::<INPUT>() as i32);
+            thread::sleep(Duration::from_millis(25));
+            let up_h = mk(b'H' as u16, true);
+            SendInput(1, &up_h, std::mem::size_of::<INPUT>() as i32);
+            thread::sleep(Duration::from_millis(15));
+            let up_win = mk(VK_LWIN, true);
+            SendInput(1, &up_win, std::mem::size_of::<INPUT>() as i32);
+
+            if yielded && !prev_hwnd.is_null() {
+                thread::sleep(Duration::from_millis(90));
+                let _ = SetForegroundWindow(prev_hwnd);
+            }
+        });
+        return;
+    }
+    if focus_window_only {
+        let hwnd = find_hwnd_for_target(t, t);
+        if !hwnd.is_null() {
+            unsafe {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+            }
+            return;
+        }
+    }
+    let verb = if run_as_admin { "runas\0" } else { "open\0" };
+    let op_w: Vec<u16> = verb.encode_utf16().collect();
+    let target_w: Vec<u16> = t.encode_utf16().chain(std::iter::once(0)).collect();
+    let args_w: Vec<u16> = args.trim().encode_utf16().chain(std::iter::once(0)).collect();
+    let args_ptr = if args.trim().is_empty() {
+        std::ptr::null()
+    } else {
+        args_w.as_ptr()
+    };
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op_w.as_ptr(),
+            target_w.as_ptr(),
+            args_ptr,
+            std::ptr::null(),
+            SW_SHOWNORMAL as i32,
+        );
+    }
+}
+
+/// Releases any currently-held Ctrl/Alt/Shift modifiers briefly so text/paste injection is never corrupted.
+fn release_active_modifiers_for_text() {
+    unsafe {
+        let mods = [
+            VK_LCONTROL,
+            VK_RCONTROL,
+            VK_LMENU,
+            VK_RMENU,
+            VK_LSHIFT,
+            VK_RSHIFT,
+        ];
+        let mut ups: Vec<INPUT> = Vec::new();
+        for vk in mods {
+            if (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 {
+                ups.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: 0,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: INJECTED_MAGIC,
+                        },
+                    },
+                });
+            }
+        }
+        if !ups.is_empty() {
+            SendInput(
+                ups.len() as u32,
+                ups.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+            thread::sleep(Duration::from_millis(8));
+        }
+    }
+}
+
+/// Reliable Ctrl+V paste using standard Win32 VK codes (works across Notepad, Chrome, Discord, UWP & games!)
+fn send_ctrl_v_reliable() {
+    release_active_modifiers_for_text();
+    unsafe {
+        let mk = |vk: u16, up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dwExtraInfo: INJECTED_MAGIC,
+                },
+            },
+        };
+        let down = [mk(VK_CONTROL, false), mk(b'V' as u16, false)];
+        SendInput(
+            down.len() as u32,
+            down.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+        thread::sleep(Duration::from_millis(20));
+        let up = [mk(b'V' as u16, true), mk(VK_CONTROL, true)];
+        SendInput(
+            up.len() as u32,
+            up.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+    }
+}
+
+/// Types arbitrary Unicode text directly using Win32 `SendInput` (`KEYEVENTF_UNICODE`),
+/// releasing held modifiers first and spacing characters slightly so zero apps drop input.
+pub fn send_unicode_text(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    release_active_modifiers_for_text();
+    unsafe {
+        for ch in text.chars() {
+            if ch == '\r' {
+                continue;
+            }
+            if ch == '\n' {
+                let seq = [
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VK_RETURN,
+                                wScan: 0,
+                                dwFlags: 0,
+                                time: 0,
+                                dwExtraInfo: INJECTED_MAGIC,
+                            },
+                        },
+                    },
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VK_RETURN,
+                                wScan: 0,
+                                dwFlags: KEYEVENTF_KEYUP,
+                                time: 0,
+                                dwExtraInfo: INJECTED_MAGIC,
+                            },
+                        },
+                    },
+                ];
+                SendInput(2, seq.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+                thread::sleep(Duration::from_millis(3));
+                continue;
+            }
+            let mut buf = [0u16; 2];
+            for &mut unit in ch.encode_utf16(&mut buf) {
+                let pair = [
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: 0,
+                                wScan: unit,
+                                dwFlags: KEYEVENTF_UNICODE,
+                                time: 0,
+                                dwExtraInfo: INJECTED_MAGIC,
+                            },
+                        },
+                    },
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: 0,
+                                wScan: unit,
+                                dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                                time: 0,
+                                dwExtraInfo: INJECTED_MAGIC,
+                            },
+                        },
+                    },
+                ];
+                SendInput(2, pair.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// Safely renames the current executable (e.g. `YumeKey.exe` -> `<custom>.exe` or back to `YumeKey.exe`)
+/// via a detached hidden PowerShell helper, then relaunches it.
+pub fn rename_current_exe_and_restart(new_exe_name: &str) -> Result<(), String> {
+    let clean = new_exe_name.trim();
+    if clean.is_empty() {
+        return Err("請輸入有效的 .exe 名稱".to_string());
+    }
+    let file_name = if clean.to_lowercase().ends_with(".exe") {
+        clean.to_string()
+    } else {
+        format!("{}.exe", clean)
+    };
+    if file_name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+        return Err("檔名包含不合法字元".to_string());
+    }
+    let cur = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = cur.parent().ok_or_else(|| "無法取得目錄".to_string())?;
+    let target = dir.join(&file_name);
+    if cur == target {
+        return Ok(());
+    }
+    let pid = std::process::id();
+    let esc = |p: &std::path::Path| p.to_string_lossy().replace('\'', "''");
+    let ps = format!(
+        "$p={pid}; $src='{src}'; $dst='{dst}'; $dir='{dir}'; \
+         for($i=0;$i -lt 60;$i++){{ if(-not (Get-Process -Id $p -ErrorAction SilentlyContinue)){{ break }}; Start-Sleep -Milliseconds 250 }}; \
+         Start-Sleep -Milliseconds 250; \
+         if(Test-Path $src){{ Move-Item -LiteralPath $src -Destination $dst -Force; Start-Process -FilePath $dst -WorkingDirectory $dir }}",
+        pid = pid,
+        src = esc(&cur),
+        dst = esc(&target),
+        dir = esc(dir),
+    );
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &ps,
+        ])
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Validates a regex pattern (case-insensitive) for the Scope editor UI.
+pub fn validate_regex(pattern: &str) -> Result<(), String> {
+    if pattern.trim().is_empty() {
+        return Ok(());
+    }
+    regex::RegexBuilder::new(pattern.trim())
+        .case_insensitive(true)
+        .build()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Lists unique visible top-level window `(process_name, window_title)` pairs for multi-exe selection.
+pub fn list_running_window_exes() -> Vec<(String, String)> {
+    struct Collect {
+        my_pid: u32,
+        seen: HashSet<String>,
+        items: Vec<(String, String)>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let ctx = &mut *(lparam as *mut Collect);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == ctx.my_pid {
+            return 1;
+        }
+        let (proc_name, title) = window_info_from_hwnd(hwnd);
+        if !proc_name.is_empty() && !title.is_empty() {
+            let key = proc_name.to_lowercase();
+            if ctx.seen.insert(key) {
+                ctx.items.push((proc_name, title));
+            }
+        }
+        1
+    }
+    let mut c = Collect {
+        my_pid: std::process::id(),
+        seen: HashSet::new(),
+        items: Vec::new(),
+    };
+    unsafe {
+        EnumWindows(Some(cb), &mut c as *mut Collect as LPARAM);
+    }
+    c.items.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    c.items
 }
 
 /// Native Win32 Unicode clipboard read for Notes context menu (#5)
@@ -644,7 +1138,7 @@ pub fn clipboard_get_text() -> Option<String> {
     }
 }
 
-/// Native Win32 Unicode clipboard write for Notes context menu (#5)
+/// Native Win32 Unicode clipboard write with retry (prevents transient OpenClipboard lock failures!)
 pub fn clipboard_set_text(text: &str) -> bool {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -654,7 +1148,15 @@ pub fn clipboard_set_text(text: &str) -> bool {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = wide.len() * 2;
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        let mut opened = false;
+        for _ in 0..6 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !opened {
             return false;
         }
         EmptyClipboard();
@@ -787,7 +1289,7 @@ fn query_windows_light_theme_silent() -> bool {
         .unwrap_or(false)
 }
 
-/// Checks BOTH Windows Task Scheduler (works with Admin/UAC!) and HKCU Run key (#22)
+/// Checks Windows Task Scheduler (`YumeKey_AutoStart`), Startup folder shortcut, and HKCU Run key
 pub fn is_autostart_enabled() -> bool {
     let task_ok = hidden_cmd("schtasks.exe")
         .args(["/Query", "/TN", "YumeKey_AutoStart"])
@@ -797,7 +1299,14 @@ pub fn is_autostart_enabled() -> bool {
     if task_ok {
         return true;
     }
-    let reg_ok = hidden_cmd("reg.exe")
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let lnk = std::path::PathBuf::from(appdata)
+            .join(r"Microsoft\Windows\Start Menu\Programs\Startup\YumeKey.lnk");
+        if lnk.exists() {
+            return true;
+        }
+    }
+    hidden_cmd("reg.exe")
         .args([
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -806,21 +1315,27 @@ pub fn is_autostart_enabled() -> bool {
         ])
         .output()
         .map(|o| o.status.success())
-        .unwrap_or(false);
-    reg_ok
+        .unwrap_or(false)
 }
 
-/// Reliable autostart: uses elevated Task Scheduler (/RL HIGHEST) when admin so Windows never blocks
-/// startup with UAC, and falls back cleanly to HKCU\...\Run when non-admin (#22)
+/// Bulletproof Windows 10/11 autostart:
+/// - When Admin: creates elevated Task Scheduler task using exact `WindowsIdentity::GetCurrent().Name`
+///   (works with Microsoft Accounts / AzureAD / local accounts), with battery & no-timeout flags.
+/// - When Non-Admin: writes BOTH `HKCU\...\Run` AND Startup folder `.lnk` shortcut with WorkingDirectory.
 pub fn set_autostart(enable: bool) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
     let exe_str = exe.display().to_string();
+    let dir_str = exe
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let esc = |s: &str| s.replace('\'', "''");
+
     if enable {
         let tr = format!("\"{}\" --autostart", exe_str);
         if is_running_as_admin() {
-            // Remove HKCU Run to avoid double launch; create highest-privilege logon task
             let _ = hidden_cmd("reg.exe")
                 .args([
                     "delete",
@@ -830,19 +1345,19 @@ pub fn set_autostart(enable: bool) -> bool {
                     "/f",
                 ])
                 .status();
-            let ok = hidden_cmd("schtasks.exe")
-                .args([
-                    "/Create",
-                    "/TN",
-                    "YumeKey_AutoStart",
-                    "/TR",
-                    &tr,
-                    "/SC",
-                    "ONLOGON",
-                    "/RL",
-                    "HIGHEST",
-                    "/F",
-                ])
+            let ps = format!(
+                "$ErrorActionPreference='Stop'; \
+                 $u = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; \
+                 $a = New-ScheduledTaskAction -Execute '{exe}' -Argument '--autostart' -WorkingDirectory '{dir}'; \
+                 $t = New-ScheduledTaskTrigger -AtLogOn; \
+                 $p = New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Highest; \
+                 $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Days 0); \
+                 Register-ScheduledTask -TaskName 'YumeKey_AutoStart' -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null",
+                exe = esc(&exe_str),
+                dir = esc(&dir_str),
+            );
+            let ok = hidden_cmd("powershell.exe")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false);
@@ -850,7 +1365,24 @@ pub fn set_autostart(enable: bool) -> bool {
                 return true;
             }
         }
-        hidden_cmd("reg.exe")
+
+        // Fallback (non-admin): create Startup .lnk shortcut + HKCU Run
+        let ps_lnk = format!(
+            "$ws = New-Object -ComObject WScript.Shell; \
+             $lnk = $ws.CreateShortcut(\"$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\YumeKey.lnk\"); \
+             $lnk.TargetPath = '{exe}'; \
+             $lnk.Arguments = '--autostart'; \
+             $lnk.WorkingDirectory = '{dir}'; \
+             $lnk.Save()",
+            exe = esc(&exe_str),
+            dir = esc(&dir_str),
+        );
+        let lnk_ok = hidden_cmd("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_lnk])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let reg_ok = hidden_cmd("reg.exe")
             .args([
                 "add",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -864,7 +1396,8 @@ pub fn set_autostart(enable: bool) -> bool {
             ])
             .status()
             .map(|s| s.success())
-            .unwrap_or(false)
+            .unwrap_or(false);
+        lnk_ok || reg_ok
     } else {
         let _ = hidden_cmd("schtasks.exe")
             .args(["/Delete", "/TN", "YumeKey_AutoStart", "/F"])
@@ -878,6 +1411,11 @@ pub fn set_autostart(enable: bool) -> bool {
                 "/f",
             ])
             .status();
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let lnk = std::path::PathBuf::from(appdata)
+                .join(r"Microsoft\Windows\Start Menu\Programs\Startup\YumeKey.lnk");
+            let _ = std::fs::remove_file(lnk);
+        }
         true
     }
 }
@@ -950,6 +1488,9 @@ pub fn compute_rule_duration_ms(steps: &[MacroStep]) -> u64 {
                 continue;
             }
             MacroAction::LoopEnd | MacroAction::Comment { .. } => {}
+            MacroAction::OpenTarget { delay_ms, .. } | MacroAction::SendText { delay_ms, .. } => {
+                total = total.saturating_add(*delay_ms);
+            }
             MacroAction::NamedTap {
                 press_mode,
                 repeat_mode,
@@ -1123,6 +1664,61 @@ fn combo_is_held_in_set(combo: &KeyCombo, down: &HashSet<u32>) -> bool {
     ctrl_ok && shift_ok && alt_ok
 }
 
+/// Fallback PID -> `.exe` lookup using `CreateToolhelp32Snapshot` (does NOT call `OpenProcess`,
+/// so game anti-cheats / elevated processes cannot block process-name detection after restart!).
+fn process_name_via_toolhelp(pid: u32) -> Option<String> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    static SNAP_CACHE: OnceLock<Mutex<(Instant, HashMap<u32, String>)>> = OnceLock::new();
+    let lock = SNAP_CACHE.get_or_init(|| {
+        Mutex::new((
+            Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
+            HashMap::new(),
+        ))
+    });
+    if let Ok(mut guard) = lock.lock() {
+        if guard.0.elapsed() < Duration::from_millis(800) {
+            if let Some(cached) = guard.1.get(&pid) {
+                return Some(cached.clone());
+            }
+        }
+        let mut map = HashMap::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE && !snap.is_null() {
+                let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+                pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+                if Process32FirstW(snap, &mut pe) != 0 {
+                    loop {
+                        let len = pe
+                            .szExeFile
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(pe.szExeFile.len());
+                        let name = String::from_utf16_lossy(&pe.szExeFile[..len]);
+                        if !name.is_empty() {
+                            map.insert(pe.th32ProcessID, name);
+                        }
+                        if Process32NextW(snap, &mut pe) == 0 {
+                            break;
+                        }
+                    }
+                }
+                CloseHandle(snap);
+            }
+        }
+        let found = map.get(&pid).cloned();
+        guard.0 = Instant::now();
+        guard.1 = map;
+        return found;
+    }
+    None
+}
+
 fn window_info_from_hwnd(hwnd: HWND) -> (String, String) {
     unsafe {
         if hwnd.is_null() {
@@ -1154,6 +1750,12 @@ fn window_info_from_hwnd(hwnd: HWND) -> (String, String) {
                     }
                 }
                 CloseHandle(hproc);
+            }
+            // Fallback when OpenProcess is blocked by game anti-cheat / UAC after game relaunch!
+            if proc_name.is_empty() {
+                if let Some(name) = process_name_via_toolhelp(pid) {
+                    proc_name = name;
+                }
             }
         }
         (proc_name, title)
@@ -1256,21 +1858,61 @@ fn send_background_click(hwnd: HWND, cx: i32, cy: i32, button: MouseButton, doub
     }
 }
 
-fn scope_matches(scope: &ScopeMode, proc_name: &str, title: &str) -> bool {
+fn regex_matches_cached(pattern: &str, text: &str) -> bool {
+    static RE_CACHE: OnceLock<Mutex<HashMap<String, Option<regex::Regex>>>> = OnceLock::new();
+    let cache = RE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 128 {
+            guard.clear();
+        }
+        let entry = guard.entry(pattern.to_string()).or_insert_with(|| {
+            regex::RegexBuilder::new(pattern)
+                .case_insensitive(true)
+                .build()
+                .ok()
+        });
+        return entry.as_ref().map(|re| re.is_match(text)).unwrap_or(false);
+    }
+    false
+}
+
+pub fn scope_matches(scope: &ScopeMode, proc_name: &str, title: &str) -> bool {
     match scope {
         ScopeMode::Global => true,
         ScopeMode::Process {
             process_name,
             window_title,
+            extra_processes,
+            use_regex,
         } => {
-            let p_filter = process_name.trim().to_lowercase();
-            let t_filter = window_title.trim().to_lowercase();
-            if p_filter.is_empty() && t_filter.is_empty() {
+            let mut proc_patterns: Vec<&str> = Vec::new();
+            if !process_name.trim().is_empty() {
+                proc_patterns.push(process_name.trim());
+            }
+            for ep in extra_processes {
+                if !ep.trim().is_empty() {
+                    proc_patterns.push(ep.trim());
+                }
+            }
+            let t_filter = window_title.trim();
+            if proc_patterns.is_empty() && t_filter.is_empty() {
                 return true;
             }
-            let p_ok = !p_filter.is_empty() && proc_name.to_lowercase().contains(&p_filter);
-            let t_ok = !t_filter.is_empty() && title.to_lowercase().contains(&t_filter);
-            p_ok || t_ok
+            if *use_regex {
+                let p_ok = proc_patterns
+                    .iter()
+                    .any(|pat| regex_matches_cached(pat, proc_name));
+                let t_ok = !t_filter.is_empty() && regex_matches_cached(t_filter, title);
+                p_ok || t_ok
+            } else {
+                let proc_l = proc_name.to_lowercase();
+                let title_l = title.to_lowercase();
+                let p_ok = proc_patterns
+                    .iter()
+                    .any(|pat| proc_l.contains(&pat.to_lowercase()));
+                let t_ok = !t_filter.is_empty() && title_l.contains(&t_filter.to_lowercase());
+                p_ok || t_ok
+            }
         }
     }
 }
@@ -1460,6 +2102,7 @@ fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, 
     }
 
     // Master hotkeys (respects master_hotkey_enabled toggle)
+    // Master switch & Pause shortcuts ALWAYS have higher priority than macro rule triggers (#17!)
     if s.profile.master_hotkey_enabled {
         match s.profile.master_hotkey_mode {
             MasterHotkeyMode::Toggle => {
@@ -1469,26 +2112,32 @@ fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, 
                         s.paused = false;
                         s.reset_runtime_keys();
                     }
+                    s.physical_down.remove(&vk);
                     s.last_event = if s.master_enabled { "已開啟".into() } else { "已關閉".into() };
                     if s.master_enabled {
                         crate::osd::show("巨集已開啟", (72, 214, 152));
                     } else {
                         crate::osd::show("巨集已關閉", (235, 96, 112));
                     }
+                    return true;
                 }
             }
             MasterHotkeyMode::SeparateOnOff => {
                 if s.profile.enable_hotkey.matches(vk, ctrl, shift, alt) {
                     s.master_enabled = true;
                     s.paused = false;
+                    s.physical_down.remove(&vk);
                     s.last_event = "已開啟".into();
                     crate::osd::show("巨集已開啟", (72, 214, 152));
+                    return true;
                 } else if s.profile.disable_hotkey.matches(vk, ctrl, shift, alt) {
                     s.master_enabled = false;
                     s.paused = false;
                     s.reset_runtime_keys();
+                    s.physical_down.remove(&vk);
                     s.last_event = "已關閉".into();
                     crate::osd::show("巨集已關閉", (235, 96, 112));
+                    return true;
                 }
             }
         }
@@ -1496,12 +2145,14 @@ fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, 
 
     if s.profile.pause_hotkey_enabled && s.profile.pause_hotkey.matches(vk, ctrl, shift, alt) {
         s.paused = !s.paused;
+        s.physical_down.remove(&vk);
         s.last_event = if s.paused { "已暫停".into() } else { "已恢復".into() };
         if s.paused {
             crate::osd::show("巨集已暫停", (240, 184, 72));
         } else {
             crate::osd::show("巨集已恢復", (72, 214, 152));
         }
+        return true;
     }
 
     if s.clicker.hotkey.matches(vk, ctrl, shift, alt) {
@@ -1519,8 +2170,8 @@ fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, 
     // so macros automatically pause while typing and immediately resume after finishing typing.
 
     // Rule triggers (Toggle & Once)
-    if s.master_enabled && !s.paused && !s.is_typing_now() && s.target_matched {
-        let rules = s.profile.rules.clone();
+    if s.master_enabled && !s.paused && !s.macros_paused_by_typing() && s.target_matched {
+        let rules = s.active_rules_and_bindings().0.to_vec();
         for rule in rules {
             if !rule.enabled {
                 continue;
@@ -1604,6 +2255,17 @@ fn run_key_poller_loop(state_arc: Arc<Mutex<EngineState>>) {
                     .map(|t| t.elapsed() < Duration::from_millis(250))
                     .unwrap_or(false);
 
+                // Self-heal: if keyboard keys are physically pressed while WH_KEYBOARD_LL has been
+                // silent for >3s (e.g. game anti-cheat or restart timeout dropped the hook), request reinstall.
+                let has_kb_press = pressed.iter().any(|&vk| vk > 0x06);
+                if has_kb_press
+                    && s.last_kb_hook_at
+                        .map(|t| t.elapsed() > Duration::from_secs(3))
+                        .unwrap_or(true)
+                {
+                    HOOK_NEEDS_REINSTALL.store(true, Ordering::Relaxed);
+                }
+
                 if !hook_alive_recently {
                     if s.capturing_key {
                         for vk in &pressed {
@@ -1627,16 +2289,35 @@ fn run_key_poller_loop(state_arc: Arc<Mutex<EngineState>>) {
 }
 
 unsafe fn run_hook_loop() {
-    let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), std::ptr::null_mut(), 0);
-    let ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), std::ptr::null_mut(), 0);
+    let mut kb_hook =
+        SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), std::ptr::null_mut(), 0);
+    let mut ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), std::ptr::null_mut(), 0);
     KB_HOOK_OK.store(!kb_hook.is_null(), Ordering::Relaxed);
+
+    // Periodic 2s watchdog timer so dropped hooks can be cleanly reinstalled without restarting YumeKey
+    let timer_id = SetTimer(std::ptr::null_mut(), 0, 2000, None);
 
     let mut msg: MSG = std::mem::zeroed();
     while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+        if msg.message == WM_TIMER && HOOK_NEEDS_REINSTALL.swap(false, Ordering::Relaxed) {
+            if !kb_hook.is_null() {
+                UnhookWindowsHookEx(kb_hook);
+            }
+            if !ms_hook.is_null() {
+                UnhookWindowsHookEx(ms_hook);
+            }
+            kb_hook =
+                SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), std::ptr::null_mut(), 0);
+            ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), std::ptr::null_mut(), 0);
+            KB_HOOK_OK.store(!kb_hook.is_null(), Ordering::Relaxed);
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
+    if timer_id != 0 {
+        KillTimer(std::ptr::null_mut(), timer_id);
+    }
     if !kb_hook.is_null() {
         UnhookWindowsHookEx(kb_hook);
     }
@@ -1695,6 +2376,23 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 let ctrl = has_ctrl(&s.physical_down);
                 let shift = has_shift(&s.physical_down);
                 let alt = alt_flag || has_alt(&s.physical_down) || is_async_down(VK_MENU as u32);
+
+                // Fixed Emergency Panic Hotkeys (ALWAYS active, even if locked/typing/looping!):
+                // Ctrl + Alt + Shift + Q -> Force-quit YumeKey immediately
+                // Ctrl + Alt + Shift + X -> Force-disable macros & release all keys
+                if is_down && !was_down && ctrl && alt && shift {
+                    if vk == KeyCode::Q.to_vk() {
+                        std::process::exit(0);
+                    } else if vk == KeyCode::X.to_vk() {
+                        s.master_enabled = false;
+                        s.paused = false;
+                        s.typing_override_profile = None;
+                        s.reset_runtime_keys();
+                        s.last_event = "🚨 緊急關閉巨集".into();
+                        crate::osd::show("🚨 緊急關閉巨集", (235, 96, 112));
+                        return 1;
+                    }
+                }
 
                 // Release bypass_until_mod_up immediately when physical Alt & Ctrl are released
                 if s.bypass_until_mod_up && is_up && !has_alt(&s.physical_down) && !ctrl {
@@ -1765,7 +2463,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 // Suppress native CapsLock toggle OR Win Start Menu when used as an active macro trigger (#11, #21)
                 let swallow_special = s.master_enabled
                     && !s.paused
-                    && !s.is_typing_now()
+                    && !s.macros_paused_by_typing()
                     && s.target_matched
                     && ((vk == VK_CAPITAL as u32
                         && s.profile
@@ -1928,10 +2626,10 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                         && !was_down
                         && s.master_enabled
                         && !s.paused
-                        && !s.is_typing_now()
+                        && !s.macros_paused_by_typing()
                         && s.target_matched
                     {
-                        let rules = s.profile.rules.clone();
+                        let rules = s.active_rules_and_bindings().0.to_vec();
                         for rule in rules {
                             if !rule.enabled {
                                 continue;
@@ -1980,6 +2678,27 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
                 s.active_window_proc = proc_name;
                 s.active_window_title = title;
                 s.caret_typing = caret_now;
+
+                // Auto-detect foreground window & auto-switch profile (ignore YumeKey's own exe!)
+                if s.auto_switch_profile && !s.active_window_proc.is_empty() {
+                    let my_exe = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+                        .unwrap_or_default();
+                    if s.active_window_proc.to_lowercase() != my_exe {
+                        if let Some((file, _)) = s.all_profile_scopes.iter().find(|(_, sc)| {
+                            !matches!(sc, ScopeMode::Global)
+                                && scope_matches(sc, &s.active_window_proc, &s.active_window_title)
+                        }) {
+                            if *file != s.active_profile_file
+                                && s.pending_profile_switch.as_deref() != Some(file.as_str())
+                            {
+                                s.pending_profile_switch = Some(file.clone());
+                            }
+                        }
+                    }
+                }
+
                 let matched = scope_matches(
                     &s.profile.scope,
                     &s.active_window_proc,
@@ -1987,23 +2706,65 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
                 );
                 if matched != prev_matched {
                     s.reset_runtime_keys();
+                    s.typing_override_profile = None;
                     last_fire.clear();
                     prev_matched = matched;
                 }
                 s.target_matched = matched;
+
+                // Anti-infinite-loop single-level Typing Profile Overlay management:
+                // Only loads when typing starts on a matched target; ALWAYS clears when typing ends or focus leaves!
+                if s.master_enabled && s.target_matched && s.is_typing_now() {
+                    if let TypingBehavior::SwitchProfile(ref target_file) =
+                        s.profile.typing_behavior
+                    {
+                        if !target_file.is_empty() && *target_file != s.active_profile_file {
+                            let need_load = s
+                                .typing_override_profile
+                                .as_ref()
+                                .map(|(f, _)| f != target_file)
+                                .unwrap_or(true);
+                            if need_load {
+                                let path = crate::config::profiles_dir().join(target_file);
+                                if let Ok(data) = std::fs::read_to_string(&path) {
+                                    if let Ok(ov_prof) =
+                                        serde_json::from_str::<MacroProfile>(&data)
+                                    {
+                                        s.typing_override_profile =
+                                            Some((target_file.clone(), ov_prof));
+                                    }
+                                }
+                            }
+                        } else {
+                            s.typing_override_profile = None;
+                        }
+                    } else {
+                        s.typing_override_profile = None;
+                    }
+                } else if s.typing_override_profile.is_some() {
+                    s.typing_override_profile = None;
+                    s.toggle_active.clear();
+                    s.once_queue.clear();
+                }
             }
 
             let bypassed = s.bypass_until_mod_up;
 
-            if s.master_enabled && !s.paused && !s.is_typing_now() && !bypassed && s.target_matched
+            if s.master_enabled
+                && !s.paused
+                && !s.macros_paused_by_typing()
+                && !bypassed
+                && s.target_matched
             {
                 // Hardware ScanCode is always enabled (#9)
                 let use_scancode = true;
-                let bindings = s.profile.key_bindings.clone();
+                let (rules_slice, bindings_slice) = s.active_rules_and_bindings();
+                let rules_owned: Vec<crate::config::MacroRule> = rules_slice.to_vec();
+                let bindings = bindings_slice.to_vec();
 
                 let once_ids: Vec<String> = s.once_queue.drain(..).collect();
                 for id in once_ids {
-                    if let Some(rule) = s.profile.rules.iter().find(|r| r.id == id && r.enabled) {
+                    if let Some(rule) = rules_owned.iter().find(|r| r.id == id && r.enabled) {
                         actions_to_run.push((rule.steps.clone(), bindings.clone(), use_scancode));
                     }
                 }
@@ -2016,7 +2777,7 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
                 };
 
                 let now = Instant::now();
-                for rule in &s.profile.rules {
+                for rule in &rules_owned {
                     if !rule.enabled {
                         continue;
                     }
@@ -2125,7 +2886,7 @@ fn run_clicker_loop(state_arc: Arc<Mutex<EngineState>>) {
 
 fn should_continue_loop(state_arc: &Arc<Mutex<EngineState>>) -> bool {
     if let Ok(s) = state_arc.lock() {
-        s.master_enabled && !s.paused && !s.is_typing_now() && !s.bypass_until_mod_up
+        s.master_enabled && !s.paused && !s.macros_paused_by_typing() && !s.bypass_until_mod_up
     } else {
         false
     }
@@ -2416,6 +3177,47 @@ fn execute_steps(
                 if *ms > 0 {
                     thread::sleep(Duration::from_millis(*ms));
                 }
+            }
+            MacroAction::OpenTarget {
+                target,
+                args,
+                run_as_admin,
+                focus_window_only,
+                delay_ms,
+            } => {
+                open_target_shell(target, args, *run_as_admin, *focus_window_only);
+                if *delay_ms > 0 {
+                    thread::sleep(Duration::from_millis(*delay_ms));
+                }
+                TOTAL_ACTIONS.fetch_add(1, Ordering::Relaxed);
+            }
+            MacroAction::SendText {
+                text,
+                paste_mode,
+                delay_ms,
+            } => {
+                if !text.is_empty() {
+                    if *paste_mode {
+                        let prev = clipboard_get_text();
+                        if clipboard_set_text(text) {
+                            thread::sleep(Duration::from_millis(25));
+                            send_ctrl_v_reliable();
+                            thread::sleep(Duration::from_millis(60));
+                            if let Some(old) = prev {
+                                clipboard_set_text(&old);
+                            }
+                        } else {
+                            // Fallback to direct Unicode typing if clipboard is locked
+                            send_unicode_text(text);
+                        }
+                    } else {
+                        send_unicode_text(text);
+                    }
+                }
+                if *delay_ms > 0 {
+                    thread::sleep(Duration::from_millis(*delay_ms));
+                }
+                TOTAL_ACTIONS.fetch_add(1, Ordering::Relaxed);
             }
         }
         i += 1;
@@ -2766,5 +3568,56 @@ mod tests {
         assert!(is_newer_version("6.0.0", "5.9.9"));
         assert!(!is_newer_version("v5.0.0", "5.0.0"));
         assert!(!is_newer_version("v4.9.9", "5.0.0"));
+    }
+
+    #[test]
+    fn test_scope_multi_exe_and_regex() {
+        let multi = ScopeMode::Process {
+            process_name: "trgame.exe".into(),
+            window_title: String::new(),
+            extra_processes: vec!["notepad.exe".into(), "calc.exe".into()],
+            use_regex: false,
+        };
+        assert!(scope_matches(&multi, "trgame.exe", ""));
+        assert!(scope_matches(&multi, "NOTEPAD.EXE", ""));
+        assert!(!scope_matches(&multi, "chrome.exe", ""));
+
+        let re_scope = ScopeMode::Process {
+            process_name: r"^(trgame|talesrunner)\.exe$".into(),
+            window_title: String::new(),
+            extra_processes: Vec::new(),
+            use_regex: true,
+        };
+        assert!(scope_matches(&re_scope, "trgame.exe", ""));
+        assert!(scope_matches(&re_scope, "TalesRunner.exe", ""));
+        assert!(!scope_matches(&re_scope, "my_trgame.exe", ""));
+    }
+
+    #[test]
+    fn test_typing_guard_behaviors_and_alt_tab_lock() {
+        let mut prof = MacroProfile::empty_blank();
+        prof.typing_guard_enabled = true;
+        prof.typing_behavior = TypingBehavior::PauseMacros;
+        prof.typing_unlock_alt_tab = true;
+
+        let mut s = EngineState::new(
+            prof,
+            AutoClickerConfig::default(),
+            "trgame.json".into(),
+            Vec::new(),
+        );
+        s.target_matched = true;
+        s.master_enabled = true;
+        s.caret_typing = true;
+        assert!(s.macros_paused_by_typing());
+        assert!(!s.is_guard_active());
+
+        // Keep Alt+Tab locked while typing when typing_unlock_alt_tab = false
+        s.profile.typing_unlock_alt_tab = false;
+        assert!(s.is_guard_active());
+
+        // KeepRunning mode does not pause macros while typing
+        s.profile.typing_behavior = TypingBehavior::KeepRunning;
+        assert!(!s.macros_paused_by_typing());
     }
 }

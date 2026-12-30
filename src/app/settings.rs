@@ -16,7 +16,7 @@ use egui::{Rect, RichText, Rounding, Stroke, Vec2};
 use std::time::Instant;
 
 impl YumeKeyApp {
-    /// Lightweight popup menu on top-right of Editor tab bar (#36): 巨集開關 + 巨集錄影
+    /// Lightweight popup menu on top-right of Editor tab bar (圖三): 巨集錄影（含暫停/錄製快捷鍵）+ 預覽顯示模式
     pub(super) fn ui_editor_quick_popup(&mut self, ui: &mut egui::Ui) {
         let t = self.t();
         let pal = self.pal;
@@ -25,78 +25,7 @@ impl YumeKeyApp {
         ui.set_min_width(330.0);
         ui.set_max_width(360.0);
 
-        // Section 1: 巨集開關 (with master hotkey enable/disable checkbox!)
-        ui.horizontal(|ui| {
-            ui.label(pal.styled(t.set_macro_switch, TextRole::Heading2, false));
-            self.hint_icon(ui, "設定總開關、暫停與錄製快捷鍵；取消勾選可停用開關快捷鍵避免誤觸");
-        });
-        ui.add_space(4.0);
-        changed |= ui
-            .checkbox(
-                &mut self.profile.master_hotkey_enabled,
-                t.set_macro_switch_enable,
-            )
-            .changed();
-        ui.add_enabled_ui(self.profile.master_hotkey_enabled, |ui| {
-            ui.horizontal(|ui| {
-                changed |= ui
-                    .radio_value(
-                        &mut self.profile.master_hotkey_mode,
-                        MasterHotkeyMode::Toggle,
-                        t.set_toggle_mode,
-                    )
-                    .changed();
-                changed |= ui
-                    .radio_value(
-                        &mut self.profile.master_hotkey_mode,
-                        MasterHotkeyMode::SeparateOnOff,
-                        t.set_separate_mode,
-                    )
-                    .changed();
-            });
-            ui.add_space(3.0);
-            match self.profile.master_hotkey_mode {
-                MasterHotkeyMode::Toggle => {
-                    ui.horizontal(|ui| {
-                        ui.label("切換鍵:");
-                        let d = self.profile.toggle_hotkey.display();
-                        self.capture_button(ui, CaptureTarget::ToggleHotkey, d);
-                    });
-                }
-                MasterHotkeyMode::SeparateOnOff => {
-                    let en_d = self.profile.enable_hotkey.display();
-                    let dis_d = self.profile.disable_hotkey.display();
-                    ui.horizontal(|ui| {
-                        ui.label(t.set_enable_key);
-                        self.capture_button(ui, CaptureTarget::EnableHotkey, en_d);
-                        ui.add_space(6.0);
-                        ui.label(t.set_disable_key);
-                        self.capture_button(ui, CaptureTarget::DisableHotkey, dis_d);
-                    });
-                }
-            }
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            changed |= ui
-                .checkbox(&mut self.profile.pause_hotkey_enabled, t.set_pause_key)
-                .changed();
-            let pd = self.profile.pause_hotkey.display();
-            self.capture_button(ui, CaptureTarget::PauseHotkey, pd);
-        });
-        ui.horizontal(|ui| {
-            changed |= ui
-                .checkbox(&mut self.profile.record_hotkey_enabled, t.set_record_key)
-                .changed();
-            let rd = self.profile.record_hotkey.display();
-            self.capture_button(ui, CaptureTarget::RecordHotkey, rd);
-        });
-
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        // Section 2: 巨集錄影
+        // Section 1: 巨集錄影（含暫停鍵 & 錄製開關鍵，依圖三設計！）
         ui.horizontal(|ui| {
             ui.label(pal.styled(t.set_recorder_title, TextRole::Heading2, false));
             self.hint_icon(ui, "純單鍵按放會自動優化為點擊步驟，同時按住組合則保留完整按下/鬆開");
@@ -128,12 +57,26 @@ impl YumeKeyApp {
                 self.settings.record_mouse_pos,
             );
         }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            changed |= ui
+                .checkbox(&mut self.profile.pause_hotkey_enabled, t.set_pause_key)
+                .changed();
+            let pd = self.profile.pause_hotkey.display();
+            self.capture_button(ui, CaptureTarget::PauseHotkey, pd);
+            ui.add_space(8.0);
+            changed |= ui
+                .checkbox(&mut self.profile.record_hotkey_enabled, t.set_record_key)
+                .changed();
+            let rd = self.profile.record_hotkey.display();
+            self.capture_button(ui, CaptureTarget::RecordHotkey, rd);
+        });
 
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
 
-        // Section 3: 預覽模式（簡單 / 詳細）
+        // Section 2: 預覽顯示模式（簡單 / 詳細）
         ui.horizontal(|ui| {
             ui.label(pal.styled(t.preview_mode_title, TextRole::Heading2, false));
             self.hint_icon(ui, "簡單模式僅顯示已按下與未按；詳細模式區分按住、按下、鬆開與點擊 4 色");
@@ -176,8 +119,8 @@ impl YumeKeyApp {
 
         match self.settings_sub {
             SettingsSubTab::ThemeZoom => {
-                // 1. Theme Palette Gallery (Diagonal White/Black Auto + 9 themed Mac cards!)
-                pal.card().show(ui, |ui| {
+                // 1. Theme Palette Gallery (4 separated horizontal strips + guide flash highlight!)
+                let theme_card_resp = pal.card().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(pal.styled(t.set_theme_title, TextRole::Heading1, false));
                         self.hint_icon(
@@ -202,60 +145,173 @@ impl YumeKeyApp {
                     let mut picked_theme: Option<ThemeMode> = None;
                     let mut delete_custom: Option<usize> = None;
 
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                        for (mode, name) in &presets {
-                            let selected = self.settings.theme == *mode;
-                            let resp = if *mode == ThemeMode::Auto {
-                                draw_auto_theme_preview_card(ui, name, selected, &pal)
-                            } else {
-                                let preview_pal = Palette::from_mode_with_custom(
-                                    mode,
-                                    &self.settings.custom_themes,
-                                    mono,
-                                );
-                                draw_theme_preview_card(ui, name, &preview_pal, selected, &pal)
-                            };
-                            if resp.clicked() {
-                                picked_theme = Some(mode.clone());
-                            }
-                        }
+                    let is_base = |m: &ThemeMode| {
+                        matches!(m, ThemeMode::Auto | ThemeMode::PureBlack | ThemeMode::PureWhite)
+                    };
 
-                        // User Custom Themes (#35)
-                        for (ci, ct) in self.settings.custom_themes.iter().enumerate() {
-                            let mode = ThemeMode::Custom(ct.name.clone());
-                            let preview_pal = Palette::from_mode_with_custom(
-                                &mode,
-                                &self.settings.custom_themes,
-                                mono,
-                            );
-                            let selected = self.settings.theme == mode;
-                            let resp = draw_theme_preview_card(
-                                ui,
-                                &ct.name,
-                                &preview_pal,
-                                selected,
-                                &pal,
-                            );
-                            if resp.clicked() {
-                                picked_theme = Some(mode);
-                            }
-                            resp.context_menu(|ui| {
-                                if ui.button("編輯此主題").clicked() {
-                                    self.custom_theme_draft = ct.clone();
-                                    self.show_custom_theme_creator = true;
-                                    ui.close_menu();
+                    // Group 1: Auto / PureBlack / PureWhite
+                    egui::ScrollArea::horizontal()
+                        .id_salt("themes_row_base")
+                        .show(ui, |ui| {
+                            if ui.rect_contains_pointer(ui.clip_rect()) {
+                                let dy = ui.input(|i| i.smooth_scroll_delta.y);
+                                if dy.abs() > 0.1 {
+                                    ui.scroll_with_delta(Vec2::new(dy, 0.0));
                                 }
-                                if ui
-                                    .button(RichText::new("刪除此主題").color(pal.danger))
-                                    .clicked()
-                                {
-                                    delete_custom = Some(ci);
-                                    ui.close_menu();
+                            }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                for (mode, name) in presets.iter().filter(|(m, _)| is_base(m)) {
+                                    let selected = self.settings.theme == *mode;
+                                    let resp = if *mode == ThemeMode::Auto {
+                                        draw_auto_theme_preview_card(ui, name, selected, &pal)
+                                    } else {
+                                        let preview_pal = Palette::from_mode_with_custom(
+                                            mode,
+                                            &self.settings.custom_themes,
+                                            mono,
+                                        );
+                                        draw_theme_preview_card(ui, name, &preview_pal, selected, &pal)
+                                    };
+                                    if resp.clicked() {
+                                        picked_theme = Some(mode.clone());
+                                    }
                                 }
                             });
-                        }
-                    });
+                        });
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // Group 2: Light Themes (horizontal strip + vertical wheel scrolls horizontally)
+                    egui::ScrollArea::horizontal()
+                        .id_salt("themes_row_light")
+                        .show(ui, |ui| {
+                            if ui.rect_contains_pointer(ui.clip_rect()) {
+                                let dy = ui.input(|i| i.smooth_scroll_delta.y);
+                                if dy.abs() > 0.1 {
+                                    ui.scroll_with_delta(Vec2::new(dy, 0.0));
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                for (mode, name) in presets.iter().filter(|(m, _)| !is_base(m)) {
+                                    let preview_pal = Palette::from_mode_with_custom(
+                                        mode,
+                                        &self.settings.custom_themes,
+                                        mono,
+                                    );
+                                    if !preview_pal.is_light {
+                                        continue;
+                                    }
+                                    let selected = self.settings.theme == *mode;
+                                    let resp = draw_theme_preview_card(
+                                        ui,
+                                        name,
+                                        &preview_pal,
+                                        selected,
+                                        &pal,
+                                    );
+                                    if resp.clicked() {
+                                        picked_theme = Some(mode.clone());
+                                    }
+                                }
+                            });
+                        });
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // Group 3: Dark Themes (horizontal strip + vertical wheel scrolls horizontally)
+                    egui::ScrollArea::horizontal()
+                        .id_salt("themes_row_dark")
+                        .show(ui, |ui| {
+                            if ui.rect_contains_pointer(ui.clip_rect()) {
+                                let dy = ui.input(|i| i.smooth_scroll_delta.y);
+                                if dy.abs() > 0.1 {
+                                    ui.scroll_with_delta(Vec2::new(dy, 0.0));
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                for (mode, name) in presets.iter().filter(|(m, _)| !is_base(m)) {
+                                    let preview_pal = Palette::from_mode_with_custom(
+                                        mode,
+                                        &self.settings.custom_themes,
+                                        mono,
+                                    );
+                                    if preview_pal.is_light {
+                                        continue;
+                                    }
+                                    let selected = self.settings.theme == *mode;
+                                    let resp = draw_theme_preview_card(
+                                        ui,
+                                        name,
+                                        &preview_pal,
+                                        selected,
+                                        &pal,
+                                    );
+                                    if resp.clicked() {
+                                        picked_theme = Some(mode.clone());
+                                    }
+                                }
+                            });
+                        });
+
+                    // Group 4: User Custom Themes (own horizontal strip + vertical wheel scrolls horizontally)
+                    if !self.settings.custom_themes.is_empty() {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        egui::ScrollArea::horizontal()
+                            .id_salt("themes_row_custom")
+                            .show(ui, |ui| {
+                                if ui.rect_contains_pointer(ui.clip_rect()) {
+                                    let dy = ui.input(|i| i.smooth_scroll_delta.y);
+                                    if dy.abs() > 0.1 {
+                                        ui.scroll_with_delta(Vec2::new(dy, 0.0));
+                                    }
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    for (ci, ct) in self.settings.custom_themes.iter().enumerate() {
+                                        let mode = ThemeMode::Custom(ct.name.clone());
+                                        let preview_pal = Palette::from_mode_with_custom(
+                                            &mode,
+                                            &self.settings.custom_themes,
+                                            mono,
+                                        );
+                                        let selected = self.settings.theme == mode;
+                                        let resp = draw_theme_preview_card(
+                                            ui,
+                                            &ct.name,
+                                            &preview_pal,
+                                            selected,
+                                            &pal,
+                                        );
+                                        if resp.clicked() {
+                                            picked_theme = Some(mode);
+                                        }
+                                        resp.context_menu(|ui| {
+                                            if ui.button("編輯此主題").clicked() {
+                                                self.custom_theme_draft = ct.clone();
+                                                self.show_custom_theme_creator = true;
+                                                ui.close_menu();
+                                            }
+                                            if ui
+                                                .button(RichText::new("刪除此主題").color(pal.danger))
+                                                .clicked()
+                                            {
+                                                delete_custom = Some(ci);
+                                                ui.close_menu();
+                                            }
+                                        });
+                                    }
+                                });
+                            });
+                    }
 
                     if let Some(m) = picked_theme {
                         self.settings.theme = m;
@@ -435,6 +491,15 @@ impl YumeKeyApp {
                             });
                     }
                 });
+                if let Some(("theme", ts)) = self.guide_flash_section {
+                    let el = ts.elapsed().as_secs_f32();
+                    if el < 1.5 {
+                        paint_new_item_glow(ui, theme_card_resp.response.rect, el, &pal);
+                        ctx.request_repaint();
+                    } else {
+                        self.guide_flash_section = None;
+                    }
+                }
 
                 ui.add_space(8.0);
 
@@ -449,14 +514,17 @@ impl YumeKeyApp {
                     let mut scale_changed = false;
                     ui.horizontal(|ui| {
                         ui.label(t.set_text_scale);
-                        scale_changed |= ui
-                            .add(
-                                egui::Slider::new(&mut self.settings.text_scale, 0.85..=1.40)
-                                    .step_by(0.05)
-                                    .custom_formatter(|v, _| format!("{}%", (v * 100.0).round())),
-                            )
-                            .changed();
+                        let sr = ui.add(
+                            egui::Slider::new(&mut self.text_scale_draft, 0.85..=1.40)
+                                .step_by(0.05)
+                                .custom_formatter(|v, _| format!("{}%", (v * 100.0).round())),
+                        );
+                        if sr.drag_stopped() || (sr.lost_focus() && (self.text_scale_draft - self.settings.text_scale).abs() > 0.001) {
+                            self.settings.text_scale = self.text_scale_draft;
+                            scale_changed = true;
+                        }
                         if ui.small_button(t.btn_reset).clicked() {
+                            self.text_scale_draft = 1.0;
                             self.settings.text_scale = 1.0;
                             scale_changed = true;
                         }
@@ -464,21 +532,29 @@ impl YumeKeyApp {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label(t.set_app_scale);
-                        scale_changed |= ui
-                            .add(
-                                egui::Slider::new(&mut self.settings.ui_zoom, 0.85..=1.50)
-                                    .step_by(0.05)
-                                    .custom_formatter(|v, _| {
-                                        // 1.10 is baseline 100%
-                                        format!("{}%", ((v / 1.10) * 100.0).round())
-                                    }),
-                            )
-                            .changed();
+                        let zr = ui.add(
+                            egui::Slider::new(&mut self.ui_zoom_draft, 0.85..=1.50)
+                                .step_by(0.05)
+                                .custom_formatter(|v, _| {
+                                    // 1.10 is baseline 100%
+                                    format!("{}%", ((v / 1.10) * 100.0).round())
+                                }),
+                        );
+                        if zr.drag_stopped() || (zr.lost_focus() && (self.ui_zoom_draft - self.settings.ui_zoom).abs() > 0.001) {
+                            self.settings.ui_zoom = self.ui_zoom_draft;
+                            scale_changed = true;
+                        }
                         if ui.small_button(t.btn_reset).clicked() {
+                            self.ui_zoom_draft = 1.10;
                             self.settings.ui_zoom = 1.10;
                             scale_changed = true;
                         }
                     });
+                    ui.label(
+                        RichText::new("※ 拖拉滑桿後鬆開滑鼠即套用縮放比例")
+                            .size(10.5)
+                            .color(pal.text_muted),
+                    );
                     if scale_changed {
                         self.apply_current_theme(ctx);
                         config::save_settings(&self.settings);
@@ -563,6 +639,23 @@ impl YumeKeyApp {
                                 .color(pal.text_muted),
                         );
                     });
+                    if self.settings.check_updates_on_startup {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.settings.auto_update_silent,
+                                    t.set_auto_update_silent,
+                                )
+                                .changed()
+                            {
+                                config::save_settings(&self.settings);
+                            }
+                            self.hint_icon(
+                                ui,
+                                "勾選後發現新版本時不彈出詢問，直接於背景靜默下載、取代執行檔並自動重啟（保留所有設定檔）",
+                            );
+                        });
+                    }
                 });
 
                 ui.add_space(8.0);
@@ -674,12 +767,6 @@ impl YumeKeyApp {
                     {
                         config::save_settings(&self.settings);
                     }
-                    if ui
-                        .checkbox(&mut self.settings.lightweight_mode, t.set_lightweight_mode)
-                        .changed()
-                    {
-                        config::save_settings(&self.settings);
-                    }
 
                     ui.add_space(8.0);
                     let prof_list: Vec<(String, String)> = self
@@ -715,10 +802,236 @@ impl YumeKeyApp {
                             });
                     });
                 });
+
+                ui.add_space(8.0);
+
+                // Fixed Emergency Panic Hotkeys Card (#4)
+                pal.card().show(ui, |ui| {
+                    ui.label(pal.styled("🚨 固定緊急快捷鍵（不可覆蓋）", TextRole::Heading2, false));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Ctrl + Alt + Shift + Q")
+                                .monospace()
+                                .strong()
+                                .color(pal.dot_off),
+                        );
+                        ui.label(
+                            RichText::new("立即強制關閉整個程式")
+                                .size(11.5)
+                                .color(pal.text_main),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Ctrl + Alt + Shift + X")
+                                .monospace()
+                                .strong()
+                                .color(pal.accent),
+                        );
+                        ui.label(
+                            RichText::new("立即強制關閉所有巨集並釋放按鍵")
+                                .size(11.5)
+                                .color(pal.text_main),
+                        );
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                // Collapsed Advanced Branding Customization (#10)
+                pal.card().show(ui, |ui| {
+                    egui::CollapsingHeader::new(
+                        RichText::new("🔧 進階設定：自訂程式名稱 / 視窗標題 / Logo")
+                            .size(12.5)
+                            .strong()
+                            .color(pal.text_main),
+                    )
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.add_space(4.0);
+                        let mut brand_changed = false;
+
+                        ui.horizontal(|ui| {
+                            ui.label("自訂視窗標題:");
+                            let te = ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.settings.branding.custom_window_title,
+                                )
+                                .desired_width(170.0)
+                                .hint_text("留空預設 YumeKey"),
+                            );
+                            if te.changed() {
+                                brand_changed = true;
+                                let title = if self
+                                    .settings
+                                    .branding
+                                    .custom_window_title
+                                    .trim()
+                                    .is_empty()
+                                {
+                                    "YumeKey".to_string()
+                                } else {
+                                    self.settings
+                                        .branding
+                                        .custom_window_title
+                                        .trim()
+                                        .to_string()
+                                };
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("自訂 Logo 圖示:");
+                            if ui.small_button("📁 選擇圖片").clicked() {
+                                if let Some(p) = rfd::FileDialog::new()
+                                    .add_filter("Image", &["png", "jpg", "jpeg", "ico", "webp"])
+                                    .pick_file()
+                                {
+                                    self.settings.branding.custom_logo_path =
+                                        p.display().to_string();
+                                    self.reload_logo(ctx);
+                                    brand_changed = true;
+                                }
+                            }
+                            if !self.settings.branding.custom_logo_path.is_empty() {
+                                let fname = std::path::Path::new(
+                                    &self.settings.branding.custom_logo_path,
+                                )
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                                ui.label(
+                                    RichText::new(fname).size(11.0).color(pal.text_muted),
+                                );
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("自訂 .exe 檔名:");
+                            let ee = ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.settings.branding.custom_exe_name,
+                                )
+                                .desired_width(140.0)
+                                .hint_text("例如 MyTool.exe"),
+                            );
+                            if ee.changed() {
+                                brand_changed = true;
+                            }
+                            if ui.small_button("套用並重啟").clicked() {
+                                config::save_settings(&self.settings);
+                                match engine::rename_current_exe_and_restart(
+                                    &self.settings.branding.custom_exe_name,
+                                ) {
+                                    Ok(()) => std::process::exit(0),
+                                    Err(e) => self.toast(e),
+                                }
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("↺ 還原預設").clicked() {
+                                self.settings.branding = crate::config::AdvancedBranding::default();
+                                config::save_settings(&self.settings);
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+                                    "YumeKey".to_string(),
+                                ));
+                                self.reload_logo(ctx);
+                                self.toast("已還原預設標題與 Logo");
+                            }
+                            if ui
+                                .small_button("還原檔名為 YumeKey.exe 並重啟")
+                                .clicked()
+                            {
+                                self.settings.branding.custom_exe_name.clear();
+                                config::save_settings(&self.settings);
+                                match engine::rename_current_exe_and_restart("YumeKey.exe") {
+                                    Ok(()) => std::process::exit(0),
+                                    Err(e) => self.toast(e),
+                                }
+                            }
+                        });
+
+                        if brand_changed {
+                            config::save_settings(&self.settings);
+                        }
+                    });
+                });
             }
 
             SettingsSubTab::Hotkeys => {
-                // Global Profile Switch Hotkeys with unified ListSel, marquee, ↑↓/Shift+↑↓, full-row right-click (#4, #6, #7, #10, #11)
+                // 1. Macro Switch Shortcuts Card — single clean horizontal row (圖五!)
+                let sw_card = pal.card().show(ui, |ui| {
+                    let mut sw_changed = false;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(pal.styled(t.set_macro_switch, TextRole::Heading1, false));
+                        self.hint_icon(
+                            ui,
+                            "巨集開關與設定檔快捷鍵的優先度高於所有巨集觸發鍵，按下時不會誤觸巨集",
+                        );
+                        ui.add_space(4.0);
+                        sw_changed |= ui
+                            .checkbox(
+                                &mut self.profile.master_hotkey_enabled,
+                                t.set_macro_switch_enable,
+                            )
+                            .changed();
+                        if self.profile.master_hotkey_enabled {
+                            ui.separator();
+                            sw_changed |= ui
+                                .radio_value(
+                                    &mut self.profile.master_hotkey_mode,
+                                    MasterHotkeyMode::Toggle,
+                                    t.set_toggle_mode,
+                                )
+                                .changed();
+                            sw_changed |= ui
+                                .radio_value(
+                                    &mut self.profile.master_hotkey_mode,
+                                    MasterHotkeyMode::SeparateOnOff,
+                                    t.set_separate_mode,
+                                )
+                                .changed();
+                            ui.separator();
+                            match self.profile.master_hotkey_mode {
+                                MasterHotkeyMode::Toggle => {
+                                    ui.label("切換鍵:");
+                                    let d = self.profile.toggle_hotkey.display();
+                                    self.capture_button(ui, CaptureTarget::ToggleHotkey, d);
+                                }
+                                MasterHotkeyMode::SeparateOnOff => {
+                                    ui.label(t.set_enable_key);
+                                    let d1 = self.profile.enable_hotkey.display();
+                                    self.capture_button(ui, CaptureTarget::EnableHotkey, d1);
+                                    ui.label(t.set_disable_key);
+                                    let d2 = self.profile.disable_hotkey.display();
+                                    self.capture_button(ui, CaptureTarget::DisableHotkey, d2);
+                                }
+                            }
+                        }
+                    });
+                    if sw_changed {
+                        self.sync_and_save();
+                    }
+                });
+                if let Some(("hotkeys", ts)) = self.guide_flash_section {
+                    let el = ts.elapsed().as_secs_f32();
+                    if el < 1.5 {
+                        paint_new_item_glow(ui, sw_card.response.rect, el, &pal);
+                        ctx.request_repaint();
+                    } else {
+                        self.guide_flash_section = None;
+                    }
+                }
+
+                ui.add_space(8.0);
+
+                // 2. Global Profile Switch Shortcuts with unified ListSel, marquee, ↑↓/Shift+↑↓, full-row right-click (#4, #6, #7, #10, #11)
                 let pointer_pos = ui.ctx().input(|i| i.pointer.latest_pos());
                 pal.card().show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -1011,6 +1324,182 @@ impl YumeKeyApp {
                     }
                 });
             }
+
+            SettingsSubTab::Guide => {
+                // Interactive, collapsible, unified-typography Guide with jump-links & flash highlight (#8-#12)
+                let h1 = |txt: &str| RichText::new(txt).size(15.0).strong().color(pal.text_main);
+                let h2 = |txt: &str| RichText::new(txt).size(13.0).strong().color(pal.text_main);
+                let body = |txt: &str| RichText::new(txt).size(11.5).color(pal.text_main);
+                let ex = |txt: &str| RichText::new(txt).size(11.0).color(pal.text_muted);
+
+                pal.card().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if let Some(tex) = &self.logo_texture {
+                            ui.add(
+                                egui::Image::new(tex)
+                                    .fit_to_exact_size(Vec2::splat(46.0))
+                                    .rounding(Rounding::same(10.0)),
+                            );
+                            ui.add_space(10.0);
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(format!("✨ YumeKey v{}", engine::CURRENT_VERSION))
+                                    .size(16.5)
+                                    .strong()
+                                    .color(pal.accent),
+                            );
+                            ui.label(ex("100% 純 AI 製作 · Rust 原生 Windows 巨集與後台滑鼠連點工具 · 純本地免安裝"));
+                        });
+                    });
+                });
+
+                ui.add_space(6.0);
+
+                // Section 1: Fixed Emergency Shortcuts (default OPEN)
+                pal.card().show(ui, |ui| {
+                    egui::CollapsingHeader::new(h1("🚨 固定緊急快捷鍵（任何情況皆生效）"))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new("Ctrl + Alt + Shift + Q").monospace().strong().color(pal.dot_off));
+                                ui.label(body("立即強制結束整個程式"));
+                                ui.add_space(16.0);
+                                ui.label(RichText::new("Ctrl + Alt + Shift + X").monospace().strong().color(pal.accent));
+                                ui.label(body("立即停用所有巨集並釋放按鍵"));
+                            });
+                        });
+                });
+
+                ui.add_space(6.0);
+
+                // Section 2: Interactive Feature Chapters (collapsible sub-levels + horizontal summaries + jump links!)
+                pal.card().show(ui, |ui| {
+                    egui::CollapsingHeader::new(h1("⚡ 核心功能與操作指南"))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.add_space(4.0);
+
+                            // Chapter 1: 巨集系統 (default OPEN)
+                            egui::CollapsingHeader::new(h2("1. 🎮 巨集系統與步驟編輯器"))
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(body("支援長按／切換／一次觸發、遊戲鍵位映射、操作錄影與時間軸鍵盤預覽。"));
+                                        if ui.link(RichText::new("前往巨集編輯器 ↗").size(11.5).color(pal.accent)).clicked() {
+                                            self.tab = super::SurfaceTab::Macro;
+                                            self.macro_sub = super::MacroSubTab::Editor;
+                                        }
+                                    });
+                                    egui::CollapsingHeader::new(RichText::new("📋 步驟類型與範例").size(11.5).strong().color(pal.accent))
+                                        .default_open(false)
+                                        .show(ui, |ui| {
+                                            ui.label(ex("• [+ 遊戲按鍵 / + 按鍵]：支援區分左右 Ctrl/Alt/Shift/Win 與滑鼠側鍵滾輪。"));
+                                            ui.label(ex("• [+ 打開]：開啟檔案、PowerShell、語音輸入（兩階段繞過遊戲鎖 Win）、轉移視窗與管理員啟動。"));
+                                            ui.label(ex("• [+ 文字]：剪貼簿高速貼上（自動還原原剪貼簿）或逐字 Unicode 直接輸入。"));
+                                            ui.label(ex("• [+ Loop / + 等待 / + 座標 / + 備註]：流程迴圈控制與純視覺分段標記。"));
+                                        });
+                                });
+
+                            ui.add_space(3.0);
+
+                            // Chapter 2: 自動偵測 & 指定程式 (default OPEN)
+                            egui::CollapsingHeader::new(h2("2. 🎯 自動偵測 (Auto) 與多選／正則匹配"))
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(body("勾選頂欄 Auto 後依前景視窗自動切換設定檔；新增或重新命名支援單項、多項與正則 (Regex)。"));
+                                        if ui.link(RichText::new("查看正則教學 ↗").size(11.5).color(pal.accent)).clicked() {
+                                            self.show_regex_help_modal = true;
+                                        }
+                                    });
+                                    ui.label(ex("範例：正則輸入 ^(trgame|talesrunner)\\.exe$ 可同時匹配多個執行檔。"));
+                                });
+
+                            ui.add_space(3.0);
+
+                            // Chapter 3: 打字偵測 (default CLOSED)
+                            egui::CollapsingHeader::new(h2("3. ⌨ 打字偵測防干擾"))
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(body("點擊巨集頁左側「打字暫停 ⚙」可選：暫停巨集、保持運作，或單層切換打字專用設定檔（防死循環）。"));
+                                        if ui.link(RichText::new("前往巨集頁 ↗").size(11.5).color(pal.accent)).clicked() {
+                                            self.tab = super::SurfaceTab::Macro;
+                                            self.macro_sub = super::MacroSubTab::List;
+                                        }
+                                    });
+                                    ui.label(ex("提示：可獨立勾選打字期間是否暫時解除「鎖 Alt+Tab」。"));
+                                });
+
+                            ui.add_space(3.0);
+
+                            // Chapter 4: 後台滑鼠連點 (default CLOSED)
+                            egui::CollapsingHeader::new(h2("4. 🖱 後台滑鼠連點"))
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(body("獨立於巨集設定檔，純後台點擊不搶實體滑鼠，支援視窗相對座標與螢幕座標。"));
+                                        if ui.link(RichText::new("前往滑鼠連點 ↗").size(11.5).color(pal.accent)).clicked() {
+                                            self.tab = super::SurfaceTab::Clicker;
+                                        }
+                                    });
+                                });
+
+                            ui.add_space(3.0);
+
+                            // Chapter 5: 外觀主題、快捷鍵與清單操作 (default CLOSED)
+                            egui::CollapsingHeader::new(h2("5. 🎨 主題外觀、快捷鍵與清單操作"))
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(body("13 款 4 分組主題 + 自訂主題；巨集開關與設定檔快捷鍵優先於巨集觸發鍵。"));
+                                        if ui.link(RichText::new("前往主題與縮放 ↗").size(11.5).color(pal.accent)).clicked() {
+                                            self.settings_sub = SettingsSubTab::ThemeZoom;
+                                            self.guide_flash_section = Some(("theme", Instant::now()));
+                                        }
+                                        if ui.link(RichText::new("前往設定檔快捷鍵 ↗").size(11.5).color(pal.accent)).clicked() {
+                                            self.settings_sub = SettingsSubTab::Hotkeys;
+                                            self.guide_flash_section = Some(("hotkeys", Instant::now()));
+                                        }
+                                    });
+                                    ui.label(ex("清單操作：Ctrl 多選 · 空白處框選 · ↑↓／Shift+↑↓ · Space 切換啟用停用 · 雙擊或 F2 重新命名 · Ctrl+Z 復原。"));
+                                });
+                        });
+                });
+
+                ui.add_space(6.0);
+
+                // Section 3: Local Data Structure (default CLOSED + Open Folder link!)
+                pal.card().show(ui, |ui| {
+                    egui::CollapsingHeader::new(h1("📁 本地資料結構（YumeKey_Date/）"))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(ex("純綠色便攜儲存於執行檔同層資料夾："));
+                                if ui.link(RichText::new("📂 打開資料夾 ↗").size(11.5).color(pal.accent)).clicked() {
+                                    let _ = std::process::Command::new("explorer")
+                                        .arg(config::app_data_dir())
+                                        .spawn();
+                                }
+                            });
+                            for (path, desc) in [
+                                ("settings.json", "主題、縮放、語言、更新與使用者偏好（覆蓋內建預設）"),
+                                ("profiles/*.json", "各巨集設定檔（鍵位、步驟、打字規則與備註）"),
+                                ("clickers/*.json", "獨立滑鼠連點座標設定檔"),
+                                ("notes_assets/", "備註分頁插入的本地圖片資源"),
+                            ] {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new(path).monospace().size(11.0).color(pal.accent));
+                                    ui.label(ex(desc));
+                                });
+                            }
+                        });
+                });
+            }
         }
     }
 
@@ -1027,5 +1516,10 @@ impl YumeKeyApp {
         );
         self.pal
             .apply(ctx, self.settings.text_scale, self.settings.ui_zoom);
+        crate::osd::set_theme(
+            (self.pal.bg_card.r(), self.pal.bg_card.g(), self.pal.bg_card.b()),
+            (self.pal.accent.r(), self.pal.accent.g(), self.pal.accent.b()),
+            (self.pal.text_main.r(), self.pal.text_main.g(), self.pal.text_main.b()),
+        );
     }
 }

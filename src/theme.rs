@@ -137,17 +137,21 @@ fn apply_single_hue_monochrome(pal: &mut Palette) {
 }
 
 pub fn preset_theme_list(t: &Strings) -> Vec<(ThemeMode, &'static str)> {
+    // Pinned: Auto, PureBlack, PureWhite; rest strictly sorted by color family (White/Gray -> Red/Pink -> Yellow -> Green -> Blue -> Purple)
     vec![
         (ThemeMode::Auto, t.theme_auto),
         (ThemeMode::PureBlack, t.theme_pure_black),
         (ThemeMode::PureWhite, t.theme_pure_white),
-        (ThemeMode::IcePeakBlue, t.theme_ice_peak),
-        (ThemeMode::DreamViolet, t.theme_dream_violet),
         (ThemeMode::MilkyWhite, t.theme_milky_white),
-        (ThemeMode::ShibaGold, t.theme_shiba_gold),
-        (ThemeMode::MachoPink, t.theme_macho_pink),
-        (ThemeMode::GreenPepper, t.theme_green_pepper),
+        (ThemeMode::GrayCat, t.theme_gray_cat),
         (ThemeMode::DarkReaper, t.theme_dark_reaper),
+        (ThemeMode::MachoPink, t.theme_macho_pink),
+        (ThemeMode::ShibaGold, t.theme_shiba_gold),
+        (ThemeMode::Goblin, t.theme_goblin),
+        (ThemeMode::GreenPepper, t.theme_green_pepper),
+        (ThemeMode::BugcatCapoo, t.theme_bugcat_capoo),
+        (ThemeMode::NightRain, t.theme_night_rain),
+        (ThemeMode::DreamViolet, t.theme_dream_violet),
     ]
 }
 
@@ -252,21 +256,69 @@ impl Palette {
                 danger: Color32::from_rgb(204, 54, 62),
                 is_light: false,
             },
-            // 冰峰藍: fresh, light glacial sky-blue
-            ThemeMode::IcePeakBlue => Self {
-                bg_root: Color32::from_rgb(234, 245, 255),
-                bg_bar: Color32::from_rgb(220, 238, 254),
-                bg_card: Color32::from_rgb(246, 251, 255),
-                bg_row: Color32::from_rgb(226, 241, 254),
-                bg_disabled: Color32::from_rgb(208, 226, 242),
-                border: Color32::from_rgb(174, 210, 240),
-                text_main: Color32::from_rgb(22, 52, 82),
-                text_muted: Color32::from_rgb(84, 124, 160),
-                accent: Color32::from_rgb(64, 162, 242),
-                dot_on: Color32::from_rgb(46, 184, 136),
-                dot_off: Color32::from_rgb(224, 84, 98),
-                danger: Color32::from_rgb(212, 62, 76),
+            // 肺寶: 貓貓蟲咖波 Bugcat Capoo（乾淨雪白底 + 亮天咖波藍 + 暖紙箱淺米邊框）
+            ThemeMode::BugcatCapoo => Self {
+                bg_root: Color32::from_rgb(244, 251, 255),
+                bg_bar: Color32::from_rgb(232, 246, 255),
+                bg_card: Color32::from_rgb(255, 255, 255),
+                bg_row: Color32::from_rgb(238, 249, 255),
+                bg_disabled: Color32::from_rgb(218, 232, 244),
+                border: Color32::from_rgb(156, 212, 246),
+                text_main: Color32::from_rgb(22, 46, 68),
+                text_muted: Color32::from_rgb(86, 126, 158),
+                accent: Color32::from_rgb(56, 182, 248),
+                dot_on: Color32::from_rgb(32, 186, 130),
+                dot_off: Color32::from_rgb(226, 84, 96),
+                danger: Color32::from_rgb(214, 60, 72),
                 is_light: true,
+            },
+            // 夜雨: 憂鬱深夜雨色藍（孤獨微光淺藍點綴深海夜幕）
+            ThemeMode::NightRain => Self {
+                bg_root: Color32::from_rgb(13, 21, 34),
+                bg_bar: Color32::from_rgb(18, 29, 46),
+                bg_card: Color32::from_rgb(23, 36, 56),
+                bg_row: Color32::from_rgb(17, 27, 43),
+                bg_disabled: Color32::from_rgb(10, 16, 26),
+                border: Color32::from_rgb(52, 78, 114),
+                text_main: Color32::from_rgb(224, 238, 252),
+                text_muted: Color32::from_rgb(132, 162, 198),
+                accent: Color32::from_rgb(102, 178, 238),
+                dot_on: Color32::from_rgb(66, 206, 162),
+                dot_off: Color32::from_rgb(226, 98, 114),
+                danger: Color32::from_rgb(210, 66, 82),
+                is_light: false,
+            },
+            // 哥布林: 清新舒服淺薄荷綠底色
+            ThemeMode::Goblin => Self {
+                bg_root: Color32::from_rgb(236, 247, 234),
+                bg_bar: Color32::from_rgb(224, 242, 220),
+                bg_card: Color32::from_rgb(245, 252, 244),
+                bg_row: Color32::from_rgb(228, 244, 225),
+                bg_disabled: Color32::from_rgb(210, 228, 208),
+                border: Color32::from_rgb(162, 204, 158),
+                text_main: Color32::from_rgb(24, 52, 28),
+                text_muted: Color32::from_rgb(84, 120, 86),
+                accent: Color32::from_rgb(68, 166, 86),
+                dot_on: Color32::from_rgb(34, 176, 108),
+                dot_off: Color32::from_rgb(220, 78, 84),
+                danger: Color32::from_rgb(208, 56, 62),
+                is_light: true,
+            },
+            // 灰貓: 暖銀灰貓主調 + 柔粉小鼻頭點綴
+            ThemeMode::GrayCat => Self {
+                bg_root: Color32::from_rgb(34, 34, 39),
+                bg_bar: Color32::from_rgb(42, 42, 49),
+                bg_card: Color32::from_rgb(50, 50, 59),
+                bg_row: Color32::from_rgb(39, 39, 46),
+                bg_disabled: Color32::from_rgb(26, 26, 30),
+                border: Color32::from_rgb(92, 92, 104),
+                text_main: Color32::from_rgb(242, 240, 244),
+                text_muted: Color32::from_rgb(174, 172, 182),
+                accent: Color32::from_rgb(232, 138, 154),
+                dot_on: Color32::from_rgb(76, 208, 152),
+                dot_off: Color32::from_rgb(232, 96, 108),
+                danger: Color32::from_rgb(214, 62, 74),
+                is_light: false,
             },
             // 狗布: warm Shiba-Inu golden cream & amber (#32)
             ThemeMode::ShibaGold => Self {
@@ -1265,6 +1317,9 @@ fn step_duration_preview_ms(step: &MacroStep) -> f64 {
         MacroAction::KeyDown { .. }
         | MacroAction::KeyUp { .. }
         | MacroAction::MouseMoveRel { .. } => 10.0,
+        MacroAction::OpenTarget { delay_ms, .. } | MacroAction::SendText { delay_ms, .. } => {
+            (*delay_ms as f64).max(15.0)
+        }
         MacroAction::LoopStart { .. }
         | MacroAction::LoopEnd
         | MacroAction::Comment { .. } => 0.0,
