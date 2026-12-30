@@ -269,20 +269,6 @@ impl YumeKeyApp {
                                         .response;
 
                                     rule_rects.push((i, row_resp.rect));
-                                    if !child_hit
-                                        && ui.input(|inp| {
-                                            inp.pointer.button_double_clicked(
-                                                egui::PointerButton::Primary,
-                                            )
-                                        })
-                                        && ui
-                                            .input(|inp| inp.pointer.interact_pos())
-                                            .map(|p| row_resp.rect.contains(p))
-                                            .unwrap_or(false)
-                                    {
-                                        self.rename_rule_modal =
-                                            Some((i, self.profile.rules[i].name.clone()));
-                                    }
                                     rule_child_hit.push(child_hit);
                                     if self.scroll_to_item == Some((ListTarget::RuleList, i)) {
                                         row_resp.scroll_to_me(Some(egui::Align::Center));

@@ -1465,7 +1465,7 @@ impl YumeKeyApp {
                                             self.guide_flash_section = Some(("hotkeys", Instant::now()));
                                         }
                                     });
-                                    ui.label(ex("清單操作：Ctrl 多選 · 空白處框選 · ↑↓／Shift+↑↓ · Space 切換啟用停用 · 雙擊或 F2 重新命名 · Ctrl+Z 復原。"));
+                                    ui.label(ex("清單操作：Ctrl 多選 · 空白處框選 · ↑↓／Shift+↑↓ · Space 切換啟用停用 · 右鍵或 F2 重新命名 · Ctrl+Z 復原。"));
                                 });
                         });
                 });

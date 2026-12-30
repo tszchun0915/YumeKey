@@ -2802,17 +2802,6 @@ impl YumeKeyApp {
                         });
 
                     let rr = card_resp.response.rect;
-                    // Double-click macro row to rename (#2)
-                    if !child_hit
-                        && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary))
-                        && ui
-                            .input(|i| i.pointer.interact_pos())
-                            .map(|p| rr.contains(p))
-                            .unwrap_or(false)
-                    {
-                        self.rename_rule_modal =
-                            Some((idx, self.profile.rules[idx].name.clone()));
-                    }
                     row_rects.push((idx, rr));
                     row_child_hit.push(child_hit);
                     if self.scroll_to_item == Some((ListTarget::MacroList, idx)) {
