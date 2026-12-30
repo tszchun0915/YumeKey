@@ -672,19 +672,28 @@ pub fn check_github_release_update() -> Result<Option<UpdateInfo>, String> {
     }
 }
 
-/// Downloads the new `YumeKey.exe` in the background, verifies it is a valid Windows PE binary,
-/// and spawns a hidden updater helper that waits for this process to exit, swaps the binary
-/// (keeping `YumeKey_Date/` untouched), and relaunches YumeKey automatically.
-pub fn download_and_apply_update(exe_url: &str) -> Result<(), String> {
+/// Downloads the new `YumeKey.exe` to `YumeKey.exe.new`, reports stage progress, respects cancellation,
+/// and verifies the downloaded file is a valid Windows PE binary (`MZ` + >= 1 MB).
+pub fn download_update_binary(
+    exe_url: &str,
+    progress: Arc<Mutex<(f32, String)>>,
+    cancel: Arc<AtomicBool>,
+) -> Result<std::path::PathBuf, String> {
+    let set_prog = |p: f32, msg: &str| {
+        if let Ok(mut g) = progress.lock() {
+            *g = (p, msg.to_string());
+        }
+    };
     let exe_path = std::env::current_exe().map_err(|e| format!("無法取得執行檔路徑: {}", e))?;
-    let exe_dir = exe_path
-        .parent()
-        .ok_or_else(|| "無法取得程式目錄".to_string())?;
     let new_path = exe_path.with_extension("exe.new");
-    let bak_path = exe_path.with_extension("exe.bak");
     let _ = std::fs::remove_file(&new_path);
 
-    let out = hidden_cmd("curl.exe")
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消更新".to_string());
+    }
+    set_prog(0.18, "正在連線至 GitHub 下載新版本...");
+
+    let mut child = hidden_cmd("curl.exe")
         .args([
             "-fsSL",
             "--max-time",
@@ -695,15 +704,46 @@ pub fn download_and_apply_update(exe_url: &str) -> Result<(), String> {
             &new_path.to_string_lossy(),
             exe_url,
         ])
-        .output()
+        .spawn()
         .map_err(|e| format!("下載失敗: {}", e))?;
 
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&new_path);
-        return Err("下載新版本失敗，請檢查網路連線".to_string());
+    let mut pct = 0.22_f32;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&new_path);
+            return Err("已取消更新".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    let _ = std::fs::remove_file(&new_path);
+                    return Err("下載新版本失敗，請檢查網路連線".to_string());
+                }
+                break;
+            }
+            Ok(None) => {
+                let bytes = std::fs::metadata(&new_path).map(|m| m.len()).unwrap_or(0);
+                let est = (bytes as f32 / 8_400_000.0).clamp(0.0, 0.72);
+                pct = (0.20 + est).max(pct).min(0.88);
+                let mb = bytes as f32 / (1024.0 * 1024.0);
+                set_prog(pct, &format!("正在下載新版本... ({:.2} MB)", mb));
+                thread::sleep(Duration::from_millis(120));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&new_path);
+                return Err(format!("下載發生錯誤: {}", e));
+            }
+        }
     }
 
-    // Verify valid Windows PE binary (MZ magic + > 1 MB) before ever touching the live .exe
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&new_path);
+        return Err("已取消更新".to_string());
+    }
+
+    set_prog(0.92, "正在驗證新版本檔案完整性...");
     let meta = std::fs::metadata(&new_path).map_err(|_| "下載檔案無效".to_string())?;
     if meta.len() < 1_000_000 {
         let _ = std::fs::remove_file(&new_path);
@@ -720,9 +760,29 @@ pub fn download_and_apply_update(exe_url: &str) -> Result<(), String> {
         return Err("無法讀取下載檔案".to_string());
     }
 
-    // Spawn hidden PowerShell updater that waits for current PID, swaps exe, and relaunches
+    set_prog(1.0, "下載完成，準備套用更新！");
+    Ok(new_path)
+}
+
+/// Spawns hidden PowerShell helper that waits for this process to exit, swaps `YumeKey.exe`
+/// (keeping `YumeKey_Date/` untouched), and optionally relaunches `YumeKey.exe`.
+pub fn apply_downloaded_update(
+    new_path: &std::path::Path,
+    auto_relaunch: bool,
+) -> Result<(), String> {
+    let exe_path = std::env::current_exe().map_err(|e| format!("無法取得執行檔路徑: {}", e))?;
+    let exe_dir = exe_path
+        .parent()
+        .ok_or_else(|| "無法取得程式目錄".to_string())?;
+    let bak_path = exe_path.with_extension("exe.bak");
+
     let pid = std::process::id();
     let esc = |p: &std::path::Path| p.to_string_lossy().replace('\'', "''");
+    let launch_cmd = if auto_relaunch {
+        "Start-Process -FilePath $exe -WorkingDirectory $dir;"
+    } else {
+        ""
+    };
     let ps_script = format!(
         "$p={pid}; $exe='{exe}'; $new='{newp}'; $bak='{bak}'; $dir='{dir}'; \
          for($i=0;$i -lt 60;$i++){{ if(-not (Get-Process -Id $p -ErrorAction SilentlyContinue)){{ break }}; Start-Sleep -Milliseconds 250 }}; \
@@ -732,19 +792,19 @@ pub fn download_and_apply_update(exe_url: &str) -> Result<(), String> {
            Move-Item -LiteralPath $exe -Destination $bak -Force; \
            Move-Item -LiteralPath $new -Destination $exe -Force; \
            Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue; \
-           Start-Process -FilePath $exe -WorkingDirectory $dir; \
+           {launch} \
          }} catch {{ \
            if((Test-Path $bak) -and -not (Test-Path $exe)){{ Move-Item -LiteralPath $bak -Destination $exe -Force -ErrorAction SilentlyContinue }}; \
          }}",
         pid = pid,
         exe = esc(&exe_path),
-        newp = esc(&new_path),
+        newp = esc(new_path),
         bak = esc(&bak_path),
         dir = esc(exe_dir),
+        launch = launch_cmd,
     );
 
     const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     std::process::Command::new("powershell.exe")
         .args([
             "-NoProfile",

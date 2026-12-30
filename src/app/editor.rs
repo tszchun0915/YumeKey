@@ -861,7 +861,7 @@ impl YumeKeyApp {
                                     text: String::new(),
                                 })]);
                             }
-                            if ui.small_button("+ 打開").clicked() {
+                            if ui.small_button(t.editor_add_open).clicked() {
                                 add_steps = Some(vec![MacroStep::new(MacroAction::OpenTarget {
                                     target: "ms-screenclip:".to_string(),
                                     args: String::new(),
@@ -870,7 +870,7 @@ impl YumeKeyApp {
                                     delay_ms: def_delay,
                                 })]);
                             }
-                            if ui.small_button("+ 文字").clicked() {
+                            if ui.small_button(t.editor_add_text).clicked() {
                                 add_steps = Some(vec![MacroStep::new(MacroAction::SendText {
                                     text: String::new(),
                                     paste_mode: true,
@@ -1141,7 +1141,7 @@ impl YumeKeyApp {
                                                                 release_ms,
                                                             } => {
                                                                 ui.label(
-                                                                    RichText::new("遊戲按鍵")
+                                                                    RichText::new(t.step_game_key)
                                                                         .size(12.0)
                                                                         .color(pal.dot_on),
                                                                 );
@@ -1168,6 +1168,7 @@ impl YumeKeyApp {
                                                                     ui,
                                                                     format!("npm_{}_{}", ridx, sidx),
                                                                     press_mode,
+                                                                    t,
                                                                     &mut changed,
                                                                 ) {
                                                                     child_hit = true;
@@ -1182,6 +1183,7 @@ impl YumeKeyApp {
                                                                     hold_ms,
                                                                     release_ms,
                                                                     &pal,
+                                                                    t,
                                                                     &mut changed,
                                                                     &mut delay_recorded,
                                                                 ) {
@@ -1197,7 +1199,7 @@ impl YumeKeyApp {
                                                                 release_ms,
                                                             } => {
                                                                 ui.label(
-                                                                    RichText::new("按鍵")
+                                                                    RichText::new(t.step_key)
                                                                         .size(12.0)
                                                                         .color(pal.accent),
                                                                 );
@@ -1227,6 +1229,7 @@ impl YumeKeyApp {
                                                                             ridx, sidx
                                                                         ),
                                                                         press_mode,
+                                                                        t,
                                                                         &mut changed,
                                                                     )
                                                                 {
@@ -1242,6 +1245,7 @@ impl YumeKeyApp {
                                                                     hold_ms,
                                                                     release_ms,
                                                                     &pal,
+                                                                    t,
                                                                     &mut changed,
                                                                     &mut delay_recorded,
                                                                 ) {
@@ -1250,7 +1254,7 @@ impl YumeKeyApp {
                                                             }
                                                             MacroAction::KeyDown { combo } => {
                                                                 ui.label(
-                                                                    RichText::new("按住")
+                                                                    RichText::new(t.step_press_down)
                                                                         .size(12.0)
                                                                         .color(pal.accent),
                                                                 );
@@ -1265,7 +1269,7 @@ impl YumeKeyApp {
                                                             }
                                                             MacroAction::KeyUp { combo } => {
                                                                 ui.label(
-                                                                    RichText::new("鬆開")
+                                                                    RichText::new(t.step_press_up)
                                                                         .size(12.0)
                                                                         .color(pal.accent),
                                                                 );
@@ -1322,6 +1326,7 @@ impl YumeKeyApp {
                                                                             ridx, sidx
                                                                         ),
                                                                         press_mode,
+                                                                        t,
                                                                         &mut changed,
                                                                     )
                                                                 {
@@ -1330,14 +1335,14 @@ impl YumeKeyApp {
                                                                 let d1 = ui.add(
                                                                     egui::DragValue::new(count)
                                                                         .range(1..=1000)
-                                                                        .suffix("次"),
+                                                                        .suffix(t.step_times_suffix),
                                                                 );
                                                                 if d1.hovered() {
                                                                     child_hit = true;
                                                                 }
                                                                 changed |= d1.changed();
                                                                 ui.label(
-                                                                    RichText::new("等待")
+                                                                    RichText::new(t.step_wait)
                                                                         .size(11.0)
                                                                         .color(pal.text_muted),
                                                                 );
@@ -1382,6 +1387,7 @@ impl YumeKeyApp {
                                                                     ui,
                                                                     format!("mpm_{}_{}", ridx, sidx),
                                                                     press_mode,
+                                                                    t,
                                                                     &mut changed,
                                                                 ) {
                                                                     child_hit = true;
@@ -1396,7 +1402,7 @@ impl YumeKeyApp {
                                                                     changed |= ck.changed();
                                                                 }
                                                                 ui.label(
-                                                                    RichText::new("等待")
+                                                                    RichText::new(t.step_wait)
                                                                         .size(11.0)
                                                                         .color(pal.text_muted),
                                                                 );
@@ -2206,15 +2212,20 @@ fn render_tap_down_up_fields(
     hold_ms: &mut u64,
     release_ms: &mut u64,
     pal: &crate::theme::Palette,
+    t: &'static crate::i18n::Strings,
     changed: &mut bool,
     delay_recorded: &mut Option<u64>,
 ) -> bool {
     let mut hit = false;
     if is_scroll {
-        let r1 = ui.add(egui::DragValue::new(count).range(1..=1000).suffix("次"));
+        let r1 = ui.add(
+            egui::DragValue::new(count)
+                .range(1..=1000)
+                .suffix(t.step_times_suffix),
+        );
         hit |= r1.hovered();
         *changed |= r1.changed();
-        ui.label(RichText::new("等待").size(11.0).color(pal.text_muted));
+        ui.label(RichText::new(t.step_wait).size(11.0).color(pal.text_muted));
         let r2 = ui.add(
             egui::DragValue::new(release_ms)
                 .range(0..=10000)
@@ -2230,14 +2241,14 @@ fn render_tap_down_up_fields(
 
     match press_mode {
         PressMode::Tap => {
-            ui.label(RichText::new("按下").size(11.0).color(pal.text_muted));
+            ui.label(RichText::new(t.step_hold).size(11.0).color(pal.text_muted));
             let r1 = ui.add(egui::DragValue::new(hold_ms).range(0..=10000).suffix("ms"));
             hit |= r1.hovered();
             if r1.changed() {
                 *changed = true;
                 *delay_recorded = Some(*hold_ms);
             }
-            ui.label(RichText::new("等待").size(11.0).color(pal.text_muted));
+            ui.label(RichText::new(t.step_wait).size(11.0).color(pal.text_muted));
             let r2 = ui.add(
                 egui::DragValue::new(release_ms)
                     .range(0..=10000)
@@ -2249,25 +2260,31 @@ fn render_tap_down_up_fields(
                 *delay_recorded = Some(*release_ms);
             }
             let rm_lbl = match repeat_mode {
-                TapRepeatMode::Count => "次數",
-                TapRepeatMode::DurationMs => "時間",
+                TapRepeatMode::Count => t.step_repeat_count,
+                TapRepeatMode::DurationMs => t.step_repeat_time,
             };
             let cb = egui::ComboBox::from_id_salt(id)
                 .selected_text(RichText::new(rm_lbl).size(11.5))
-                .width(50.0)
+                .width(56.0)
                 .show_ui(ui, |ui| {
                     *changed |= ui
-                        .selectable_value(repeat_mode, TapRepeatMode::Count, "次數")
+                        .selectable_value(repeat_mode, TapRepeatMode::Count, t.step_repeat_count)
                         .changed();
                     *changed |= ui
-                        .selectable_value(repeat_mode, TapRepeatMode::DurationMs, "時間")
+                        .selectable_value(
+                            repeat_mode,
+                            TapRepeatMode::DurationMs,
+                            t.step_repeat_time,
+                        )
                         .changed();
                 });
             hit |= cb.response.hovered();
             let r3 = match repeat_mode {
-                TapRepeatMode::Count => {
-                    ui.add(egui::DragValue::new(count).range(1..=10000).suffix("次"))
-                }
+                TapRepeatMode::Count => ui.add(
+                    egui::DragValue::new(count)
+                        .range(1..=10000)
+                        .suffix(t.step_times_suffix),
+                ),
                 TapRepeatMode::DurationMs => {
                     ui.add(egui::DragValue::new(count).range(1..=3600000).suffix("ms"))
                 }
@@ -2276,7 +2293,7 @@ fn render_tap_down_up_fields(
             *changed |= r3.changed();
         }
         PressMode::Down => {
-            ui.label(RichText::new("等待").size(11.0).color(pal.text_muted));
+            ui.label(RichText::new(t.step_wait).size(11.0).color(pal.text_muted));
             let r1 = ui.add(egui::DragValue::new(hold_ms).range(0..=10000).suffix("ms"));
             hit |= r1.hovered();
             if r1.changed() {
@@ -2285,7 +2302,7 @@ fn render_tap_down_up_fields(
             }
         }
         PressMode::Up => {
-            ui.label(RichText::new("等待").size(11.0).color(pal.text_muted));
+            ui.label(RichText::new(t.step_wait).size(11.0).color(pal.text_muted));
             let r1 = ui.add(
                 egui::DragValue::new(release_ms)
                     .range(0..=10000)

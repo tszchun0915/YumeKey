@@ -807,7 +807,7 @@ impl YumeKeyApp {
 
                 // Fixed Emergency Panic Hotkeys Card (#4)
                 pal.card().show(ui, |ui| {
-                    ui.label(pal.styled("🚨 固定緊急快捷鍵（不可覆蓋）", TextRole::Heading2, false));
+                    ui.label(pal.styled(t.set_panic_title, TextRole::Heading2, false));
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label(
@@ -817,7 +817,7 @@ impl YumeKeyApp {
                                 .color(pal.dot_off),
                         );
                         ui.label(
-                            RichText::new("立即強制關閉整個程式")
+                            RichText::new(t.set_panic_quit)
                                 .size(11.5)
                                 .color(pal.text_main),
                         );
@@ -830,7 +830,7 @@ impl YumeKeyApp {
                                 .color(pal.accent),
                         );
                         ui.label(
-                            RichText::new("立即強制關閉所有巨集並釋放按鍵")
+                            RichText::new(t.set_panic_stop)
                                 .size(11.5)
                                 .color(pal.text_main),
                         );
@@ -842,7 +842,7 @@ impl YumeKeyApp {
                 // Collapsed Advanced Branding Customization (#10)
                 pal.card().show(ui, |ui| {
                     egui::CollapsingHeader::new(
-                        RichText::new("🔧 進階設定：自訂程式名稱 / 視窗標題 / Logo")
+                        RichText::new(t.set_adv_branding_header)
                             .size(12.5)
                             .strong()
                             .color(pal.text_main),
@@ -1349,7 +1349,7 @@ impl YumeKeyApp {
                                     .strong()
                                     .color(pal.accent),
                             );
-                            ui.label(ex("100% 純 AI 製作 · Rust 原生 Windows 巨集與後台滑鼠連點工具 · 純本地免安裝"));
+                            ui.label(ex(t.guide_subtitle));
                         });
                     });
                 });
@@ -1358,17 +1358,17 @@ impl YumeKeyApp {
 
                 // Section 1: Fixed Emergency Shortcuts (default OPEN)
                 pal.card().show(ui, |ui| {
-                    egui::CollapsingHeader::new(h1("🚨 固定緊急快捷鍵（任何情況皆生效）"))
+                    egui::CollapsingHeader::new(h1(t.set_panic_title))
                         .default_open(true)
                         .show(ui, |ui| {
                             ui.add_space(2.0);
                             ui.horizontal(|ui| {
                                 ui.add_space(6.0);
                                 ui.label(RichText::new("Ctrl + Alt + Shift + Q").monospace().strong().color(pal.dot_off));
-                                ui.label(body("立即強制結束整個程式"));
+                                ui.label(body(t.set_panic_quit));
                                 ui.add_space(16.0);
                                 ui.label(RichText::new("Ctrl + Alt + Shift + X").monospace().strong().color(pal.accent));
-                                ui.label(body("立即停用所有巨集並釋放按鍵"));
+                                ui.label(body(t.set_panic_stop));
                             });
                         });
                 });
@@ -1377,72 +1377,62 @@ impl YumeKeyApp {
 
                 // Section 2: Interactive Feature Chapters (collapsible sub-levels + horizontal summaries + jump links!)
                 pal.card().show(ui, |ui| {
-                    egui::CollapsingHeader::new(h1("⚡ 核心功能與操作指南"))
+                    egui::CollapsingHeader::new(h1(t.guide_core_title))
                         .default_open(true)
                         .show(ui, |ui| {
                             ui.add_space(4.0);
 
-                            // Chapter 1: 巨集系統 (default OPEN)
-                            egui::CollapsingHeader::new(h2("1. 🎮 巨集系統與步驟編輯器"))
+                            // Chapter 1: Macro System (default OPEN)
+                            egui::CollapsingHeader::new(h2(t.guide_ch1_title))
                                 .default_open(true)
                                 .show(ui, |ui| {
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.label(body("支援長按／切換／一次觸發、遊戲鍵位映射、操作錄影與時間軸鍵盤預覽。"));
-                                        if ui.link(RichText::new("前往巨集編輯器 ↗").size(11.5).color(pal.accent)).clicked() {
+                                        ui.label(body(t.guide_ch1_desc));
+                                        if ui.link(RichText::new(format!("{} ↗", t.nav_editor)).size(11.5).color(pal.accent)).clicked() {
                                             self.tab = super::SurfaceTab::Macro;
                                             self.macro_sub = super::MacroSubTab::Editor;
                                         }
                                     });
-                                    egui::CollapsingHeader::new(RichText::new("📋 步驟類型與範例").size(11.5).strong().color(pal.accent))
-                                        .default_open(false)
-                                        .show(ui, |ui| {
-                                            ui.label(ex("• [+ 遊戲按鍵 / + 按鍵]：支援區分左右 Ctrl/Alt/Shift/Win 與滑鼠側鍵滾輪。"));
-                                            ui.label(ex("• [+ 打開]：開啟檔案、PowerShell、語音輸入（兩階段繞過遊戲鎖 Win）、轉移視窗與管理員啟動。"));
-                                            ui.label(ex("• [+ 文字]：剪貼簿高速貼上（自動還原原剪貼簿）或逐字 Unicode 直接輸入。"));
-                                            ui.label(ex("• [+ Loop / + 等待 / + 座標 / + 備註]：流程迴圈控制與純視覺分段標記。"));
-                                        });
                                 });
 
                             ui.add_space(3.0);
 
-                            // Chapter 2: 自動偵測 & 指定程式 (default OPEN)
-                            egui::CollapsingHeader::new(h2("2. 🎯 自動偵測 (Auto) 與多選／正則匹配"))
+                            // Chapter 2: Auto-Detect & Regex (default OPEN)
+                            egui::CollapsingHeader::new(h2(t.guide_ch2_title))
                                 .default_open(true)
                                 .show(ui, |ui| {
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.label(body("勾選頂欄 Auto 後依前景視窗自動切換設定檔；新增或重新命名支援單項、多項與正則 (Regex)。"));
-                                        if ui.link(RichText::new("查看正則教學 ↗").size(11.5).color(pal.accent)).clicked() {
+                                        ui.label(body(t.guide_ch2_desc));
+                                        if ui.link(RichText::new("Regex ↗").size(11.5).color(pal.accent)).clicked() {
                                             self.show_regex_help_modal = true;
                                         }
                                     });
-                                    ui.label(ex("範例：正則輸入 ^(trgame|talesrunner)\\.exe$ 可同時匹配多個執行檔。"));
                                 });
 
                             ui.add_space(3.0);
 
-                            // Chapter 3: 打字偵測 (default CLOSED)
-                            egui::CollapsingHeader::new(h2("3. ⌨ 打字偵測防干擾"))
+                            // Chapter 3: Typing Detection (default CLOSED)
+                            egui::CollapsingHeader::new(h2(t.guide_ch3_title))
                                 .default_open(false)
                                 .show(ui, |ui| {
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.label(body("點擊巨集頁左側「打字暫停 ⚙」可選：暫停巨集、保持運作，或單層切換打字專用設定檔（防死循環）。"));
-                                        if ui.link(RichText::new("前往巨集頁 ↗").size(11.5).color(pal.accent)).clicked() {
+                                        ui.label(body(t.guide_ch3_desc));
+                                        if ui.link(RichText::new(format!("{} ↗", t.nav_macro)).size(11.5).color(pal.accent)).clicked() {
                                             self.tab = super::SurfaceTab::Macro;
                                             self.macro_sub = super::MacroSubTab::List;
                                         }
                                     });
-                                    ui.label(ex("提示：可獨立勾選打字期間是否暫時解除「鎖 Alt+Tab」。"));
                                 });
 
                             ui.add_space(3.0);
 
-                            // Chapter 4: 後台滑鼠連點 (default CLOSED)
-                            egui::CollapsingHeader::new(h2("4. 🖱 後台滑鼠連點"))
+                            // Chapter 4: Background Auto-Clicker (default CLOSED)
+                            egui::CollapsingHeader::new(h2(t.guide_ch4_title))
                                 .default_open(false)
                                 .show(ui, |ui| {
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.label(body("獨立於巨集設定檔，純後台點擊不搶實體滑鼠，支援視窗相對座標與螢幕座標。"));
-                                        if ui.link(RichText::new("前往滑鼠連點 ↗").size(11.5).color(pal.accent)).clicked() {
+                                        ui.label(body(t.guide_ch4_desc));
+                                        if ui.link(RichText::new(format!("{} ↗", t.nav_clicker)).size(11.5).color(pal.accent)).clicked() {
                                             self.tab = super::SurfaceTab::Clicker;
                                         }
                                     });
@@ -1450,22 +1440,21 @@ impl YumeKeyApp {
 
                             ui.add_space(3.0);
 
-                            // Chapter 5: 外觀主題、快捷鍵與清單操作 (default CLOSED)
-                            egui::CollapsingHeader::new(h2("5. 🎨 主題外觀、快捷鍵與清單操作"))
+                            // Chapter 5: Themes & Shortcuts (default CLOSED)
+                            egui::CollapsingHeader::new(h2(t.guide_ch5_title))
                                 .default_open(false)
                                 .show(ui, |ui| {
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.label(body("13 款 4 分組主題 + 自訂主題；巨集開關與設定檔快捷鍵優先於巨集觸發鍵。"));
-                                        if ui.link(RichText::new("前往主題與縮放 ↗").size(11.5).color(pal.accent)).clicked() {
+                                        ui.label(body(t.guide_ch5_desc));
+                                        if ui.link(RichText::new(format!("{} ↗", t.set_tab_theme)).size(11.5).color(pal.accent)).clicked() {
                                             self.settings_sub = SettingsSubTab::ThemeZoom;
                                             self.guide_flash_section = Some(("theme", Instant::now()));
                                         }
-                                        if ui.link(RichText::new("前往設定檔快捷鍵 ↗").size(11.5).color(pal.accent)).clicked() {
+                                        if ui.link(RichText::new(format!("{} ↗", t.set_tab_hotkeys)).size(11.5).color(pal.accent)).clicked() {
                                             self.settings_sub = SettingsSubTab::Hotkeys;
                                             self.guide_flash_section = Some(("hotkeys", Instant::now()));
                                         }
                                     });
-                                    ui.label(ex("清單操作：Ctrl 多選 · 空白處框選 · ↑↓／Shift+↑↓ · Space 切換啟用停用 · 右鍵或 F2 重新命名 · Ctrl+Z 復原。"));
                                 });
                         });
                 });
@@ -1474,22 +1463,21 @@ impl YumeKeyApp {
 
                 // Section 3: Local Data Structure (default CLOSED + Open Folder link!)
                 pal.card().show(ui, |ui| {
-                    egui::CollapsingHeader::new(h1("📁 本地資料結構（YumeKey_Date/）"))
+                    egui::CollapsingHeader::new(h1(t.guide_data_title))
                         .default_open(false)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(ex("純綠色便攜儲存於執行檔同層資料夾："));
-                                if ui.link(RichText::new("📂 打開資料夾 ↗").size(11.5).color(pal.accent)).clicked() {
+                                if ui.link(RichText::new(t.guide_open_folder).size(11.5).color(pal.accent)).clicked() {
                                     let _ = std::process::Command::new("explorer")
                                         .arg(config::app_data_dir())
                                         .spawn();
                                 }
                             });
                             for (path, desc) in [
-                                ("settings.json", "主題、縮放、語言、更新與使用者偏好（覆蓋內建預設）"),
-                                ("profiles/*.json", "各巨集設定檔（鍵位、步驟、打字規則與備註）"),
-                                ("clickers/*.json", "獨立滑鼠連點座標設定檔"),
-                                ("notes_assets/", "備註分頁插入的本地圖片資源"),
+                                ("settings.json", "App preferences, theme & language"),
+                                ("profiles/*.json", "Macro profiles, keybinds & notes"),
+                                ("clickers/*.json", "Background auto-clicker presets"),
+                                ("notes_assets/", "Embedded images for Notes tab"),
                             ] {
                                 ui.horizontal(|ui| {
                                     ui.add_space(8.0);

@@ -296,7 +296,13 @@ pub struct YumeKeyApp {
     pub(super) update_check_manual: bool,
     pub(super) update_checking: bool,
     pub(super) update_downloading: bool,
-    pub(super) update_apply_rx: Arc<Mutex<Option<Result<(), String>>>>,
+    pub(super) update_auto_relaunch: bool,
+    pub(super) update_progress: Arc<Mutex<(f32, String)>>,
+    pub(super) update_cancel: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) update_downloaded_path: Option<std::path::PathBuf>,
+    pub(super) update_apply_rx: Arc<Mutex<Option<Result<std::path::PathBuf, String>>>>,
+    pub(super) show_update_modal: bool,
+    pub(super) update_modal_version: String,
     pub(super) ui_zoom_draft: f32,
     pub(super) text_scale_draft: f32,
     // Modals & system states
@@ -488,7 +494,13 @@ impl YumeKeyApp {
             update_check_manual: false,
             update_checking,
             update_downloading: false,
+            update_auto_relaunch: true,
+            update_progress: Arc::new(Mutex::new((0.0, String::new()))),
+            update_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            update_downloaded_path: None,
             update_apply_rx,
+            show_update_modal: false,
+            update_modal_version: String::new(),
             ui_zoom_draft,
             text_scale_draft,
             rename_draft,
@@ -533,6 +545,30 @@ impl YumeKeyApp {
 
     pub(super) fn t(&self) -> &'static Strings {
         i18n::tr(self.settings.language)
+    }
+
+    fn start_update_download(&mut self, version: String, exe_url: String) {
+        if self.update_downloading {
+            return;
+        }
+        self.update_downloading = true;
+        self.show_update_modal = true;
+        self.update_modal_version = version;
+        self.update_downloaded_path = None;
+        self.update_cancel
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut p) = self.update_progress.lock() {
+            *p = (0.05, "準備下載更新...".to_string());
+        }
+        let slot = Arc::clone(&self.update_apply_rx);
+        let prog = Arc::clone(&self.update_progress);
+        let cancel = Arc::clone(&self.update_cancel);
+        std::thread::spawn(move || {
+            let res = engine::download_update_binary(&exe_url, prog, cancel);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(res);
+            }
+        });
     }
 
     pub(super) fn trigger_update_check(&mut self, manual: bool) {
@@ -1123,16 +1159,8 @@ impl YumeKeyApp {
             match res {
                 Ok(Some(info)) => {
                     if self.settings.auto_update_silent && !self.update_downloading {
-                        // Silent auto-update without prompting (#14)
-                        self.update_downloading = true;
-                        let slot = Arc::clone(&self.update_apply_rx);
-                        let exe_url = info.exe_url.clone();
-                        std::thread::spawn(move || {
-                            let res = engine::download_and_apply_update(&exe_url);
-                            if let Ok(mut g) = slot.lock() {
-                                *g = Some(res);
-                            }
-                        });
+                        self.available_update = Some(info.clone());
+                        self.start_update_download(info.version, info.exe_url);
                     } else {
                         self.update_banner_dismissed = false;
                         self.available_update = Some(info);
@@ -1155,7 +1183,7 @@ impl YumeKeyApp {
             }
         }
 
-        // Poll in-app background download & self-update result
+        // Poll in-app background download result -> auto-relaunch or wait for user confirmation (#2)
         let apply_done = if let Ok(mut g) = self.update_apply_rx.lock() {
             g.take()
         } else {
@@ -1164,11 +1192,22 @@ impl YumeKeyApp {
         if let Some(res) = apply_done {
             self.update_downloading = false;
             match res {
-                Ok(()) => {
-                    config::save_settings(&self.settings);
-                    std::process::exit(0);
+                Ok(new_path) => {
+                    if self.update_auto_relaunch {
+                        config::save_settings(&self.settings);
+                        match engine::apply_downloaded_update(&new_path, true) {
+                            Ok(()) => std::process::exit(0),
+                            Err(e) => {
+                                self.show_update_modal = false;
+                                self.toast(e);
+                            }
+                        }
+                    } else {
+                        self.update_downloaded_path = Some(new_path);
+                    }
                 }
                 Err(e) => {
+                    self.show_update_modal = false;
                     self.toast(e);
                 }
             }
@@ -2102,15 +2141,10 @@ impl eframe::App for YumeKeyApp {
                                         )
                                         .clicked()
                                     {
-                                        self.update_downloading = true;
-                                        let slot = Arc::clone(&self.update_apply_rx);
-                                        let exe_url = upd.exe_url.clone();
-                                        std::thread::spawn(move || {
-                                            let res = engine::download_and_apply_update(&exe_url);
-                                            if let Ok(mut g) = slot.lock() {
-                                                *g = Some(res);
-                                            }
-                                        });
+                                        self.start_update_download(
+                                            upd.version.clone(),
+                                            upd.exe_url.clone(),
+                                        );
                                     }
                                     if ui
                                         .add(
@@ -2234,11 +2268,11 @@ impl eframe::App for YumeKeyApp {
                 });
             });
 
-        // Left Vertical Sidebar for 巨集 (now with bottom quick toggles + ⚙ 設定 #1!) & Settings
+        // Left Vertical Sidebar for 巨集 (wider 138px prevents overflow/black gap in English/Thai!)
         if self.tab == SurfaceTab::Macro {
             egui::SidePanel::left("macro_left_nav")
                 .resizable(false)
-                .exact_width(126.0)
+                .exact_width(138.0)
                 .frame(
                     egui::Frame::none()
                         .fill(pal.bg_bar)
@@ -3064,7 +3098,7 @@ impl YumeKeyApp {
                     if self.sel_binds.len() >= 2 && ui.button("合併選定").clicked() {
                         ctx_consolidate = true;
                     }
-                    if ui.button("匯出").clicked() {
+                    if ui.button(t.btn_export).clicked() {
                         if let Some(path) = rfd::FileDialog::new()
                             .set_file_name("keybinds.json")
                             .add_filter("Keybinds JSON", &["json"])
@@ -3078,7 +3112,7 @@ impl YumeKeyApp {
                             }
                         }
                     }
-                    if ui.button("匯入").clicked() {
+                    if ui.button(t.btn_import).clicked() {
                         if let Some(path) = rfd::FileDialog::new()
                             .add_filter("Keybinds JSON", &["json"])
                             .pick_file()
@@ -4040,6 +4074,94 @@ impl YumeKeyApp {
 
     fn render_modals(&mut self, ctx: &egui::Context) {
         let pal = self.pal;
+
+        // Update Progress Modal with Auto-Relaunch checkbox + Cancel / Finish & Close (#2)
+        if self.show_update_modal {
+            let (prog, status_msg) = self
+                .update_progress
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or((0.0, String::new()));
+            let is_ready = self.update_downloaded_path.is_some();
+            let mut open = self.show_update_modal;
+            let mut cancel_clicked = false;
+            let mut finish_close_clicked = false;
+            let mut finish_relaunch_clicked = false;
+
+            egui::Window::new(format!("⬇ YumeKey {} Update", self.update_modal_version))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_min_width(320.0);
+                    ui.label(RichText::new(&status_msg).size(12.0).color(pal.text_main));
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::ProgressBar::new(prog.clamp(0.0, 1.0))
+                            .show_percentage()
+                            .animate(self.update_downloading),
+                    );
+                    ui.add_space(6.0);
+                    let auto_lbl = self.t().update_auto_relaunch_chk;
+                    ui.checkbox(&mut self.update_auto_relaunch, auto_lbl);
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if is_ready {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(self.t().update_finish_relaunch)
+                                            .color(pal.accent_fg()),
+                                    )
+                                    .fill(pal.accent),
+                                )
+                                .clicked()
+                            {
+                                finish_relaunch_clicked = true;
+                            }
+                            if ui.button(self.t().update_finish_close).clicked() {
+                                finish_close_clicked = true;
+                            }
+                        } else {
+                            if ui.button(self.t().update_cancel).clicked() {
+                                cancel_clicked = true;
+                            }
+                        }
+                    });
+                });
+
+            if !open {
+                if is_ready {
+                    finish_close_clicked = true;
+                } else {
+                    cancel_clicked = true;
+                }
+            }
+            if cancel_clicked {
+                self.update_cancel
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.update_downloading = false;
+                self.show_update_modal = false;
+                if let Some(p) = self.update_downloaded_path.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            } else if finish_relaunch_clicked || finish_close_clicked {
+                if let Some(new_path) = self.update_downloaded_path.take() {
+                    config::save_settings(&self.settings);
+                    match engine::apply_downloaded_update(&new_path, finish_relaunch_clicked) {
+                        Ok(()) => std::process::exit(0),
+                        Err(e) => {
+                            self.show_update_modal = false;
+                            self.toast(e);
+                        }
+                    }
+                }
+            }
+            if self.update_downloading {
+                ctx.request_repaint();
+            }
+        }
 
         // 2-Layer Floating Typing Behavior Popup + Right-Side Flyout Dropdown (#3, #4, #5)
         if self.show_typing_popup {
@@ -5173,20 +5295,27 @@ pub(super) fn press_mode_selector(
     ui: &mut egui::Ui,
     id: String,
     mode: &mut PressMode,
+    t: &'static crate::i18n::Strings,
     changed: &mut bool,
 ) -> bool {
     let lbl = match mode {
-        PressMode::Tap => "點擊",
-        PressMode::Down => "按住",
-        PressMode::Up => "鬆開",
+        PressMode::Tap => t.step_press_tap,
+        PressMode::Down => t.step_press_down,
+        PressMode::Up => t.step_press_up,
     };
     let cb = egui::ComboBox::from_id_salt(id)
         .selected_text(lbl)
         .width(56.0)
         .show_ui(ui, |ui| {
-            *changed |= ui.selectable_value(mode, PressMode::Tap, "點擊").changed();
-            *changed |= ui.selectable_value(mode, PressMode::Down, "按住").changed();
-            *changed |= ui.selectable_value(mode, PressMode::Up, "鬆開").changed();
+            *changed |= ui
+                .selectable_value(mode, PressMode::Tap, t.step_press_tap)
+                .changed();
+            *changed |= ui
+                .selectable_value(mode, PressMode::Down, t.step_press_down)
+                .changed();
+            *changed |= ui
+                .selectable_value(mode, PressMode::Up, t.step_press_up)
+                .changed();
         });
     cb.response.hovered() || cb.response.clicked()
 }

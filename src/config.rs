@@ -14,7 +14,7 @@ pub enum Language {
 
 impl Default for Language {
     fn default() -> Self {
-        Language::ZhTW
+        Language::En
     }
 }
 
@@ -30,10 +30,10 @@ impl Language {
     pub fn native_name(self) -> &'static str {
         match self {
             Language::ZhTW => "正體中文",
-            Language::ZhCN => "简体中文 (AI 翻译)",
-            Language::En => "English (AI Translated)",
-            Language::Ko => "한국어 (AI 번역)",
-            Language::Th => "ไทย (แปลโดย AI)",
+            Language::ZhCN => "简体中文",
+            Language::En => "English",
+            Language::Ko => "한국어",
+            Language::Th => "ไทย",
         }
     }
 }
@@ -929,26 +929,26 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            language: Language::ZhTW,
+            language: Language::En,
             theme: ThemeMode::DreamViolet,
             monochrome_mode: false,
             custom_themes: Vec::new(),
             ui_zoom: 1.10,
             text_scale: 1.0,
-            show_hints: false,
+            show_hints: true,
             highlight_new_item: true,
             default_delay_mode: DefaultDelayMode::Fixed(0),
             last_input_delay_ms: 0,
-            minimize_to_tray: true,
+            minimize_to_tray: false,
             check_updates_on_startup: true,
-            auto_update_silent: true,
+            auto_update_silent: false,
             start_minimized: false,
             lightweight_mode: false,
             recorder_enabled: true,
             record_keyboard: true,
             record_mouse_click: false,
             record_mouse_pos: false,
-            show_step_preview: true,
+            show_step_preview: false,
             show_preview_mouse: true,
             preview_detailed: false,
             preview_target: PreviewTarget::Both,
@@ -958,7 +958,7 @@ impl Default for AppSettings {
             startup_profile_file: "blank.json".to_string(),
             active_clicker_file: "default.json".to_string(),
             profile_hotkeys: Vec::new(),
-            auto_switch_profile: true,
+            auto_switch_profile: false,
             branding: AdvancedBranding::default(),
         }
     }

@@ -384,20 +384,20 @@ impl Palette {
                 danger: Color32::from_rgb(204, 42, 68),
                 is_light: false,
             },
-            // 幻紫: 柔霧淺幻紫（原幻紫A 改名保留 #4）
+            // 幻紫: 柔霧淺幻紫（加強邊框與選取對比 #3）
             _ => Self {
                 bg_root: Color32::from_rgb(243, 239, 249),
                 bg_bar: Color32::from_rgb(234, 227, 245),
                 bg_card: Color32::from_rgb(250, 247, 253),
                 bg_row: Color32::from_rgb(239, 233, 247),
-                bg_disabled: Color32::from_rgb(226, 220, 236),
-                border: Color32::from_rgb(215, 201, 234),
-                text_main: Color32::from_rgb(54, 43, 71),
-                text_muted: Color32::from_rgb(126, 110, 150),
-                accent: Color32::from_rgb(185, 131, 226),
-                dot_on: Color32::from_rgb(70, 185, 141),
-                dot_off: Color32::from_rgb(222, 92, 124),
-                danger: Color32::from_rgb(216, 92, 122),
+                bg_disabled: Color32::from_rgb(224, 217, 235),
+                border: Color32::from_rgb(184, 164, 214),
+                text_main: Color32::from_rgb(48, 38, 66),
+                text_muted: Color32::from_rgb(114, 98, 140),
+                accent: Color32::from_rgb(158, 98, 214),
+                dot_on: Color32::from_rgb(60, 178, 134),
+                dot_off: Color32::from_rgb(218, 84, 118),
+                danger: Color32::from_rgb(212, 78, 112),
                 is_light: true,
             },
         }
@@ -463,6 +463,7 @@ impl Palette {
             egui::Visuals::dark()
         };
         v.window_fill = self.bg_root;
+        v.window_stroke = Stroke::new(1.0_f32, self.border);
         v.panel_fill = self.bg_root;
         v.faint_bg_color = self.bg_row;
         v.extreme_bg_color = if self.is_light {
@@ -471,24 +472,39 @@ impl Palette {
             self.bg_root
         };
         v.widgets.noninteractive.bg_fill = self.bg_card;
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, self.border);
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, self.text_main);
         v.widgets.inactive.bg_fill = self.bg_row;
         v.widgets.inactive.weak_bg_fill = self.bg_row;
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, self.border);
         v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, self.text_main);
         v.widgets.hovered.bg_fill = if self.is_light {
-            self.border.linear_multiply(0.95)
+            self.border.linear_multiply(0.92)
         } else {
             self.border.linear_multiply(0.85)
         };
         v.widgets.hovered.weak_bg_fill = v.widgets.hovered.bg_fill;
+        v.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, self.accent);
         v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, self.text_main);
-        v.widgets.active.bg_fill = self.accent.linear_multiply(0.32);
+        v.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(
+            self.accent.r(),
+            self.accent.g(),
+            self.accent.b(),
+            92,
+        );
         v.widgets.active.weak_bg_fill = v.widgets.active.bg_fill;
+        v.widgets.active.bg_stroke = Stroke::new(1.5_f32, self.accent);
         v.widgets.active.fg_stroke = Stroke::new(1.0_f32, self.text_main);
         v.widgets.open.bg_fill = self.bg_card;
+        v.widgets.open.bg_stroke = Stroke::new(1.2_f32, self.accent);
         v.widgets.open.fg_stroke = Stroke::new(1.0_f32, self.text_main);
-        v.selection.bg_fill = self.accent.linear_multiply(0.30);
-        v.selection.stroke = Stroke::new(1.0_f32, self.accent);
+        v.selection.bg_fill = Color32::from_rgba_unmultiplied(
+            self.accent.r(),
+            self.accent.g(),
+            self.accent.b(),
+            if self.is_light { 96 } else { 116 },
+        );
+        v.selection.stroke = Stroke::new(1.5_f32, self.accent);
         v.override_text_color = Some(self.text_main);
         // Critical (#1, #29): Disable egui 0.29 System theme auto-switching AND write our exact visuals
         // into BOTH Dark and Light theme slots so Windows Dark/Light mode can NEVER alter text colors!

@@ -5,7 +5,7 @@ fn main() {
             let mut res = winres::WindowsResource::new();
             res.set_icon("assets/icon.ico");
             res.set("ProductName", "YumeKey");
-            res.set("FileDescription", "YumeKey - Dreamy Gaming Macro & Auto Clicker");
+            res.set("FileDescription", "YumeKey");
             let _ = res.compile();
         }
     }
