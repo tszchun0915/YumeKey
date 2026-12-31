@@ -532,7 +532,7 @@ impl YumeKeyApp {
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     if self.profile.rules.is_empty() {
-                        ui.label(RichText::new("請在左側按 ＋ 新增巨集").color(pal.text_muted));
+                        ui.label(RichText::new(t.editor_empty_hint).color(pal.text_muted));
                         return;
                     }
                     if self.selected_rule_idx >= self.profile.rules.len() {
@@ -978,7 +978,7 @@ impl YumeKeyApp {
 
                             self.hint_icon(
                                 ui,
-                                "支援單擊單選、Ctrl/Shift 多選、↑↓ / Shift+↑↓、空白處框選與右鍵選單；開啟預覽面板時空白鍵播放/暫停，←/→ 調整播放位置",
+                                t.tip_editor_steps,
                             );
                         });
 
@@ -1342,7 +1342,7 @@ impl YumeKeyApp {
                                                                 wait_ms,
                                                             } => {
                                                                 ui.label(
-                                                                    RichText::new("滑鼠")
+                                                                    RichText::new(t.step_mouse_label)
                                                                         .size(12.0)
                                                                         .color(pal.accent),
                                                                 );
@@ -1419,14 +1419,14 @@ impl YumeKeyApp {
                                                                 wait_ms,
                                                             } => {
                                                                 ui.label(
-                                                                    RichText::new("滑鼠")
+                                                                    RichText::new(t.step_mouse_label)
                                                                         .size(12.0)
                                                                         .color(pal.accent),
                                                                 );
                                                                 for (b, l) in [
-                                                                    (MouseButton::Left, "左"),
-                                                                    (MouseButton::Right, "右"),
-                                                                    (MouseButton::Middle, "中"),
+                                                                    (MouseButton::Left, t.step_mouse_left),
+                                                                    (MouseButton::Right, t.step_mouse_right),
+                                                                    (MouseButton::Middle, t.step_mouse_middle),
                                                                 ] {
                                                                     let r1 = ui.selectable_value(
                                                                         button, b, l,
@@ -1447,7 +1447,7 @@ impl YumeKeyApp {
                                                                 }
                                                                 if *press_mode == PressMode::Tap {
                                                                     let ck = ui.checkbox(
-                                                                        double, "雙擊",
+                                                                        double, t.step_mouse_double,
                                                                     );
                                                                     if ck.clicked() {
                                                                         child_hit = true;
@@ -1482,16 +1482,16 @@ impl YumeKeyApp {
                                                                 target_exe,
                                                             } => {
                                                                 ui.label(
-                                                                    RichText::new("座標")
+                                                                    RichText::new(t.step_coord)
                                                                         .size(12.0)
                                                                         .color(pal.accent),
                                                                 );
                                                                 if ui
                                                                     .small_button(
                                                                         if *use_window_coord {
-                                                                            "程式"
+                                                                            t.step_scope_window
                                                                         } else {
-                                                                            "螢幕"
+                                                                            t.step_scope_screen
                                                                         },
                                                                     )
                                                                     .clicked()
@@ -1534,7 +1534,7 @@ impl YumeKeyApp {
                                                                 changed |=
                                                                     rx.changed() || ry.changed();
                                                                 ui.label(
-                                                                    RichText::new("等待")
+                                                                    RichText::new(t.step_wait_label)
                                                                         .size(11.0)
                                                                         .color(pal.text_muted),
                                                                 );
@@ -1576,7 +1576,7 @@ impl YumeKeyApp {
                                                             }
                                                             MacroAction::MouseMoveRel { dx, dy } => {
                                                                 ui.label(
-                                                                    RichText::new("移動")
+                                                                    RichText::new(t.step_move_label)
                                                                         .size(12.0)
                                                                         .color(pal.accent),
                                                                 );
@@ -1600,15 +1600,15 @@ impl YumeKeyApp {
                                                                 interval_ms,
                                                             } => {
                                                                 ui.label(
-                                                                    RichText::new("滾輪")
+                                                                    RichText::new(t.step_scroll_label)
                                                                         .size(12.0)
                                                                         .color(pal.accent),
                                                                 );
                                                                 let r1 = ui.selectable_value(
-                                                                    up, true, "滾輪上",
+                                                                    up, true, t.step_scroll_up,
                                                                 );
                                                                 let r2 = ui.selectable_value(
-                                                                    up, false, "滾輪下",
+                                                                    up, false, t.step_scroll_down,
                                                                 );
                                                                 if r1.clicked() || r2.clicked() {
                                                                     child_hit = true;
@@ -1625,7 +1625,7 @@ impl YumeKeyApp {
                                                                 }
                                                                 changed |= dc.changed();
                                                                 ui.label(
-                                                                    RichText::new("等待")
+                                                                    RichText::new(t.step_wait_label)
                                                                         .size(11.0)
                                                                         .color(pal.text_muted),
                                                                 );
@@ -1647,7 +1647,7 @@ impl YumeKeyApp {
                                                             }
                                                             MacroAction::Delay { ms } => {
                                                                 ui.label(
-                                                                    RichText::new("等待")
+                                                                    RichText::new(t.step_wait_label)
                                                                         .size(12.0)
                                                                         .color(pal.text_muted),
                                                                 );
@@ -1669,7 +1669,7 @@ impl YumeKeyApp {
                                                                 value,
                                                             } => {
                                                                 ui.label(
-                                                                    RichText::new("🔁 Loop 開始")
+                                                                    RichText::new(t.step_loop_start)
                                                                         .size(12.0)
                                                                         .strong()
                                                                         .color(pal.accent),
@@ -1677,12 +1677,12 @@ impl YumeKeyApp {
                                                                 let r1 = ui.selectable_value(
                                                                     mode,
                                                                     LoopMode::Count,
-                                                                    "次數",
+                                                                    t.step_count_label,
                                                                 );
                                                                 let r2 = ui.selectable_value(
                                                                     mode,
                                                                     LoopMode::DurationMs,
-                                                                    "時間",
+                                                                    t.step_time_label,
                                                                 );
                                                                 if r1.clicked() || r2.clicked() {
                                                                     child_hit = true;
@@ -1708,7 +1708,7 @@ impl YumeKeyApp {
                                                             }
                                                             MacroAction::LoopEnd => {
                                                                 ui.label(
-                                                                    RichText::new("🔚 Loop 結束")
+                                                                    RichText::new(t.step_loop_end)
                                                                         .size(12.0)
                                                                         .strong()
                                                                         .color(pal.accent),
@@ -1716,7 +1716,7 @@ impl YumeKeyApp {
                                                             }
                                                             MacroAction::Comment { text } => {
                                                                 ui.label(
-                                                                    RichText::new("📝 備註")
+                                                                    RichText::new(t.step_comment_label)
                                                                         .size(12.0)
                                                                         .strong()
                                                                         .color(pal.accent),
@@ -1725,7 +1725,7 @@ impl YumeKeyApp {
                                                                     egui::TextEdit::singleline(text)
                                                                         .desired_width(240.0)
                                                                         .hint_text(
-                                                                            "純標記備註（不影響執行）",
+                                                                            t.step_comment_hint,
                                                                         ),
                                                                 );
                                                                 if te.hovered() || te.has_focus() {
@@ -1741,7 +1741,7 @@ impl YumeKeyApp {
                                                                 ..
                                                             } => {
                                                                 ui.label(
-                                                                    RichText::new("📂 打開")
+                                                                    RichText::new(t.step_open_label)
                                                                         .size(12.0)
                                                                         .strong()
                                                                         .color(pal.accent),
@@ -1789,15 +1789,15 @@ impl YumeKeyApp {
                                                                 let te = ui.add(
                                                                     egui::TextEdit::singleline(target)
                                                                         .desired_width(135.0)
-                                                                        .hint_text("程式 / 檔案 / 視窗名"),
+                                                                        .hint_text(t.step_open_hint),
                                                                 );
                                                                 let fc = ui
-                                                                    .checkbox(focus_window_only, RichText::new("轉移視窗").size(11.0))
+                                                                    .checkbox(focus_window_only, RichText::new(t.step_open_focus).size(11.0))
                                                                     .on_hover_text("若目標程式已開啟，直接將焦點切換到該視窗（未開啟則自動啟動）");
                                                                 let ad = ui
-                                                                    .checkbox(run_as_admin, RichText::new("管理員").size(11.0))
+                                                                    .checkbox(run_as_admin, RichText::new(t.step_open_admin).size(11.0))
                                                                     .on_hover_text("以系統管理員身分開啟");
-                                                                ui.label(RichText::new("等").size(11.0).color(pal.text_muted));
+                                                                ui.label(RichText::new(t.step_open_wait).size(11.0).color(pal.text_muted));
                                                                 let dv = ui.add(
                                                                     egui::DragValue::new(delay_ms)
                                                                         .range(0..=60000)
@@ -1817,12 +1817,12 @@ impl YumeKeyApp {
                                                                 delay_ms,
                                                             } => {
                                                                 ui.label(
-                                                                    RichText::new("💬 文字")
+                                                                    RichText::new(t.step_text_label)
                                                                         .size(12.0)
                                                                         .strong()
                                                                         .color(pal.accent),
                                                                 );
-                                                                let mode_lbl = if *paste_mode { "貼上" } else { "逐字" };
+                                                                let mode_lbl = if *paste_mode { t.step_text_paste } else { t.step_text_type };
                                                                 if ui
                                                                     .small_button(mode_lbl)
                                                                     .on_hover_text("貼上：透過剪貼簿高速貼上並自動還原；逐字：Unicode 直接輸入")
@@ -1835,9 +1835,9 @@ impl YumeKeyApp {
                                                                 let te = ui.add(
                                                                     egui::TextEdit::singleline(text)
                                                                         .desired_width(210.0)
-                                                                        .hint_text("輸入要自動送出的文字"),
+                                                                        .hint_text(t.step_text_hint),
                                                                 );
-                                                                ui.label(RichText::new("等").size(11.0).color(pal.text_muted));
+                                                                ui.label(RichText::new(t.step_open_wait).size(11.0).color(pal.text_muted));
                                                                 let dv = ui.add(
                                                                     egui::DragValue::new(delay_ms)
                                                                         .range(0..=60000)

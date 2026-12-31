@@ -125,10 +125,10 @@ impl YumeKeyApp {
                         ui.label(pal.styled(t.set_theme_title, TextRole::Heading1, false));
                         self.hint_icon(
                             ui,
-                            "自動會隨 Windows 深/淺色切換「純黑 / 純白」，所有主題文字皆鎖定高對比不受系統干擾",
+                            t.tip_theme_palette,
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            self.hint_icon(ui, "將目前主題轉為該色系的純單色漸層風格");
+                            self.hint_icon(ui, t.tip_theme_monochrome);
                             if ui
                                 .checkbox(&mut self.settings.monochrome_mode, t.set_monochrome)
                                 .changed()
@@ -507,7 +507,7 @@ impl YumeKeyApp {
                 pal.card().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(pal.styled(t.set_scale_title, TextRole::Heading1, false));
-                        self.hint_icon(ui, "調整文字大小、整體視窗比例與新增項目的微光提示");
+                        self.hint_icon(ui, t.tip_scaling_visuals);
                     });
                     ui.add_space(6.0);
 
@@ -551,7 +551,7 @@ impl YumeKeyApp {
                         }
                     });
                     ui.label(
-                        RichText::new("※ 拖拉滑桿後鬆開滑鼠即套用縮放比例")
+                        RichText::new(t.tip_app_zoom_note)
                             .size(10.5)
                             .color(pal.text_muted),
                     );
@@ -584,7 +584,7 @@ impl YumeKeyApp {
                     ui.set_max_width(card_w);
                     ui.horizontal(|ui| {
                         ui.label(pal.styled(t.set_tab_sys_lang, TextRole::Heading1, false));
-                        self.hint_icon(ui, "支援 5 種 Unicode 語系，即時切換介面語言與字體");
+                        self.hint_icon(ui, t.tip_system_lang);
                     });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -655,7 +655,7 @@ impl YumeKeyApp {
                             }
                             self.hint_icon(
                                 ui,
-                                "勾選後發現新版本時不彈出詢問，直接於背景靜默下載、取代執行檔並自動重啟（保留所有設定檔）",
+                                t.tip_auto_update_silent,
                             );
                         });
                     }
@@ -671,7 +671,7 @@ impl YumeKeyApp {
                         ui.label(pal.styled(t.set_def_delay_title, TextRole::Heading1, false));
                         self.hint_icon(
                             ui,
-                            "新增步驟時的預設毫秒數（預設 0ms），或自動沿用上一次輸入的毫秒值",
+                            t.tip_default_delay,
                         );
                     });
                     ui.add_space(6.0);
@@ -733,7 +733,7 @@ impl YumeKeyApp {
                     ui.set_max_width(card_w);
                     ui.horizontal(|ui| {
                         ui.label(pal.styled(t.set_kb_shortcuts, TextRole::Heading1, false));
-                        self.hint_icon(ui, "快速開啟 Windows 鍵盤重複速度與協助工具篩選鍵設定");
+                        self.hint_icon(ui, t.tip_win_kb_tools);
                     });
                     ui.add_space(6.0);
                     if ui.button("⌨ control keyboard").clicked() {
@@ -754,7 +754,7 @@ impl YumeKeyApp {
                         ui.label(pal.styled(t.set_perm_startup, TextRole::Heading1, false));
                         self.hint_icon(
                             ui,
-                            "開機自動開啟支援管理員工作排程器；可搭配「開啟後自動最小化」安靜於背景啟動",
+                            t.tip_permissions_startup,
                         );
                     });
                     ui.add_space(6.0);
@@ -962,7 +962,7 @@ impl YumeKeyApp {
                         ui.label(pal.styled(t.set_macro_switch, TextRole::Heading1, false));
                         self.hint_icon(
                             ui,
-                            "巨集開關與設定檔快捷鍵的優先度高於所有巨集觸發鍵，按下時不會誤觸巨集",
+                            t.tip_macro_switch,
                         );
                         ui.add_space(4.0);
                         sw_changed |= ui
@@ -990,7 +990,7 @@ impl YumeKeyApp {
                             ui.separator();
                             match self.profile.master_hotkey_mode {
                                 MasterHotkeyMode::Toggle => {
-                                    ui.label("切換鍵:");
+                                    ui.label(t.set_toggle_key_label);
                                     let d = self.profile.toggle_hotkey.display();
                                     self.capture_button(ui, CaptureTarget::ToggleHotkey, d);
                                 }
@@ -1028,7 +1028,7 @@ impl YumeKeyApp {
                         ui.label(pal.styled(t.set_profile_hotkeys, TextRole::Heading1, false));
                         self.hint_icon(
                             ui,
-                            "同組合鍵可綁多個設定檔，按 #1 → 尾 優先輪巡；支援單/多選、框選、↑↓ / Shift+↑↓ 與右鍵選單",
+                            t.tip_profile_switch_hotkeys,
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("＋").clicked() {

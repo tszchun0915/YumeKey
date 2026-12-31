@@ -1051,6 +1051,72 @@ impl YumeKeyApp {
         }
     }
 
+    pub(crate) fn export_macros_with_game_keys(&mut self, indices: &[usize]) {
+        let mut selected_rules = Vec::new();
+        let mut used_key_names = std::collections::BTreeSet::new();
+        for &idx in indices {
+            if let Some(rule) = self.profile.rules.get(idx) {
+                selected_rules.push(rule.clone());
+                for step in &rule.steps {
+                    match &step.action {
+                        config::MacroAction::NamedTap { action_name, .. }
+                        | config::MacroAction::NamedKey { action_name, .. } => {
+                            used_key_names.insert(action_name.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if selected_rules.is_empty() {
+            return;
+        }
+        let related_binds: Vec<config::KeyBinding> = self
+            .profile
+            .key_bindings
+            .iter()
+            .filter(|b| used_key_names.contains(&b.name))
+            .cloned()
+            .collect();
+        let default_name = if selected_rules.len() == 1 {
+            format!("{}.json", selected_rules[0].name)
+        } else {
+            format!("{}_{}macros.json", self.profile.name, selected_rules.len())
+        };
+        let export_profile = config::MacroProfile {
+            name: if selected_rules.len() == 1 {
+                selected_rules[0].name.clone()
+            } else {
+                format!("{} ({})", self.profile.name, selected_rules.len())
+            },
+            scope: self.profile.scope.clone(),
+            saved_target_exe: self.profile.saved_target_exe.clone(),
+            key_bindings: related_binds.clone(),
+            rules: selected_rules.clone(),
+            ..self.profile.clone()
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("YumeKey JSON", &["json"])
+            .save_file()
+        {
+            match serde_json::to_string_pretty(&export_profile) {
+                Ok(json) => {
+                    if let Err(e) = std::fs::write(&path, json) {
+                        self.toast(format!("Export failed: {}", e));
+                    } else {
+                        self.toast(format!(
+                            "Exported {} macro(s) + {} game key(s)",
+                            selected_rules.len(),
+                            related_binds.len()
+                        ));
+                    }
+                }
+                Err(e) => self.toast(format!("Export failed: {}", e)),
+            }
+        }
+    }
+
     fn find_duplicate_profile(
         &self,
         name: &str,
@@ -2655,7 +2721,7 @@ impl YumeKeyApp {
             ui.label(RichText::new(t.nav_macro).strong());
             self.hint_icon(
                 ui,
-                "單擊任一列即可單選；支援 Ctrl/Shift 多選、↑↓ / Shift+↑↓、空白處框選與整列右鍵選單",
+                t.tip_macros_list,
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -3114,7 +3180,7 @@ impl YumeKeyApp {
                 ui.label(RichText::new(t.nav_keybinds).strong());
                 self.hint_icon(
                     ui,
-                    "支援單擊單選、Ctrl/Shift 多選、↑↓ / Shift+↑↓、框選與右鍵合併鍵位同步全部規則",
+                    t.tip_keybinds_list,
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("＋").clicked() {
@@ -3556,7 +3622,7 @@ impl YumeKeyApp {
                 );
                 self.hint_icon(
                     ui,
-                    "長按準星拖拉至目標鬆開即可新增；支援單/多選、↑↓ / Shift+↑↓、框選、Ctrl+Z/Y 與右鍵選單",
+                    t.tip_clicker_hotkey,
                 );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
