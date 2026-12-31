@@ -263,7 +263,7 @@ pub struct YumeKeyApp {
     pub(super) marquee_target: Option<ListTarget>,
     pub(super) marquee_start: Option<Pos2>,
     pub(super) marquee_active: bool,
-    pub(super) marquee_base: std::collections::BTreeSet<usize>,
+    pub(super) marquee_base: std::collections::HashSet<usize>,
     pub(super) confirm_delete_macros: Option<(ListTarget, Vec<usize>)>,
     // Preview Playback Bar state (#9)
     pub(super) preview_playing: bool,
@@ -474,7 +474,7 @@ impl YumeKeyApp {
             marquee_target: None,
             marquee_start: None,
             marquee_active: false,
-            marquee_base: std::collections::BTreeSet::new(),
+            marquee_base: std::collections::HashSet::new(),
             confirm_delete_macros: None,
             preview_playing: false,
             preview_pos_ms: 0.0,
@@ -802,7 +802,7 @@ impl YumeKeyApp {
                     self.marquee_base = if ctrl {
                         self.sel_mut(target).items.clone()
                     } else {
-                        std::collections::BTreeSet::new()
+                        std::collections::HashSet::new()
                     };
                 }
             }
@@ -825,7 +825,7 @@ impl YumeKeyApp {
                         let base = if ctrl {
                             self.marquee_base.clone()
                         } else {
-                            std::collections::BTreeSet::new()
+                            std::collections::HashSet::new()
                         };
                         let sel = self.sel_mut(target);
                         sel.items = base;
