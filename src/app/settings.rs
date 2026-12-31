@@ -103,6 +103,61 @@ impl YumeKeyApp {
             }
         });
 
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // Section 3: Default Editor Delay
+        ui.horizontal(|ui| {
+            ui.label(pal.styled(t.set_def_delay_title, TextRole::Heading2, false));
+            self.hint_icon(ui, t.tip_default_delay);
+        });
+        ui.add_space(4.0);
+        let is_fixed = matches!(self.settings.default_delay_mode, DefaultDelayMode::Fixed(_));
+        let mut fixed_val = match self.settings.default_delay_mode {
+            DefaultDelayMode::Fixed(ms) => ms,
+            DefaultDelayMode::RememberLast => self.settings.last_input_delay_ms,
+        };
+        let mut delay_changed = false;
+        ui.horizontal(|ui| {
+            if ui.radio(is_fixed, t.set_def_delay_fixed).clicked() && !is_fixed {
+                self.settings.default_delay_mode = DefaultDelayMode::Fixed(fixed_val);
+                delay_changed = true;
+            }
+            if is_fixed {
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut fixed_val)
+                            .range(0..=10000)
+                            .suffix("ms"),
+                    )
+                    .changed()
+                {
+                    self.settings.default_delay_mode = DefaultDelayMode::Fixed(fixed_val);
+                    delay_changed = true;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui
+                .radio(
+                    !is_fixed,
+                    format!(
+                        "{} ({}ms)",
+                        t.set_def_delay_last, self.settings.last_input_delay_ms
+                    ),
+                )
+                .clicked()
+                && is_fixed
+            {
+                self.settings.default_delay_mode = DefaultDelayMode::RememberLast;
+                delay_changed = true;
+            }
+        });
+        if delay_changed {
+            config::save_settings(&self.settings);
+        }
+
         if changed {
             self.sync_and_save();
         }
@@ -647,69 +702,6 @@ impl YumeKeyApp {
                                 t.tip_auto_update_silent,
                             );
                         });
-                    }
-                });
-
-                ui.add_space(8.0);
-
-                // Default Step Delay Mode (#14)
-                pal.card().show(ui, |ui| {
-                    ui.set_min_width(card_w);
-                    ui.set_max_width(card_w);
-                    ui.horizontal(|ui| {
-                        ui.label(pal.styled(t.set_def_delay_title, TextRole::Heading1, false));
-                        self.hint_icon(
-                            ui,
-                            t.tip_default_delay,
-                        );
-                    });
-                    ui.add_space(6.0);
-
-                    let is_fixed = matches!(self.settings.default_delay_mode, DefaultDelayMode::Fixed(_));
-                    let mut fixed_val = match self.settings.default_delay_mode {
-                        DefaultDelayMode::Fixed(ms) => ms,
-                        DefaultDelayMode::RememberLast => self.settings.last_input_delay_ms,
-                    };
-                    let mut delay_changed = false;
-
-                    ui.horizontal(|ui| {
-                        if ui.radio(is_fixed, t.set_def_delay_fixed).clicked() && !is_fixed {
-                            self.settings.default_delay_mode = DefaultDelayMode::Fixed(fixed_val);
-                            delay_changed = true;
-                        }
-                        if is_fixed {
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut fixed_val)
-                                        .range(0..=10000)
-                                        .suffix("ms"),
-                                )
-                                .changed()
-                            {
-                                self.settings.default_delay_mode = DefaultDelayMode::Fixed(fixed_val);
-                                delay_changed = true;
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if ui
-                            .radio(
-                                !is_fixed,
-                                format!(
-                                    "{} ({}ms)",
-                                    t.set_def_delay_last, self.settings.last_input_delay_ms
-                                ),
-                            )
-                            .clicked()
-                            && is_fixed
-                        {
-                            self.settings.default_delay_mode = DefaultDelayMode::RememberLast;
-                            delay_changed = true;
-                        }
-                    });
-
-                    if delay_changed {
-                        config::save_settings(&self.settings);
                     }
                 });
             }

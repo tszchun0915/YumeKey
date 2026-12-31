@@ -272,6 +272,7 @@ pub struct YumeKeyApp {
     pub(super) preview_last_tick: Option<Instant>,
     // Clipboards & Undo/Redo stacks
     pub(super) rule_clipboard: Vec<MacroRule>,
+    pub(super) rule_clipboard_binds: Vec<KeyBinding>,
     pub(super) bind_clipboard: Vec<KeyBinding>,
     pub(super) step_clipboard: Vec<MacroStep>,
     pub(super) point_clipboard: Vec<ClickPoint>,
@@ -481,6 +482,7 @@ impl YumeKeyApp {
             preview_speed: 1.0,
             preview_last_tick: None,
             rule_clipboard: Vec::new(),
+            rule_clipboard_binds: Vec::new(),
             bind_clipboard: Vec::new(),
             step_clipboard: Vec::new(),
             point_clipboard: Vec::new(),
@@ -1162,6 +1164,58 @@ impl YumeKeyApp {
         }
     }
 
+    pub(super) fn copy_rules_to_clipboard(&mut self, idxs: &[usize]) {
+        let mut rules = Vec::new();
+        let mut used_keys = std::collections::BTreeSet::new();
+        for &i in idxs {
+            if let Some(r) = self.profile.rules.get(i) {
+                rules.push(r.clone());
+                for step in &r.steps {
+                    if let config::MacroAction::NamedTap { action_name, .. } = &step.action {
+                        used_keys.insert(action_name.clone());
+                    }
+                }
+            }
+        }
+        self.rule_clipboard = rules;
+        self.rule_clipboard_binds = self
+            .profile
+            .key_bindings
+            .iter()
+            .filter(|kb| used_keys.contains(&kb.name))
+            .cloned()
+            .collect();
+    }
+
+    pub(super) fn paste_rules_from_clipboard(&mut self, ins: usize) -> usize {
+        if self.rule_clipboard.is_empty() {
+            return 0;
+        }
+        let mut added_keys = 0usize;
+        for kb in &self.rule_clipboard_binds {
+            if !self.profile.key_bindings.iter().any(|m| m.name == kb.name) {
+                self.profile.key_bindings.push(kb.clone());
+                added_keys += 1;
+            }
+        }
+        let count = self.rule_clipboard.len();
+        let base_pos = ins.min(self.profile.rules.len());
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        for (off, mut c) in self.rule_clipboard.iter().cloned().enumerate() {
+            c.id = format!("rule_p_{}_{}", ts, off);
+            self.profile.rules.insert(base_pos + off, c);
+        }
+        if added_keys > 0 {
+            self.toast(format!("Pasted {} macro(s) + {} game key(s)", count, added_keys));
+        } else {
+            self.toast(format!("Pasted {} macro(s)", count));
+        }
+        count
+    }
+
     fn find_duplicate_profile(
         &self,
         name: &str,
@@ -1576,11 +1630,118 @@ impl YumeKeyApp {
                                     .unwrap_or(&proc_name)
                                     .to_string();
                                 if self.show_new_profile_modal {
-                                    self.new_profile_exe = proc_name.clone();
-                                    if self.new_profile_name.trim().is_empty() {
-                                        self.new_profile_name = stem.clone();
+                                    match self.new_profile_scope_mode {
+                                        1 => {
+                                            // Multi-EXE: first drag sets main exe, subsequent drags append into extra list!
+                                            if self.new_profile_exe.trim().is_empty() {
+                                                self.new_profile_exe = proc_name.clone();
+                                            } else if !self
+                                                .new_profile_exe
+                                                .eq_ignore_ascii_case(&proc_name)
+                                                && !self
+                                                    .new_profile_extra_exes
+                                                    .iter()
+                                                    .any(|e| e.eq_ignore_ascii_case(&proc_name))
+                                            {
+                                                self.new_profile_extra_exes.push(proc_name.clone());
+                                            }
+                                            if self.new_profile_name.trim().is_empty() {
+                                                self.new_profile_name = stem.clone();
+                                            }
+                                            self.toast(format!("+ {}", proc_name));
+                                        }
+                                        2 => {
+                                            // Regex: paste/append exe name into regex pattern for easy editing
+                                            let cur = self.new_profile_exe.trim().to_string();
+                                            if cur.is_empty() {
+                                                self.new_profile_exe = proc_name.clone();
+                                            } else {
+                                                self.new_profile_exe =
+                                                    format!("{}|{}", cur, proc_name);
+                                            }
+                                            if self.new_profile_name.trim().is_empty() {
+                                                self.new_profile_name = stem.clone();
+                                            }
+                                            self.toast(format!("Regex + {}", proc_name));
+                                        }
+                                        _ => {
+                                            self.new_profile_exe = proc_name.clone();
+                                            if self.new_profile_name.trim().is_empty() {
+                                                self.new_profile_name = stem.clone();
+                                            }
+                                            self.toast(format!("→ {}", stem));
+                                        }
                                     }
-                                    self.toast(format!("新設定檔程式 → {}", stem));
+                                } else if self.show_rename_modal {
+                                    match self.rename_scope_mode {
+                                        1 => {
+                                            // Multi-EXE: first sets main exe, subsequent drags append into extra_processes!
+                                            let mut extra = match &self.profile.scope {
+                                                ScopeMode::Process {
+                                                    extra_processes, ..
+                                                } => extra_processes.clone(),
+                                                ScopeMode::Global => Vec::new(),
+                                            };
+                                            if self.profile.saved_target_exe.trim().is_empty() {
+                                                self.profile.saved_target_exe = proc_name.clone();
+                                            } else if !self
+                                                .profile
+                                                .saved_target_exe
+                                                .eq_ignore_ascii_case(&proc_name)
+                                                && !extra
+                                                    .iter()
+                                                    .any(|e| e.eq_ignore_ascii_case(&proc_name))
+                                            {
+                                                extra.push(proc_name.clone());
+                                            }
+                                            self.profile.scope = ScopeMode::Process {
+                                                process_name: self.profile.saved_target_exe.clone(),
+                                                window_title: title.clone(),
+                                                extra_processes: extra,
+                                                use_regex: false,
+                                            };
+                                            self.sync_and_save();
+                                            self.toast(format!("+ {}", proc_name));
+                                        }
+                                        2 => {
+                                            // Regex: paste/append exe name into regex pattern
+                                            let cur = self.profile.saved_target_exe.trim().to_string();
+                                            let next = if cur.is_empty() {
+                                                proc_name.clone()
+                                            } else {
+                                                format!("{}|{}", cur, proc_name)
+                                            };
+                                            self.profile.saved_target_exe = next.clone();
+                                            self.profile.scope = ScopeMode::Process {
+                                                process_name: next,
+                                                window_title: title.clone(),
+                                                extra_processes: Vec::new(),
+                                                use_regex: true,
+                                            };
+                                            self.sync_and_save();
+                                            self.toast(format!("Regex + {}", proc_name));
+                                        }
+                                        _ => {
+                                            self.profile.saved_target_exe = proc_name.clone();
+                                            let (prev_extra, prev_re) = match &self.profile.scope {
+                                                ScopeMode::Process {
+                                                    extra_processes,
+                                                    use_regex,
+                                                    ..
+                                                } => (extra_processes.clone(), *use_regex),
+                                                ScopeMode::Global => (Vec::new(), false),
+                                            };
+                                            self.profile.scope = ScopeMode::Process {
+                                                process_name: proc_name.clone(),
+                                                window_title: title.clone(),
+                                                extra_processes: prev_extra,
+                                                use_regex: prev_re,
+                                            };
+                                            self.rename_draft = stem.clone();
+                                            self.sync_and_save();
+                                            self.toast(format!("→ {}", stem));
+                                        }
+                                    }
                                 } else {
                                     self.profile.saved_target_exe = proc_name.clone();
                                     let (prev_extra, prev_re) = match &self.profile.scope {
@@ -1597,11 +1758,8 @@ impl YumeKeyApp {
                                         extra_processes: prev_extra,
                                         use_regex: prev_re,
                                     };
-                                    if self.show_rename_modal {
-                                        self.rename_draft = stem.clone();
-                                    }
                                     self.sync_and_save();
-                                    self.toast(format!("目標程式 → {}", stem));
+                                    self.toast(format!("→ {}", stem));
                                 }
                             }
                         }
@@ -2816,6 +2974,16 @@ impl YumeKeyApp {
         ui.add_space(4.0);
 
         if self.profile.rules.is_empty() {
+            if ctx_paste && !self.rule_clipboard.is_empty() {
+                self.push_undo_snapshot();
+                let pasted = self.paste_rules_from_clipboard(0);
+                if pasted > 0 {
+                    self.sel_macros.select_only(0);
+                    self.trigger_item_highlight(ListTarget::MacroList, 0);
+                    self.sync_and_save();
+                }
+                return;
+            }
             ui.label(RichText::new("此設定檔目前為空白。").color(pal.text_muted));
             return;
         }
@@ -3143,10 +3311,7 @@ impl YumeKeyApp {
         }
         if ctx_copy || ctx_cut {
             let idxs = self.sel_macros.sorted_indices();
-            self.rule_clipboard = idxs
-                .iter()
-                .filter_map(|&i| self.profile.rules.get(i).cloned())
-                .collect();
+            self.copy_rules_to_clipboard(&idxs);
             if ctx_cut {
                 self.push_undo_snapshot();
                 for i in idxs.into_iter().rev() {
@@ -3156,9 +3321,9 @@ impl YumeKeyApp {
                 }
                 self.sel_macros.clear();
                 changed = true;
-                self.toast(format!("已剪下 {} 個巨集", self.rule_clipboard.len()));
+                self.toast(format!("Cut {} macro(s)", self.rule_clipboard.len()));
             } else {
-                self.toast(format!("已複製 {} 個巨集", self.rule_clipboard.len()));
+                self.toast(format!("Copied {} macro(s)", self.rule_clipboard.len()));
             }
         }
         if ctx_dup {
@@ -3190,13 +3355,11 @@ impl YumeKeyApp {
                 self.sel_macros.cursor,
                 self.profile.rules.len(),
             );
-            for (off, mut c) in self.rule_clipboard.iter().cloned().enumerate() {
-                c.id = format!("rule_p_{}_{}", self.profile.rules.len() + off + 1, off);
-                self.profile.rules.insert(ins + off, c);
+            if self.paste_rules_from_clipboard(ins) > 0 {
+                self.sel_macros.select_only(ins);
+                self.trigger_item_highlight(ListTarget::MacroList, ins);
+                changed = true;
             }
-            self.sel_macros.select_only(ins);
-            self.trigger_item_highlight(ListTarget::MacroList, ins);
-            changed = true;
         }
         if ctx_del {
             self.push_undo_snapshot();
@@ -4694,11 +4857,9 @@ impl YumeKeyApp {
                                 self.new_profile_name = stem;
                             }
                         }
-                        if self.new_profile_scope_mode != 2 {
-                            let drag_w = crosshair_button(ui, 22.0, pal.accent, pal.accent_fg());
-                            if drag_w.is_pointer_button_down_on() {
-                                self.start_drag(DragMode::TargetWindow);
-                            }
+                        let drag_w = crosshair_button(ui, 22.0, pal.accent, pal.accent_fg());
+                        if drag_w.is_pointer_button_down_on() {
+                            self.start_drag(DragMode::TargetWindow);
                         }
                     });
                     if self.new_profile_scope_mode == 1 {
@@ -5018,11 +5179,9 @@ impl YumeKeyApp {
                             }
                             scope_changed = true;
                         }
-                        if self.rename_scope_mode != 2 {
-                            let drag_w = crosshair_button(ui, 22.0, pal.accent, pal.accent_fg());
-                            if drag_w.is_pointer_button_down_on() {
-                                self.start_drag(DragMode::TargetWindow);
-                            }
+                        let drag_w = crosshair_button(ui, 22.0, pal.accent, pal.accent_fg());
+                        if drag_w.is_pointer_button_down_on() {
+                            self.start_drag(DragMode::TargetWindow);
                         }
                     });
 

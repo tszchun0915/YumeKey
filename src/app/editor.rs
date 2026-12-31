@@ -122,7 +122,8 @@ impl YumeKeyApp {
                         let mut ctx_rpaste = false;
                         let mut ctx_rdel = false;
                         let mut ctx_rtog = false;
-                        if self.focused_list == Some(ListTarget::RuleList)
+                        if (self.focused_list == Some(ListTarget::RuleList)
+                            || self.profile.rules.is_empty())
                             && !ui.ctx().wants_keyboard_input()
                             && self.capture_target.is_none()
                         {
@@ -439,10 +440,7 @@ impl YumeKeyApp {
                         }
                         if ctx_rcopy || ctx_rcut {
                             let idxs = self.sel_rule_items.sorted_indices();
-                            self.rule_clipboard = idxs
-                                .iter()
-                                .filter_map(|&i| self.profile.rules.get(i).cloned())
-                                .collect();
+                            self.copy_rules_to_clipboard(&idxs);
                             if ctx_rcut {
                                 self.push_undo_snapshot();
                                 for i in idxs.into_iter().rev() {
@@ -456,9 +454,9 @@ impl YumeKeyApp {
                                         self.profile.rules.len().saturating_sub(1);
                                 }
                                 changed = true;
-                                self.toast(format!("已剪下 {} 個巨集", self.rule_clipboard.len()));
+                                self.toast(format!("Cut {} macro(s)", self.rule_clipboard.len()));
                             } else {
-                                self.toast(format!("已複製 {} 個巨集", self.rule_clipboard.len()));
+                                self.toast(format!("Copied {} macro(s)", self.rule_clipboard.len()));
                             }
                         }
                         if ctx_rdup {
@@ -495,15 +493,12 @@ impl YumeKeyApp {
                                 self.sel_rule_items.cursor,
                                 self.profile.rules.len(),
                             );
-                            for (off, mut c) in self.rule_clipboard.iter().cloned().enumerate() {
-                                c.id =
-                                    format!("rule_p_{}_{}", self.profile.rules.len() + off + 1, off);
-                                self.profile.rules.insert(ins + off, c);
+                            if self.paste_rules_from_clipboard(ins) > 0 {
+                                self.selected_rule_idx = ins;
+                                self.sel_rule_items.select_only(ins);
+                                self.trigger_item_highlight(ListTarget::RuleList, ins);
+                                changed = true;
                             }
-                            self.selected_rule_idx = ins;
-                            self.sel_rule_items.select_only(ins);
-                            self.trigger_item_highlight(ListTarget::RuleList, ins);
-                            changed = true;
                         }
                         if ctx_rdel {
                             self.push_undo_snapshot();

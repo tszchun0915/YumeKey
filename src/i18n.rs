@@ -411,7 +411,7 @@ static ZH_TW: Strings = Strings {
     btn_record: "● 錄製",
     btn_stop_record: "⏹ 停止",
     btn_best_window: "⛶ 最佳視窗",
-    btn_editor_quick_menu: "⚙ 錄影・預覽 ▾",
+    btn_editor_quick_menu: "⚙ 編輯器設定 ▾",
 
     menu_back_home: "← 返回主畫面",
     menu_open_folder: "📂 打開設定檔資料夾",
@@ -762,7 +762,7 @@ static ZH_CN: Strings = Strings {
     btn_record: "● 录制",
     btn_stop_record: "⏹ 停止",
     btn_best_window: "⛶ 最佳窗口",
-    btn_editor_quick_menu: "⚙ 录制・预览 ▾",
+    btn_editor_quick_menu: "⚙ 编辑器设置 ▾",
 
     menu_back_home: "← 返回主界面",
     menu_open_folder: "📂 打开配置文件夹",
@@ -1113,7 +1113,7 @@ static EN: Strings = Strings {
     btn_record: "● Rec",
     btn_stop_record: "⏹ Stop",
     btn_best_window: "⛶ Fit Size",
-    btn_editor_quick_menu: "⚙ Rec & Preview ▾",
+    btn_editor_quick_menu: "⚙ Editor Settings ▾",
 
     menu_back_home: "← Back to Home",
     menu_open_folder: "📂 Open Profiles Folder",
@@ -1464,7 +1464,7 @@ static KO: Strings = Strings {
     btn_record: "● 녹화",
     btn_stop_record: "⏹ 중지",
     btn_best_window: "⛶ 최적 크기",
-    btn_editor_quick_menu: "⚙ 녹화・미리보기 ▾",
+    btn_editor_quick_menu: "⚙ 편집기 설정 ▾",
 
     menu_back_home: "← 메인으로",
     menu_open_folder: "📂 프로필 폴더 열기",
@@ -1815,7 +1815,7 @@ static TH: Strings = Strings {
     btn_record: "● บันทึก",
     btn_stop_record: "⏹ หยุด",
     btn_best_window: "⛶ ขนาดเหมาะ",
-    btn_editor_quick_menu: "⚙ อัด・พรีวิว ▾",
+    btn_editor_quick_menu: "⚙ ตั้งค่าตัวแก้ไข ▾",
 
     menu_back_home: "← กลับหน้าหลัก",
     menu_open_folder: "📂 เปิดโฟลเดอร์โปรไฟล์",
