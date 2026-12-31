@@ -513,25 +513,7 @@ impl YumeKeyApp {
 
                     let mut scale_changed = false;
                     ui.horizontal(|ui| {
-                        ui.label(t.set_text_scale);
-                        let sr = ui.add(
-                            egui::Slider::new(&mut self.text_scale_draft, 0.85..=1.40)
-                                .step_by(0.05)
-                                .custom_formatter(|v, _| format!("{}%", (v * 100.0).round())),
-                        );
-                        if sr.drag_stopped() || (sr.lost_focus() && (self.text_scale_draft - self.settings.text_scale).abs() > 0.001) {
-                            self.settings.text_scale = self.text_scale_draft;
-                            scale_changed = true;
-                        }
-                        if ui.small_button(t.btn_reset).clicked() {
-                            self.text_scale_draft = 1.0;
-                            self.settings.text_scale = 1.0;
-                            scale_changed = true;
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(t.set_app_scale);
+                        ui.label(t.set_ui_scale);
                         let zr = ui.add(
                             egui::Slider::new(&mut self.ui_zoom_draft, 0.85..=1.50)
                                 .step_by(0.05)
@@ -540,13 +522,20 @@ impl YumeKeyApp {
                                     format!("{}%", ((v / 1.10) * 100.0).round())
                                 }),
                         );
-                        if zr.drag_stopped() || (zr.lost_focus() && (self.ui_zoom_draft - self.settings.ui_zoom).abs() > 0.001) {
+                        if zr.drag_stopped()
+                            || (zr.lost_focus()
+                                && (self.ui_zoom_draft - self.settings.ui_zoom).abs() > 0.001)
+                        {
                             self.settings.ui_zoom = self.ui_zoom_draft;
+                            self.settings.text_scale = 1.0;
+                            self.text_scale_draft = 1.0;
                             scale_changed = true;
                         }
                         if ui.small_button(t.btn_reset).clicked() {
                             self.ui_zoom_draft = 1.10;
                             self.settings.ui_zoom = 1.10;
+                            self.settings.text_scale = 1.0;
+                            self.text_scale_draft = 1.0;
                             scale_changed = true;
                         }
                     });
@@ -1506,7 +1495,7 @@ impl YumeKeyApp {
             self.settings.monochrome_mode,
         );
         self.pal
-            .apply(ctx, self.settings.text_scale, self.settings.ui_zoom);
+            .apply(ctx, 1.0, self.settings.ui_zoom);
         crate::osd::set_theme(
             (self.pal.bg_card.r(), self.pal.bg_card.g(), self.pal.bg_card.b()),
             (self.pal.accent.r(), self.pal.accent.g(), self.pal.accent.b()),

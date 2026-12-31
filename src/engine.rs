@@ -249,10 +249,26 @@ impl MacroEngine {
             .clone();
 
         if !RUNNING.swap(true, Ordering::SeqCst) {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeBeginPeriod(uPeriod: u32) -> u32;
+            }
+            unsafe {
+                timeBeginPeriod(1);
+            }
+
             thread::Builder::new()
                 .name("yumekey-hooks".into())
                 .spawn(|| unsafe {
                     run_hook_loop();
+                })
+                .ok();
+
+            let state_watch = state.clone();
+            thread::Builder::new()
+                .name("yumekey-watcher".into())
+                .spawn(move || {
+                    run_window_watcher_loop(state_watch);
                 })
                 .ok();
 
@@ -2576,7 +2592,16 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                                 if is_down {
                                     if !was_down {
                                         let _ = handle_key_press_edge(&mut s, vk, ctrl, shift, alt);
-                                        reinject_safe_tab = true;
+                                        let tab_has_macro = s.master_enabled
+                                            && !s.paused
+                                            && !s.macros_paused_by_typing()
+                                            && s.target_matched
+                                            && s.active_rules_and_bindings().0.iter().any(|r| {
+                                                r.enabled && r.trigger.key == KeyCode::Tab
+                                            });
+                                        if !tab_has_macro {
+                                            reinject_safe_tab = true;
+                                        }
                                     }
                                     s.last_event = "已攔截 Alt+Tab".into();
                                     swallow_event = true;
@@ -2817,109 +2842,105 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
 }
 
-fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
-    let mut last_fire: HashMap<String, Instant> = HashMap::new();
-    let mut last_win_check = Instant::now() - Duration::from_secs(1);
+/// Dedicated background watcher for foreground window, auto profile switching, and IME typing state.
+/// Keeping this off `run_macro_loop` guarantees zero Win32 query stalls during macro execution!
+fn run_window_watcher_loop(state_arc: Arc<Mutex<EngineState>>) {
     let mut prev_matched = true;
-
     loop {
-        let check_win = last_win_check.elapsed() >= Duration::from_millis(150);
-        let (proc_name, title, caret_now) = if check_win {
-            last_win_check = Instant::now();
-            let (p, t) = get_foreground_info();
-            let ime = if TYPING_GUARD_ENABLED.load(Ordering::Relaxed) {
-                is_windows_ime_or_typing_active()
-            } else {
-                false
-            };
-            (p, t, ime)
+        let (proc_name, title) = get_foreground_info();
+        let caret_now = if TYPING_GUARD_ENABLED.load(Ordering::Relaxed) {
+            is_windows_ime_or_typing_active()
         } else {
-            (String::new(), String::new(), false)
+            false
         };
 
-        let mut actions_to_run: Vec<(Vec<MacroStep>, Vec<KeyBinding>, bool)> = Vec::new();
-        let mut min_wait_ms: u64 = 5;
-
         if let Ok(mut s) = state_arc.lock() {
-            if check_win {
-                TYPING_GUARD_ENABLED.store(s.profile.typing_guard_enabled, Ordering::Relaxed);
-                s.active_window_proc = proc_name;
-                s.active_window_title = title;
-                s.caret_typing = caret_now;
+            TYPING_GUARD_ENABLED.store(s.profile.typing_guard_enabled, Ordering::Relaxed);
+            s.active_window_proc = proc_name;
+            s.active_window_title = title;
+            s.caret_typing = caret_now;
 
-                // Auto-detect foreground window & auto-switch profile (ignore YumeKey's own exe!)
-                if s.auto_switch_profile && !s.active_window_proc.is_empty() {
-                    let my_exe = std::env::current_exe()
-                        .ok()
-                        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
-                        .unwrap_or_default();
-                    if s.active_window_proc.to_lowercase() != my_exe {
-                        if let Some((file, _)) = s.all_profile_scopes.iter().find(|(_, sc)| {
-                            !matches!(sc, ScopeMode::Global)
-                                && scope_matches(sc, &s.active_window_proc, &s.active_window_title)
-                        }) {
-                            if *file != s.active_profile_file
-                                && s.pending_profile_switch.as_deref() != Some(file.as_str())
-                            {
-                                s.pending_profile_switch = Some(file.clone());
-                            }
+            // Auto-detect foreground window & auto-switch profile (ignore YumeKey's own exe!)
+            if s.auto_switch_profile && !s.active_window_proc.is_empty() {
+                let my_exe = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+                    .unwrap_or_default();
+                if s.active_window_proc.to_lowercase() != my_exe {
+                    if let Some((file, _)) = s.all_profile_scopes.iter().find(|(_, sc)| {
+                        !matches!(sc, ScopeMode::Global)
+                            && scope_matches(sc, &s.active_window_proc, &s.active_window_title)
+                    }) {
+                        if *file != s.active_profile_file
+                            && s.pending_profile_switch.as_deref() != Some(file.as_str())
+                        {
+                            s.pending_profile_switch = Some(file.clone());
                         }
                     }
                 }
+            }
 
-                let matched = scope_matches(
-                    &s.profile.scope,
-                    &s.active_window_proc,
-                    &s.active_window_title,
-                );
-                if matched != prev_matched {
-                    s.reset_runtime_keys();
-                    s.typing_override_profile = None;
-                    last_fire.clear();
-                    prev_matched = matched;
-                }
-                s.target_matched = matched;
-                GUARD_ALT_TAB_LOCK.store(
-                    s.is_guard_active() && s.profile.game_guard.alt_tab == GuardMode::Block,
-                    Ordering::Relaxed,
-                );
+            let matched = scope_matches(
+                &s.profile.scope,
+                &s.active_window_proc,
+                &s.active_window_title,
+            );
+            if matched != prev_matched {
+                s.reset_runtime_keys();
+                s.typing_override_profile = None;
+                prev_matched = matched;
+            }
+            s.target_matched = matched;
+            GUARD_ALT_TAB_LOCK.store(
+                s.is_guard_active() && s.profile.game_guard.alt_tab == GuardMode::Block,
+                Ordering::Relaxed,
+            );
 
-                // Anti-infinite-loop single-level Typing Profile Overlay management:
-                // Only loads when typing starts on a matched target; ALWAYS clears when typing ends or focus leaves!
-                if s.master_enabled && s.target_matched && s.is_typing_now() {
-                    if let TypingBehavior::SwitchProfile(ref target_file) =
-                        s.profile.typing_behavior
-                    {
-                        if !target_file.is_empty() && *target_file != s.active_profile_file {
-                            let need_load = s
-                                .typing_override_profile
-                                .as_ref()
-                                .map(|(f, _)| f != target_file)
-                                .unwrap_or(true);
-                            if need_load {
-                                let path = crate::config::profiles_dir().join(target_file);
-                                if let Ok(data) = std::fs::read_to_string(&path) {
-                                    if let Ok(ov_prof) =
-                                        serde_json::from_str::<MacroProfile>(&data)
-                                    {
-                                        s.typing_override_profile =
-                                            Some((target_file.clone(), ov_prof));
-                                    }
+            // Anti-infinite-loop single-level Typing Profile Overlay management:
+            // Only loads when typing starts on a matched target; ALWAYS clears when typing ends or focus leaves!
+            if s.master_enabled && s.target_matched && s.is_typing_now() {
+                if let TypingBehavior::SwitchProfile(ref target_file) = s.profile.typing_behavior {
+                    if !target_file.is_empty() && *target_file != s.active_profile_file {
+                        let need_load = s
+                            .typing_override_profile
+                            .as_ref()
+                            .map(|(f, _)| f != target_file)
+                            .unwrap_or(true);
+                        if need_load {
+                            let path = crate::config::profiles_dir().join(target_file);
+                            if let Ok(data) = std::fs::read_to_string(&path) {
+                                if let Ok(ov_prof) = serde_json::from_str::<MacroProfile>(&data) {
+                                    s.typing_override_profile =
+                                        Some((target_file.clone(), ov_prof));
                                 }
                             }
-                        } else {
-                            s.typing_override_profile = None;
                         }
                     } else {
                         s.typing_override_profile = None;
                     }
-                } else if s.typing_override_profile.is_some() {
+                } else {
                     s.typing_override_profile = None;
-                    s.toggle_active.clear();
-                    s.once_queue.clear();
                 }
+            } else if s.typing_override_profile.is_some() {
+                s.typing_override_profile = None;
+                s.toggle_active.clear();
+                s.once_queue.clear();
             }
+        }
 
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
+    let mut last_fire: HashMap<String, Instant> = HashMap::new();
+    let running_rules: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+
+    loop {
+        let mut actions_to_run: Vec<(String, Vec<MacroStep>, Vec<KeyBinding>, bool)> = Vec::new();
+        let mut min_wait_ms: u64 = 5;
+
+        if let Ok(mut s) = state_arc.lock() {
             let bypassed = s.bypass_until_mod_up;
 
             if s.master_enabled
@@ -2937,7 +2958,12 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
                 let once_ids: Vec<String> = s.once_queue.drain(..).collect();
                 for id in once_ids {
                     if let Some(rule) = rules_owned.iter().find(|r| r.id == id && r.enabled) {
-                        actions_to_run.push((rule.steps.clone(), bindings.clone(), use_scancode));
+                        actions_to_run.push((
+                            rule.id.clone(),
+                            rule.steps.clone(),
+                            bindings.clone(),
+                            use_scancode,
+                        ));
                     }
                 }
 
@@ -2964,6 +2990,13 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
                     if should_fire {
                         let interval_ms = rule.interval.sample_ms();
                         min_wait_ms = min_wait_ms.min(interval_ms);
+                        let already_running = running_rules
+                            .lock()
+                            .map(|r| r.contains(&rule.id))
+                            .unwrap_or(false);
+                        if already_running {
+                            continue;
+                        }
                         let ready = match last_fire.get(&rule.id) {
                             Some(prev) => {
                                 now.duration_since(*prev) >= Duration::from_millis(interval_ms)
@@ -2973,6 +3006,7 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
                         if ready {
                             last_fire.insert(rule.id.clone(), now);
                             actions_to_run.push((
+                                rule.id.clone(),
                                 rule.steps.clone(),
                                 bindings.clone(),
                                 use_scancode,
@@ -2983,8 +3017,20 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
             }
         }
 
-        for (steps, bindings, use_scancode) in actions_to_run {
-            execute_steps(&steps, &bindings, use_scancode, &state_arc);
+        for (rule_id, steps, bindings, use_scancode) in actions_to_run {
+            if let Ok(mut rr) = running_rules.lock() {
+                if !rr.insert(rule_id.clone()) {
+                    continue;
+                }
+            }
+            let st = state_arc.clone();
+            let rr = running_rules.clone();
+            thread::spawn(move || {
+                execute_steps(&steps, &bindings, use_scancode, &st);
+                if let Ok(mut set) = rr.lock() {
+                    set.remove(&rule_id);
+                }
+            });
         }
 
         if min_wait_ms <= 1 {

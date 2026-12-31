@@ -358,7 +358,7 @@ impl YumeKeyApp {
             &settings.custom_themes,
             settings.monochrome_mode,
         );
-        pal.apply(&cc.egui_ctx, settings.text_scale, settings.ui_zoom);
+        pal.apply(&cc.egui_ctx, 1.0, settings.ui_zoom);
 
         let (active_file, mut profile) = profiles
             .iter()
@@ -1775,9 +1775,8 @@ impl eframe::App for YumeKeyApp {
 
         if self.hwnd_registered && !self.startup_window_applied && !self.settings.start_minimized {
             self.startup_window_applied = true;
-            // Apply the EXACT same optimal window size formula as clicking [最佳視窗] after pixels_per_point is active!
-            let opt_sz = optimal_inner_size(self.settings.ui_zoom, self.settings.text_scale);
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(opt_sz));
+            // Apply the EXACT same optimal window size as clicking [最佳視窗]
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(optimal_inner_size()));
         }
 
         handle_frameless_resize(ctx);
@@ -2358,7 +2357,7 @@ impl eframe::App for YumeKeyApp {
                         if opt_btn.clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
                             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                                optimal_inner_size(self.settings.ui_zoom, self.settings.text_scale),
+                                optimal_inner_size(),
                             ));
                             self.toast(t.btn_best_window);
                         }
@@ -5794,11 +5793,17 @@ fn handle_frameless_resize(ctx: &egui::Context) {
     }
 }
 
-pub(crate) fn optimal_inner_size(ui_zoom: f32, text_scale: f32) -> Vec2 {
-    let zoom_ratio = (ui_zoom / 1.10).clamp(0.75, 1.45);
-    let text_ratio = text_scale.clamp(0.80, 1.50);
-    let ratio = (zoom_ratio * (1.0 + (text_ratio - 1.0) * 0.65)).clamp(0.75, 1.65);
-    Vec2::new((1180.0 * ratio).round(), (790.0 * ratio).round())
+/// Optimal Fit Size in egui points (after `ctx.set_zoom_factor(ui_zoom)` is active,
+/// egui multiplies this by `ui_zoom`, yielding `1180x790` OS logical px at 100% baseline `1.10`).
+pub(crate) fn optimal_inner_size() -> Vec2 {
+    Vec2::new(1073.0, 718.0)
+}
+
+/// Exact same Fit Size in OS logical pixels for `ViewportBuilder::with_inner_size`
+/// BEFORE `ctx.set_zoom_factor(ui_zoom)` runs, so the window opens at exact Fit Size with zero jump!
+pub(crate) fn optimal_startup_os_size(ui_zoom: f32) -> [f32; 2] {
+    let z = ui_zoom.clamp(0.85, 1.50);
+    [(1073.0 * z).round(), (718.0 * z).round()]
 }
 
 fn load_logo_texture(ctx: &egui::Context, custom_path: &str) -> Option<egui::TextureHandle> {

@@ -33,13 +33,7 @@ fn main() -> eframe::Result<()> {
         .ok()
         .and_then(|s| serde_json::from_str::<config::AppSettings>(&s).ok());
     let saved_zoom = loaded_settings.as_ref().map(|s| s.ui_zoom).unwrap_or(1.10);
-    let saved_text_scale = loaded_settings
-        .as_ref()
-        .map(|s| s.text_scale)
-        .unwrap_or(1.0);
-    let init_sz = app::optimal_inner_size(saved_zoom, saved_text_scale);
-    let init_w = init_sz.x;
-    let init_h = init_sz.y;
+    let [init_w, init_h] = app::optimal_startup_os_size(saved_zoom);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("YumeKey")
