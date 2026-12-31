@@ -155,8 +155,15 @@ impl EngineState {
         self.win_down = false;
         self.win_used_as_combo = false;
         self.bypass_until_mod_up = false;
-        BYPASS_ALT_TAB_SWITCH.store(false, Ordering::Relaxed);
-        INJECTED_SWITCH_LALT.store(false, Ordering::Relaxed);
+        let alt_still_held = is_async_down(VK_LMENU as u32) || is_async_down(VK_RMENU as u32);
+        PHYS_LALT_DOWN.store(is_async_down(VK_LMENU as u32), Ordering::Relaxed);
+        PHYS_RALT_DOWN.store(is_async_down(VK_RMENU as u32), Ordering::Relaxed);
+        INJ_LALT_DOWN.store(false, Ordering::Relaxed);
+        INJ_RALT_DOWN.store(false, Ordering::Relaxed);
+        if !alt_still_held {
+            BYPASS_ALT_TAB_SWITCH.store(false, Ordering::Relaxed);
+            INJECTED_SWITCH_LALT.store(false, Ordering::Relaxed);
+        }
     }
 
     fn reset_capture_buffers(&mut self) {
@@ -3280,7 +3287,14 @@ fn reconcile_keys_after_macro(
     };
 
     for (key, left_down) in final_macro_state {
-        let phys_held = phys_snapshot.iter().any(|&pvk| key.matches_vk(pvk));
+        if BYPASS_ALT_TAB_SWITCH.load(Ordering::Relaxed)
+            && matches!(key, KeyCode::Alt | KeyCode::LAlt | KeyCode::RAlt | KeyCode::Tab)
+        {
+            continue;
+        }
+        let phys_held = phys_snapshot.iter().any(|&pvk| key.matches_vk(pvk))
+            || (matches!(key, KeyCode::Alt | KeyCode::LAlt | KeyCode::RAlt)
+                && is_async_down(key.to_vk()));
         if phys_held && !left_down {
             // User is still physically holding this key -> hand control back immediately!
             send_key(key, true, use_scancode);
@@ -3715,57 +3729,62 @@ fn make_kbd_input(vk: u16, down: bool, use_scancode: bool, extended: bool, magic
 ///    held (NEVER based on stale `is_async_down`), so pressing Tab alone can NEVER stick Alt!
 fn send_safe_tab_down(use_scancode: bool) {
     let _guard = SEND_INPUT_LOCK.lock().ok();
-    let restore_lalt =
-        PHYS_LALT_DOWN.load(Ordering::Relaxed) || INJ_LALT_DOWN.load(Ordering::Relaxed);
-    let restore_ralt =
-        PHYS_RALT_DOWN.load(Ordering::Relaxed) || INJ_RALT_DOWN.load(Ordering::Relaxed);
-    let lift_lalt = restore_lalt || is_async_down(VK_LMENU as u32) || is_async_down(VK_MENU as u32);
+    // Verify physical Alt flags against live OS state so stale flags from window switches
+    // can NEVER cause Tab(0~1ms) alone to press or hold Alt!
+    let phys_lalt = PHYS_LALT_DOWN.load(Ordering::Relaxed) && is_async_down(VK_LMENU as u32);
+    let phys_ralt = PHYS_RALT_DOWN.load(Ordering::Relaxed) && is_async_down(VK_RMENU as u32);
+    if !phys_lalt {
+        PHYS_LALT_DOWN.store(false, Ordering::Relaxed);
+    }
+    if !phys_ralt {
+        PHYS_RALT_DOWN.store(false, Ordering::Relaxed);
+    }
+    let restore_lalt = phys_lalt || INJ_LALT_DOWN.load(Ordering::Relaxed);
+    let restore_ralt = phys_ralt || INJ_RALT_DOWN.load(Ordering::Relaxed);
     let lift_ralt = restore_ralt || is_async_down(VK_RMENU as u32);
 
     let mut batch: Vec<INPUT> = Vec::with_capacity(7);
-    if lift_lalt || lift_ralt {
-        batch.push(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: 0xFF,
-                    wScan: 0,
-                    dwFlags: 0,
-                    time: 0,
-                    dwExtraInfo: INJECTED_SAFE_TAB_MAGIC,
-                },
+    // Always tap dummy 0xFF + lift LAlt right before Tab DOWN inside this atomic batch
+    // so even a 0~1ms Tab->Alt race cannot let win32k see VK_MENU=1 during VK_TAB DOWN.
+    batch.push(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: 0xFF,
+                wScan: 0,
+                dwFlags: 0,
+                time: 0,
+                dwExtraInfo: INJECTED_SAFE_TAB_MAGIC,
             },
-        });
-        batch.push(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: 0xFF,
-                    wScan: 0,
-                    dwFlags: KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: INJECTED_SAFE_TAB_MAGIC,
-                },
+        },
+    });
+    batch.push(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: 0xFF,
+                wScan: 0,
+                dwFlags: KEYEVENTF_KEYUP,
+                time: 0,
+                dwExtraInfo: INJECTED_SAFE_TAB_MAGIC,
             },
-        });
-        if lift_lalt {
-            batch.push(make_kbd_input(
-                VK_LMENU,
-                false,
-                use_scancode,
-                false,
-                INJECTED_SAFE_TAB_MAGIC,
-            ));
-        }
-        if lift_ralt {
-            batch.push(make_kbd_input(
-                VK_RMENU,
-                false,
-                use_scancode,
-                true,
-                INJECTED_SAFE_TAB_MAGIC,
-            ));
-        }
+        },
+    });
+    batch.push(make_kbd_input(
+        VK_LMENU,
+        false,
+        use_scancode,
+        false,
+        INJECTED_SAFE_TAB_MAGIC,
+    ));
+    if lift_ralt {
+        batch.push(make_kbd_input(
+            VK_RMENU,
+            false,
+            use_scancode,
+            true,
+            INJECTED_SAFE_TAB_MAGIC,
+        ));
     }
 
     batch.push(make_kbd_input(
@@ -3802,6 +3821,7 @@ fn send_safe_tab_down(use_scancode: bool) {
             std::mem::size_of::<INPUT>() as i32,
         );
     }
+    thread::yield_now();
 }
 
 fn send_key(key: KeyCode, down: bool, use_scancode: bool) {

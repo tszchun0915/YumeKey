@@ -235,17 +235,6 @@ impl YumeKeyApp {
                         self.sync_and_save();
                         self.toast(t.btn_save);
                     }
-                    if ui.small_button(t.notes_open_browser).clicked() {
-                        self.sync_and_save();
-                        match export_note_to_html_and_open(
-                            &self.profile.name,
-                            &self.profile.profile_notes,
-                            &pal,
-                        ) {
-                            Ok(path) => self.toast(format!("🌐 {}", path)),
-                            Err(e) => self.toast(e),
-                        }
-                    }
                     if ui
                         .add(
                             egui::Button::new(

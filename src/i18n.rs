@@ -303,6 +303,9 @@ pub struct Strings {
     pub btn_export_selected: &'static str,
     pub btn_export_macro: &'static str,
     pub btn_export_all: &'static str,
+    pub modal_hint_exe_opt: &'static str,
+    pub modal_hint_exe_ex: &'static str,
+    pub modal_hint_regex_ex: &'static str,
     pub tip_recorder_opt: &'static str,
     pub tip_preview_mode: &'static str,
     pub tip_clicker_points: &'static str,
@@ -597,7 +600,7 @@ static ZH_TW: Strings = Strings {
     typing_safe_note: "※ 離開輸入框或關閉遊戲會自動切回，防死循環",
     typing_unlock_alttab: "打字期間暫時解除鎖 Alt+Tab",
     tip_typing_pause: "偵測到打字輸入狀態時的行為（可點 ⚙ 切換暫停、保持或使用打字專用設定檔）",
-    tip_lock_alttab: "當同時按下 Alt 與 Tab 時不切換視窗；關閉巨集總開關時會同步暫停封鎖",
+    tip_lock_alttab: "當同時按下 Alt 與 Tab 時防止切換視窗（關閉總開關時會自動停用）。\n※ 提醒：此功能透過時間差隔離 Alt 與 Tab，若搭配 0~1ms 極速連點巨集，可能因時間差互相影響而誤觸發部分系統或遊戲功能。",
     tip_auto_switch: "自動偵測前景視窗，符合 .exe / 正則規則時自動切換對應設定檔",
     tip_profile_shortcuts: "快速前往「設定檔快捷鍵」與「巨集開關」設定",
     regex_help_title: "正則表達式語法教學",
@@ -606,7 +609,7 @@ static ZH_TW: Strings = Strings {
     regex_sec_quant: "數量詞",
     regex_sec_anchor: "錨點與分組",
     regex_sec_examples: "實用範例（點擊可直接複製）",
-    notes_hint: "在此輸入設定檔備註、連招筆記...\n支援局部 **粗體**、*斜體*、<size=18>字體大小</size>、| 表格 | 與本地圖片插入，並可直接於瀏覽器預覽。",
+    notes_hint: "在此輸入設定檔備註、連招筆記...\n支援局部 **粗體**、*斜體*、<size=18>字體大小</size>、| 表格 | 與本地圖片插入。",
     notes_mode_edit: "編輯",
     notes_mode_split: "雙欄",
     notes_mode_preview: "閱讀",
@@ -716,6 +719,9 @@ static ZH_TW: Strings = Strings {
     btn_confirm_delete: "確定刪除",
     ctx_dup_selected: "複製選定",
     ctx_del_selected: "刪除選定",
+    modal_hint_exe_opt: "可選，例如 app.exe",
+    modal_hint_exe_ex: "例如 trgame.exe",
+    modal_hint_regex_ex: "例如 ^(trgame|talesrunner)\\.exe$",
 };
 
 static ZH_CN: Strings = Strings {
@@ -949,7 +955,7 @@ static ZH_CN: Strings = Strings {
     typing_safe_note: "※ 离开输入框或关闭游戏会自动切回，防死循环",
     typing_unlock_alttab: "打字期间暂时解除锁 Alt+Tab",
     tip_typing_pause: "检测到打字输入状态时的行为（可点 ⚙ 切换暂停、保持或使用打字专用配置）",
-    tip_lock_alttab: "同时按下 Alt 与 Tab 时不切换窗口；关闭宏总开关时会同步暂停锁定",
+    tip_lock_alttab: "同时按下 Alt 与 Tab 时防止切换窗口（关闭总开关时会自动停用）。\n※ 提醒：此功能通过时间差隔离 Alt 与 Tab，若搭配 0~1ms 极速连点宏，可能因时间差互相影响而误触发部分系统或游戏功能。",
     tip_auto_switch: "自动检测前景窗口，符合 .exe / 正则规则时自动切换对应配置",
     tip_profile_shortcuts: "快速前往「配置快捷键」与「宏开关」设置",
     regex_help_title: "正则表达式语法教程",
@@ -958,7 +964,7 @@ static ZH_CN: Strings = Strings {
     regex_sec_quant: "数量词",
     regex_sec_anchor: "锚点与分组",
     regex_sec_examples: "实用示例（点击可直接复制）",
-    notes_hint: "在此输入配置备注、连招笔记...\n支持局部 **粗体**、*斜体*、<size=18>字体大小</size>、| 表格 | 与本地图片插入，并可直接在浏览器预览。",
+    notes_hint: "在此输入配置备注、连招笔记...\n支持局部 **粗体**、*斜体*、<size=18>字体大小</size>、| 表格 | 与本地图片插入。",
     notes_mode_edit: "编辑",
     notes_mode_split: "分栏",
     notes_mode_preview: "阅读",
@@ -1068,6 +1074,9 @@ static ZH_CN: Strings = Strings {
     btn_confirm_delete: "确定删除",
     ctx_dup_selected: "复制选定",
     ctx_del_selected: "删除选定",
+    modal_hint_exe_opt: "可选，例如 app.exe",
+    modal_hint_exe_ex: "例如 trgame.exe",
+    modal_hint_regex_ex: "例如 ^(trgame|talesrunner)\\.exe$",
 };
 
 static EN: Strings = Strings {
@@ -1301,7 +1310,7 @@ static EN: Strings = Strings {
     typing_safe_note: "* Auto-reverts when leaving text input or closing app",
     typing_unlock_alttab: "Temporarily unlock Alt+Tab while typing",
     tip_typing_pause: "Action when typing is detected (click ⚙ to pause, keep running, or switch profile)",
-    tip_lock_alttab: "Prevent switching windows on Alt+Tab; automatically suspended when Master switch is OFF",
+    tip_lock_alttab: "Prevents window switching on Alt+Tab (auto-disabled when Master switch is OFF).\nNote: Uses timing isolation between Alt and Tab; with 0-1ms rapid macros, timing overlap may occasionally trigger unintended actions.",
     tip_auto_switch: "Auto-detect foreground window and switch to matching profile (.exe / Regex)",
     tip_profile_shortcuts: "Jump to Profile Shortcuts & Master Switch hotkeys",
     regex_help_title: "Regex Syntax Guide",
@@ -1310,7 +1319,7 @@ static EN: Strings = Strings {
     regex_sec_quant: "Quantifiers",
     regex_sec_anchor: "Anchors & Groups",
     regex_sec_examples: "Examples (click to copy)",
-    notes_hint: "Write profile notes & combo guides here...\nSupports partial **bold**, *italic*, <size=18>font size</size>, | tables |, local images & browser view.",
+    notes_hint: "Write profile notes & combo guides here...\nSupports partial **bold**, *italic*, <size=18>font size</size>, | tables | & local images.",
     notes_mode_edit: "Edit",
     notes_mode_split: "Split",
     notes_mode_preview: "Read",
@@ -1420,6 +1429,9 @@ static EN: Strings = Strings {
     btn_confirm_delete: "Delete",
     ctx_dup_selected: "Duplicate Selected",
     ctx_del_selected: "Delete Selected",
+    modal_hint_exe_opt: "Optional, e.g. app.exe",
+    modal_hint_exe_ex: "e.g. trgame.exe",
+    modal_hint_regex_ex: "e.g. ^(trgame|talesrunner)\\.exe$",
 };
 
 static KO: Strings = Strings {
@@ -1653,7 +1665,7 @@ static KO: Strings = Strings {
     typing_safe_note: "※ 입력 종료 또는 앱 종료 시 자동 복귀",
     typing_unlock_alttab: "입력 중 Alt+Tab 잠금 임시 해제",
     tip_typing_pause: "입력 감지 시 동작 (⚙ 클릭하여 일시정지, 유지 또는 프로필 전환 설정)",
-    tip_lock_alttab: "Alt+Tab 창 전환 방지 (마스터 스위치 OFF 시 자동 해제)",
+    tip_lock_alttab: "Alt+Tab 창 전환을 방지합니다 (마스터 스위치 OFF 시 자동 해제).\n※ 안내: Alt와 Tab의 시간차 분리를 사용하므로 0~1ms 초고속 매크로와 함께 사용 시 타이밍 간섭으로 일부 기능이 오작동할 수 있습니다.",
     tip_auto_switch: "활성 창을 자동 감지하여 일치하는 프로필(.exe / 정규식)로 전환",
     tip_profile_shortcuts: "프로필 단축키 및 매크로 스위치 설정으로 이동",
     regex_help_title: "정규식(Regex) 문법 가이드",
@@ -1662,7 +1674,7 @@ static KO: Strings = Strings {
     regex_sec_quant: "수량자",
     regex_sec_anchor: "앵커 및 그룹",
     regex_sec_examples: "실전 예제 (클릭하여 복사)",
-    notes_hint: "프로필 메모 및 콤보 가이드를 입력하세요...\n부분 **굵게**, *기울임*, <size=18>글자 크기</size>, | 표 |, 로컬 이미지 삽입 및 브라우저 보기를 지원합니다.",
+    notes_hint: "프로필 메모 및 콤보 가이드를 입력하세요...\n부분 **굵게**, *기울임*, <size=18>글자 크기</size>, | 표 | 및 로컬 이미지 삽입을 지원합니다.",
     notes_mode_edit: "편집",
     notes_mode_split: "분할",
     notes_mode_preview: "읽기",
@@ -1772,6 +1784,9 @@ static KO: Strings = Strings {
     btn_confirm_delete: "삭제",
     ctx_dup_selected: "선택 복제",
     ctx_del_selected: "선택 삭제",
+    modal_hint_exe_opt: "선택 사항, 예: app.exe",
+    modal_hint_exe_ex: "예: trgame.exe",
+    modal_hint_regex_ex: "예: ^(trgame|talesrunner)\\.exe$",
 };
 
 static TH: Strings = Strings {
@@ -2005,7 +2020,7 @@ static TH: Strings = Strings {
     typing_safe_note: "※ สลับกลับอัตโนมัติเมื่อหยุดพิมพ์หรือปิดแอป",
     typing_unlock_alttab: "ปลดล็อก Alt+Tab ชั่วคราวขณะพิมพ์",
     tip_typing_pause: "พฤติกรรมเมื่อตรวจพบการพิมพ์ (คลิก ⚙ เพื่อตั้งค่าพัก รันต่อ หรือสลับโปรไฟล์)",
-    tip_lock_alttab: "ป้องกันสลับหน้าต่างด้วย Alt+Tab (ปิดอัตโนมัติเมื่อสวิตช์หลักปิด)",
+    tip_lock_alttab: "ป้องกันการสลับหน้าต่างเมื่อกด Alt+Tab (ปิดอัตโนมัติเมื่อสวิตช์หลักปิด)\n※ หมายเหตุ: ฟังก์ชันนี้ใช้จังหวะเวลาแยก Alt และ Tab หากใช้ร่วมกับมาโครความเร็วสูง 0~1ms อาจเกิดการรบกวนและสั่งงานผิดพลาดได้",
     tip_auto_switch: "ตรวจจับหน้าต่างอัตโนมัติและสลับโปรไฟล์ที่ตรงกัน (.exe / Regex)",
     tip_profile_shortcuts: "ไปยังหน้าปุ่มลัดโปรไฟล์และสวิตช์มาโคร",
     regex_help_title: "คู่มือไวยากรณ์ Regex",
@@ -2014,7 +2029,7 @@ static TH: Strings = Strings {
     regex_sec_quant: "ตัวบอกจำนวน",
     regex_sec_anchor: "จุดยึดและกลุ่ม",
     regex_sec_examples: "ตัวอย่าง (คลิกเพื่อคัดลอก)",
-    notes_hint: "เขียนบันทึกโปรไฟล์และคู่มือคอมโบที่นี่...\nรองรับ **ตัวหนา**, *ตัวเอียง*, <size=18>ขนาดอักษร</size>, | ตาราง |, รูปภาพ และการเปิดในเบราว์เซอร์",
+    notes_hint: "เขียนบันทึกโปรไฟล์และคู่มือคอมโบที่นี่...\nรองรับ **ตัวหนา**, *ตัวเอียง*, <size=18>ขนาดอักษร</size>, | ตาราง | และรูปภาพ",
     notes_mode_edit: "แก้ไข",
     notes_mode_split: "แบ่งจอ",
     notes_mode_preview: "อ่าน",
@@ -2124,4 +2139,7 @@ static TH: Strings = Strings {
     btn_confirm_delete: "ลบ",
     ctx_dup_selected: "ทำสำเนาที่เลือก",
     ctx_del_selected: "ลบที่เลือก",
+    modal_hint_exe_opt: "ไม่บังคับ เช่น app.exe",
+    modal_hint_exe_ex: "เช่น trgame.exe",
+    modal_hint_regex_ex: "เช่น ^(trgame|talesrunner)\\.exe$",
 };

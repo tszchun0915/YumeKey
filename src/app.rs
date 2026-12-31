@@ -4825,7 +4825,7 @@ impl YumeKeyApp {
                             commit = true;
                             keep = false;
                         }
-                        if ui.button("取消").clicked() {
+                        if ui.button(t.modal_btn_cancel).clicked() {
                             keep = false;
                         }
                     });
@@ -4877,7 +4877,7 @@ impl YumeKeyApp {
                             self.step_comment_target = None;
                             self.sync_and_save();
                         }
-                        if ui.button("取消").clicked() {
+                        if ui.button(t.modal_btn_cancel).clicked() {
                             self.step_comment_target = None;
                         }
                     });
@@ -4922,9 +4922,9 @@ impl YumeKeyApp {
                             egui::TextEdit::singleline(&mut self.new_profile_exe)
                                 .desired_width(180.0)
                                 .hint_text(if self.new_profile_scope_mode == 2 {
-                                    "例如 ^(trgame|talesrunner)\\.exe$"
+                                    t.modal_hint_regex_ex
                                 } else {
-                                    "可選，例如 app.exe"
+                                    t.modal_hint_exe_opt
                                 }),
                         );
                         if exe_edit.changed() && self.new_profile_scope_mode != 2 {
@@ -5089,7 +5089,7 @@ impl YumeKeyApp {
                             }
                             self.show_running_exes_picker = false;
                         }
-                        if ui.button("取消").clicked() {
+                        if ui.button(t.modal_btn_cancel).clicked() {
                             self.show_new_profile_modal = false;
                             self.show_running_exes_picker = false;
                         }
@@ -5131,7 +5131,7 @@ impl YumeKeyApp {
                             }
                             self.show_new_clicker_modal = false;
                         }
-                        if ui.button("取消").clicked() {
+                        if ui.button(t.modal_btn_cancel).clicked() {
                             self.show_new_clicker_modal = false;
                         }
                     });
@@ -5170,7 +5170,7 @@ impl YumeKeyApp {
                             self.show_delete_clicker_modal = false;
                             self.toast("已刪除滑鼠檔");
                         }
-                        if ui.button("取消").clicked() {
+                        if ui.button(t.modal_btn_cancel).clicked() {
                             self.show_delete_clicker_modal = false;
                         }
                     });
@@ -5238,9 +5238,9 @@ impl YumeKeyApp {
                             egui::TextEdit::singleline(&mut self.profile.saved_target_exe)
                                 .desired_width(180.0)
                                 .hint_text(if self.rename_scope_mode == 2 {
-                                    "例如 ^(trgame|talesrunner)\\.exe$"
+                                    t.modal_hint_regex_ex
                                 } else {
-                                    "例如 trgame.exe"
+                                    t.modal_hint_exe_ex
                                 }),
                         );
                         if exe_edit.changed() {
@@ -5496,7 +5496,7 @@ impl YumeKeyApp {
                             }
                             self.show_clicker_rename_modal = false;
                         }
-                        if ui.button("取消").clicked() {
+                        if ui.button(t.modal_btn_cancel).clicked() {
                             self.show_clicker_rename_modal = false;
                         }
                     });
@@ -5521,7 +5521,7 @@ impl YumeKeyApp {
                             self.show_delete_profile_modal = false;
                             self.toast("已刪除設定檔");
                         }
-                        if ui.button("取消").clicked() {
+                        if ui.button(t.modal_btn_cancel).clicked() {
                             self.show_delete_profile_modal = false;
                         }
                     });
@@ -5607,7 +5607,7 @@ impl YumeKeyApp {
                                     self.pending_merge = None;
                                     self.toast(format!("已合併至 {} 並移除重複檔", target_name));
                                 }
-                                if ui.button("取消").clicked() {
+                                if ui.button(t.modal_btn_cancel).clicked() {
                                     self.rename_draft = self.profile.name.clone();
                                     self.pending_merge = None;
                                 }
@@ -5642,7 +5642,7 @@ impl YumeKeyApp {
                                     self.pending_merge = None;
                                     self.toast(format!("已合併匯入至 {}", target_name));
                                 }
-                                if ui.button("取消").clicked() {
+                                if ui.button(t.modal_btn_cancel).clicked() {
                                     self.pending_merge = None;
                                 }
                             });
@@ -5666,7 +5666,7 @@ impl YumeKeyApp {
                                 self.finalize_import(incoming, false);
                             }
                             ui.add_space(4.0);
-                            if ui.button("取消").clicked() {
+                            if ui.button(t.modal_btn_cancel).clicked() {
                                 self.pending_merge = None;
                             }
                         });
@@ -5699,7 +5699,7 @@ impl YumeKeyApp {
                                     self.pending_merge = None;
                                     self.toast(format!("已合併並切換至 {}", target_name));
                                 }
-                                if ui.button("取消").clicked() {
+                                if ui.button(t.modal_btn_cancel).clicked() {
                                     self.pending_merge = None;
                                 }
                             });
@@ -5748,7 +5748,7 @@ impl YumeKeyApp {
                             self.sync_and_save();
                             self.toast("已合併並同步全部巨集");
                         }
-                        if ui.button("取消").clicked() {
+                        if ui.button(t.modal_btn_cancel).clicked() {
                             self.show_consolidate_modal = false;
                         }
                     });
