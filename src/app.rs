@@ -1058,12 +1058,8 @@ impl YumeKeyApp {
             if let Some(rule) = self.profile.rules.get(idx) {
                 selected_rules.push(rule.clone());
                 for step in &rule.steps {
-                    match &step.action {
-                        config::MacroAction::NamedTap { action_name, .. }
-                        | config::MacroAction::NamedKey { action_name, .. } => {
-                            used_key_names.insert(action_name.clone());
-                        }
-                        _ => {}
+                    if let config::MacroAction::NamedTap { action_name, .. } = &step.action {
+                        used_key_names.insert(action_name.clone());
                     }
                 }
             }
@@ -1113,6 +1109,40 @@ impl YumeKeyApp {
                     }
                 }
                 Err(e) => self.toast(format!("Export failed: {}", e)),
+            }
+        }
+    }
+
+    pub(crate) fn import_macros_with_game_keys(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_directory(config::profiles_dir())
+            .add_filter("YumeKey JSON", &["json"])
+            .pick_file()
+        {
+            match config::read_profile_file(&path) {
+                Ok(incoming) => {
+                    let added_rules = incoming.rules.len();
+                    if added_rules == 0 {
+                        self.toast("No macros found in file");
+                        return;
+                    }
+                    let mut added_keys = 0usize;
+                    for kb in &incoming.key_bindings {
+                        if !self.profile.key_bindings.iter().any(|m| m.name == kb.name) {
+                            self.profile.key_bindings.push(kb.clone());
+                            added_keys += 1;
+                        }
+                    }
+                    for rule in incoming.rules {
+                        self.profile.rules.push(rule);
+                    }
+                    self.mark_dirty();
+                    self.toast(format!(
+                        "Imported {} macro(s) + {} game key(s)",
+                        added_rules, added_keys
+                    ));
+                }
+                Err(e) => self.toast(format!("Import failed: {}", e)),
             }
         }
     }
@@ -2743,6 +2773,31 @@ impl YumeKeyApp {
                     .clicked()
                 {
                     self.perform_undo();
+                }
+                let export_lbl = if self.sel_rules.is_empty() {
+                    t.btn_export
+                } else {
+                    t.btn_export_selected
+                };
+                if ui
+                    .add_enabled(
+                        !self.profile.rules.is_empty(),
+                        egui::Button::new(RichText::new(export_lbl).size(11.5)),
+                    )
+                    .clicked()
+                {
+                    let indices: Vec<usize> = if self.sel_rules.is_empty() {
+                        (0..self.profile.rules.len()).collect()
+                    } else {
+                        self.sel_rules.iter().copied().collect()
+                    };
+                    self.export_macros_with_game_keys(&indices);
+                }
+                if ui
+                    .button(RichText::new(t.btn_import).size(11.5))
+                    .clicked()
+                {
+                    self.import_macros_with_game_keys();
                 }
             });
         });
