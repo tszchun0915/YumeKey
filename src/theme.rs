@@ -1420,14 +1420,24 @@ fn step_duration_preview_ms(step: &MacroStep) -> f64 {
         },
         MacroAction::Mouse { count, wait_ms, .. } => (*wait_ms as f64) * ((*count).max(1) as f64),
         MacroAction::MouseClick { wait_ms, .. } => *wait_ms as f64,
-        MacroAction::MouseMoveAbs { delay_ms, .. } => *delay_ms as f64,
+        MacroAction::MouseMoveAbs {
+            smooth_ms,
+            delay_ms,
+            ..
+        } => (*smooth_ms + *delay_ms) as f64,
         MacroAction::MouseScroll {
             count, interval_ms, ..
         } => (*interval_ms as f64) * ((*count).max(1) as f64),
-        MacroAction::Delay { ms } => *ms as f64,
-        MacroAction::KeyDown { .. }
-        | MacroAction::KeyUp { .. }
-        | MacroAction::MouseMoveRel { .. } => 10.0,
+        MacroAction::Delay { ms, max_ms } => match max_ms {
+            Some(max) if *max > *ms => (*ms as f64 + *max as f64) * 0.5,
+            _ => *ms as f64,
+        },
+        MacroAction::MouseMoveRel {
+            smooth_ms,
+            delay_ms,
+            ..
+        } => ((*smooth_ms + *delay_ms) as f64).max(10.0),
+        MacroAction::KeyDown { .. } | MacroAction::KeyUp { .. } => 10.0,
         MacroAction::OpenTarget { delay_ms, .. } | MacroAction::SendText { delay_ms, .. } => {
             (*delay_ms as f64).max(15.0)
         }

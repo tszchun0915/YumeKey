@@ -885,13 +885,27 @@ impl YumeKeyApp {
                                     client_x: 0,
                                     client_y: 0,
                                     use_window_coord: false,
+                                    smooth_ms: 0,
                                     delay_ms: def_delay,
                                     target_exe: String::new(),
+                                })]);
+                            }
+                            if ui
+                                .small_button(t.editor_add_rel_move)
+                                .on_hover_text(t.step_rel_move_hint)
+                                .clicked()
+                            {
+                                add_steps = Some(vec![MacroStep::new(MacroAction::MouseMoveRel {
+                                    dx: 0,
+                                    dy: 0,
+                                    smooth_ms: 0,
+                                    delay_ms: def_delay,
                                 })]);
                             }
                             if ui.small_button(t.editor_add_wait).clicked() {
                                 add_steps = Some(vec![MacroStep::new(MacroAction::Delay {
                                     ms: def_delay,
+                                    max_ms: None,
                                 })]);
                             }
                             if ui.small_button(t.editor_add_loop).clicked() {
@@ -1501,6 +1515,7 @@ impl YumeKeyApp {
                                                                 client_x,
                                                                 client_y,
                                                                 use_window_coord,
+                                                                smooth_ms,
                                                                 delay_ms,
                                                                 target_exe,
                                                             } => {
@@ -1556,6 +1571,42 @@ impl YumeKeyApp {
                                                                 }
                                                                 changed |=
                                                                     rx.changed() || ry.changed();
+                                                                let sm_btn = ui
+                                                                    .small_button(
+                                                                        if *smooth_ms > 0 {
+                                                                            t.step_move_smooth
+                                                                        } else {
+                                                                            t.step_move_instant
+                                                                        },
+                                                                    )
+                                                                    .on_hover_text(
+                                                                        t.step_move_smooth_hint,
+                                                                    );
+                                                                if sm_btn.hovered() {
+                                                                    child_hit = true;
+                                                                }
+                                                                if sm_btn.clicked() {
+                                                                    *smooth_ms = if *smooth_ms > 0 {
+                                                                        0
+                                                                    } else {
+                                                                        120
+                                                                    };
+                                                                    changed = true;
+                                                                    child_hit = true;
+                                                                }
+                                                                if *smooth_ms > 0 {
+                                                                    let ds = ui.add(
+                                                                        egui::DragValue::new(
+                                                                            smooth_ms,
+                                                                        )
+                                                                        .range(10..=5000)
+                                                                        .suffix("ms"),
+                                                                    );
+                                                                    if ds.hovered() {
+                                                                        child_hit = true;
+                                                                    }
+                                                                    changed |= ds.changed();
+                                                                }
                                                                 ui.label(
                                                                     RichText::new(t.step_wait_label)
                                                                         .size(11.0)
@@ -1597,25 +1648,101 @@ impl YumeKeyApp {
                                                                     child_hit = true;
                                                                 }
                                                             }
-                                                            MacroAction::MouseMoveRel { dx, dy } => {
+                                                            MacroAction::MouseMoveRel {
+                                                                dx,
+                                                                dy,
+                                                                smooth_ms,
+                                                                delay_ms,
+                                                            } => {
                                                                 ui.label(
-                                                                    RichText::new(t.step_move_label)
-                                                                        .size(12.0)
-                                                                        .color(pal.accent),
+                                                                    RichText::new(
+                                                                        t.step_rel_move_label,
+                                                                    )
+                                                                    .size(12.0)
+                                                                    .color(pal.accent),
+                                                                )
+                                                                .on_hover_text(
+                                                                    t.step_rel_move_hint,
                                                                 );
-                                                                let rx = ui.add(
-                                                                    egui::DragValue::new(dx)
-                                                                        .prefix("X:"),
-                                                                );
-                                                                let ry = ui.add(
-                                                                    egui::DragValue::new(dy)
-                                                                        .prefix("Y:"),
-                                                                );
+                                                                let rx = ui
+                                                                    .add(
+                                                                        egui::DragValue::new(dx)
+                                                                            .range(-5000..=5000)
+                                                                            .prefix("X:")
+                                                                            .suffix("px"),
+                                                                    )
+                                                                    .on_hover_text(
+                                                                        t.step_rel_move_hint,
+                                                                    );
+                                                                let ry = ui
+                                                                    .add(
+                                                                        egui::DragValue::new(dy)
+                                                                            .range(-5000..=5000)
+                                                                            .prefix("Y:")
+                                                                            .suffix("px"),
+                                                                    )
+                                                                    .on_hover_text(
+                                                                        t.step_rel_move_hint,
+                                                                    );
                                                                 if rx.hovered() || ry.hovered() {
                                                                     child_hit = true;
                                                                 }
                                                                 changed |=
                                                                     rx.changed() || ry.changed();
+                                                                let sm_btn = ui
+                                                                    .small_button(
+                                                                        if *smooth_ms > 0 {
+                                                                            t.step_move_smooth
+                                                                        } else {
+                                                                            t.step_move_instant
+                                                                        },
+                                                                    )
+                                                                    .on_hover_text(
+                                                                        t.step_move_smooth_hint,
+                                                                    );
+                                                                if sm_btn.hovered() {
+                                                                    child_hit = true;
+                                                                }
+                                                                if sm_btn.clicked() {
+                                                                    *smooth_ms = if *smooth_ms > 0 {
+                                                                        0
+                                                                    } else {
+                                                                        120
+                                                                    };
+                                                                    changed = true;
+                                                                    child_hit = true;
+                                                                }
+                                                                if *smooth_ms > 0 {
+                                                                    let ds = ui.add(
+                                                                        egui::DragValue::new(
+                                                                            smooth_ms,
+                                                                        )
+                                                                        .range(10..=5000)
+                                                                        .suffix("ms"),
+                                                                    );
+                                                                    if ds.hovered() {
+                                                                        child_hit = true;
+                                                                    }
+                                                                    changed |= ds.changed();
+                                                                }
+                                                                ui.label(
+                                                                    RichText::new(t.step_wait_label)
+                                                                        .size(11.0)
+                                                                        .color(pal.text_muted),
+                                                                );
+                                                                let dd = ui.add(
+                                                                    egui::DragValue::new(delay_ms)
+                                                                        .range(0..=60000)
+                                                                        .suffix("ms"),
+                                                                );
+                                                                if dd.hovered() {
+                                                                    child_hit = true;
+                                                                }
+                                                                if dd.changed() {
+                                                                    changed = true;
+                                                                    delay_recorded =
+                                                                        Some(*delay_ms);
+                                                                }
                                                             }
                                                             MacroAction::MouseScroll {
                                                                 up,
@@ -1668,23 +1795,76 @@ impl YumeKeyApp {
                                                                         Some(*interval_ms);
                                                                 }
                                                             }
-                                                            MacroAction::Delay { ms } => {
+                                                            MacroAction::Delay { ms, max_ms } => {
                                                                 ui.label(
                                                                     RichText::new(t.step_wait_label)
                                                                         .size(12.0)
                                                                         .color(pal.text_muted),
                                                                 );
+                                                                let mode_btn = ui
+                                                                    .small_button(
+                                                                        if max_ms.is_some() {
+                                                                            t.step_wait_random
+                                                                        } else {
+                                                                            t.step_wait_fixed
+                                                                        },
+                                                                    )
+                                                                    .on_hover_text(
+                                                                        t.step_wait_mode_hint,
+                                                                    );
+                                                                if mode_btn.hovered() {
+                                                                    child_hit = true;
+                                                                }
+                                                                if mode_btn.clicked() {
+                                                                    if max_ms.is_some() {
+                                                                        *max_ms = None;
+                                                                    } else {
+                                                                        *max_ms = Some(
+                                                                            (*ms)
+                                                                                .saturating_add(50)
+                                                                                .max(10),
+                                                                        );
+                                                                    }
+                                                                    changed = true;
+                                                                    child_hit = true;
+                                                                }
                                                                 let dm = ui.add(
                                                                     egui::DragValue::new(ms)
-                                                                        .range(0..=10000)
+                                                                        .range(0..=60000)
                                                                         .suffix("ms"),
                                                                 );
                                                                 if dm.hovered() {
                                                                     child_hit = true;
                                                                 }
                                                                 if dm.changed() {
+                                                                    if let Some(max) = max_ms {
+                                                                        if *max < *ms {
+                                                                            *max = *ms;
+                                                                        }
+                                                                    }
                                                                     changed = true;
                                                                     delay_recorded = Some(*ms);
+                                                                }
+                                                                if let Some(max) = max_ms {
+                                                                    ui.label(
+                                                                        RichText::new("~")
+                                                                            .size(12.0)
+                                                                            .color(pal.text_muted),
+                                                                    );
+                                                                    let dmax = ui.add(
+                                                                        egui::DragValue::new(max)
+                                                                            .range(0..=60000)
+                                                                            .suffix("ms"),
+                                                                    );
+                                                                    if dmax.hovered() {
+                                                                        child_hit = true;
+                                                                    }
+                                                                    if dmax.changed() {
+                                                                        if *max < *ms {
+                                                                            *ms = *max;
+                                                                        }
+                                                                        changed = true;
+                                                                    }
                                                                 }
                                                             }
                                                             MacroAction::LoopStart {

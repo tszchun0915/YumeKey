@@ -1676,8 +1676,25 @@ pub fn compute_rule_duration_ms(steps: &[MacroStep]) -> u64 {
             MacroAction::MouseClick { wait_ms, .. } => {
                 total = total.saturating_add(*wait_ms).min(CAP_MS);
             }
-            MacroAction::MouseMoveAbs { delay_ms, .. } => {
-                total = total.saturating_add(*delay_ms).min(CAP_MS);
+            MacroAction::MouseMoveAbs {
+                smooth_ms,
+                delay_ms,
+                ..
+            } => {
+                total = total
+                    .saturating_add(*smooth_ms)
+                    .saturating_add(*delay_ms)
+                    .min(CAP_MS);
+            }
+            MacroAction::MouseMoveRel {
+                smooth_ms,
+                delay_ms,
+                ..
+            } => {
+                total = total
+                    .saturating_add(*smooth_ms)
+                    .saturating_add(*delay_ms)
+                    .min(CAP_MS);
             }
             MacroAction::MouseScroll {
                 count, interval_ms, ..
@@ -1687,12 +1704,14 @@ pub fn compute_rule_duration_ms(steps: &[MacroStep]) -> u64 {
                     .saturating_add(interval_ms.saturating_mul(n.saturating_sub(1)))
                     .min(CAP_MS);
             }
-            MacroAction::Delay { ms } => {
-                total = total.saturating_add(*ms).min(CAP_MS);
+            MacroAction::Delay { ms, max_ms } => {
+                let est = match max_ms {
+                    Some(max) if *max > *ms => ms.saturating_add(*max) / 2,
+                    _ => *ms,
+                };
+                total = total.saturating_add(est).min(CAP_MS);
             }
-            MacroAction::KeyDown { .. }
-            | MacroAction::KeyUp { .. }
-            | MacroAction::MouseMoveRel { .. } => {}
+            MacroAction::KeyDown { .. } | MacroAction::KeyUp { .. } => {}
         }
         i += 1;
     }
@@ -2161,7 +2180,10 @@ fn fold_record_gap(s: &mut EngineState, gap: u64) {
             _ => {}
         }
     }
-    s.record_buffer.push(MacroStep::new(MacroAction::Delay { ms: gap }));
+    s.record_buffer.push(MacroStep::new(MacroAction::Delay {
+        ms: gap,
+        max_ms: None,
+    }));
 }
 
 /// Records exact Key Down AND Key Up events with timing folded into each step (filters stray startup edges #8)
@@ -2846,6 +2868,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                                     client_x: cx,
                                     client_y: cy,
                                     use_window_coord: false,
+                                    smooth_ms: 0,
                                     delay_ms: 0,
                                     target_exe: proc_name,
                                 }));
@@ -3526,10 +3549,11 @@ fn execute_steps(
                 client_x,
                 client_y,
                 use_window_coord,
+                smooth_ms,
                 delay_ms,
                 target_exe,
             } => {
-                unsafe {
+                let (tx, ty) = unsafe {
                     if *use_window_coord && !target_exe.is_empty() {
                         let hwnd = find_hwnd_for_target(target_exe, "");
                         if !hwnd.is_null() {
@@ -3538,20 +3562,29 @@ fn execute_steps(
                                 y: *client_y,
                             };
                             ClientToScreen(hwnd, &mut pt);
-                            SetCursorPos(pt.x, pt.y);
+                            (pt.x, pt.y)
                         } else {
-                            SetCursorPos(*x, *y);
+                            (*x, *y)
                         }
                     } else {
-                        SetCursorPos(*x, *y);
+                        (*x, *y)
                     }
-                }
+                };
+                move_mouse_smooth_abs(tx, ty, *smooth_ms, state_arc);
                 if *delay_ms > 0 {
                     thread::sleep(Duration::from_millis(*delay_ms));
                 }
             }
-            MacroAction::MouseMoveRel { dx, dy } => {
-                send_mouse_move_rel(*dx, *dy);
+            MacroAction::MouseMoveRel {
+                dx,
+                dy,
+                smooth_ms,
+                delay_ms,
+            } => {
+                move_mouse_smooth_rel(*dx, *dy, *smooth_ms, state_arc);
+                if *delay_ms > 0 {
+                    thread::sleep(Duration::from_millis(*delay_ms));
+                }
             }
             MacroAction::MouseScroll {
                 up,
@@ -3566,9 +3599,16 @@ fn execute_steps(
                     }
                 }
             }
-            MacroAction::Delay { ms } => {
-                if *ms > 0 {
-                    thread::sleep(Duration::from_millis(*ms));
+            MacroAction::Delay { ms, max_ms } => {
+                let dur = match max_ms {
+                    Some(max) if *max > *ms => {
+                        use rand::Rng;
+                        rand::thread_rng().gen_range(*ms..=*max)
+                    }
+                    _ => *ms,
+                };
+                if dur > 0 {
+                    thread::sleep(Duration::from_millis(dur));
                 }
             }
             MacroAction::OpenTarget {
@@ -3912,6 +3952,136 @@ fn send_mouse_move_rel(dx: i32, dy: i32) {
             },
         };
         SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Foreground absolute cursor move: instant (`smooth_ms == 0`) or human-like quadratic Bézier trajectory.
+fn move_mouse_smooth_abs(
+    target_x: i32,
+    target_y: i32,
+    smooth_ms: u64,
+    state_arc: &Arc<Mutex<EngineState>>,
+) {
+    if smooth_ms == 0 {
+        unsafe {
+            SetCursorPos(target_x, target_y);
+        }
+        return;
+    }
+    let (sx, sy) = get_cursor_pos();
+    let dx = (target_x - sx) as f64;
+    let dy = (target_y - sy) as f64;
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist < 1.0 {
+        unsafe {
+            SetCursorPos(target_x, target_y);
+        }
+        return;
+    }
+    let mx = (sx as f64 + target_x as f64) * 0.5;
+    let my = (sy as f64 + target_y as f64) * 0.5;
+    let px = -dy / dist;
+    let py = dx / dist;
+    let arc = {
+        use rand::Rng;
+        rand::thread_rng().gen_range(-0.18..=0.18) * dist.min(350.0)
+    };
+    let cx = mx + px * arc;
+    let cy = my + py * arc;
+
+    let steps = (smooth_ms / 8).max(2);
+    let start = Instant::now();
+    for s in 1..=steps {
+        if !should_continue_loop(state_arc) {
+            return;
+        }
+        let u = s as f64 / steps as f64;
+        // Smoothstep ease-in-out
+        let t = u * u * (3.0 - 2.0 * u);
+        let inv = 1.0 - t;
+        let nx = if s == steps {
+            target_x
+        } else {
+            (inv * inv * sx as f64 + 2.0 * inv * t * cx + t * t * target_x as f64).round() as i32
+        };
+        let ny = if s == steps {
+            target_y
+        } else {
+            (inv * inv * sy as f64 + 2.0 * inv * t * cy + t * t * target_y as f64).round() as i32
+        };
+        unsafe {
+            SetCursorPos(nx, ny);
+        }
+        let target_elapsed = Duration::from_millis((smooth_ms.saturating_mul(s)) / steps);
+        let elapsed = start.elapsed();
+        if target_elapsed > elapsed {
+            thread::sleep(target_elapsed - elapsed);
+        }
+    }
+}
+
+/// Foreground relative mouse move via SendInput(MOUSEEVENTF_MOVE): instant (`smooth_ms == 0`) or smooth curve with exact total delta.
+fn move_mouse_smooth_rel(
+    dx: i32,
+    dy: i32,
+    smooth_ms: u64,
+    state_arc: &Arc<Mutex<EngineState>>,
+) {
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    if smooth_ms == 0 {
+        send_mouse_move_rel(dx, dy);
+        return;
+    }
+    let fdx = dx as f64;
+    let fdy = dy as f64;
+    let dist = (fdx * fdx + fdy * fdy).sqrt();
+    let (cx, cy) = if dist >= 4.0 {
+        let px = -fdy / dist;
+        let py = fdx / dist;
+        let arc = {
+            use rand::Rng;
+            rand::thread_rng().gen_range(-0.15..=0.15) * dist.min(300.0)
+        };
+        (fdx * 0.5 + px * arc, fdy * 0.5 + py * arc)
+    } else {
+        (fdx * 0.5, fdy * 0.5)
+    };
+
+    let steps = (smooth_ms / 8).max(2);
+    let start = Instant::now();
+    let mut sent_x = 0i32;
+    let mut sent_y = 0i32;
+    for s in 1..=steps {
+        if !should_continue_loop(state_arc) {
+            return;
+        }
+        let u = s as f64 / steps as f64;
+        let t = u * u * (3.0 - 2.0 * u);
+        let inv = 1.0 - t;
+        let cum_x = if s == steps {
+            dx
+        } else {
+            (2.0 * inv * t * cx + t * t * fdx).round() as i32
+        };
+        let cum_y = if s == steps {
+            dy
+        } else {
+            (2.0 * inv * t * cy + t * t * fdy).round() as i32
+        };
+        let step_dx = cum_x - sent_x;
+        let step_dy = cum_y - sent_y;
+        if step_dx != 0 || step_dy != 0 {
+            send_mouse_move_rel(step_dx, step_dy);
+            sent_x = cum_x;
+            sent_y = cum_y;
+        }
+        let target_elapsed = Duration::from_millis((smooth_ms.saturating_mul(s)) / steps);
+        let elapsed = start.elapsed();
+        if target_elapsed > elapsed {
+            thread::sleep(target_elapsed - elapsed);
+        }
     }
 }
 

@@ -557,6 +557,8 @@ pub enum MacroAction {
         #[serde(default)]
         use_window_coord: bool,
         #[serde(default)]
+        smooth_ms: u64,
+        #[serde(default)]
         delay_ms: u64,
         #[serde(default)]
         target_exe: String,
@@ -564,6 +566,10 @@ pub enum MacroAction {
     MouseMoveRel {
         dx: i32,
         dy: i32,
+        #[serde(default)]
+        smooth_ms: u64,
+        #[serde(default)]
+        delay_ms: u64,
     },
     MouseScroll {
         up: bool,
@@ -572,6 +578,8 @@ pub enum MacroAction {
     },
     Delay {
         ms: u64,
+        #[serde(default)]
+        max_ms: Option<u64>,
     },
     LoopStart {
         mode: LoopMode,
