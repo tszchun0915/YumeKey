@@ -338,6 +338,9 @@ pub struct YumeKeyApp {
     rename_scope_mode: u8,
     pub(super) show_typing_popup: bool,
     typing_popup_anchor: Pos2,
+    pub(super) show_alttab_popup: bool,
+    alttab_popup_anchor: Pos2,
+    modal_focus_cancel: bool,
     typing_dropdown_open: bool,
     pub(super) rename_rule_modal: Option<(usize, String)>,
     pub(super) guide_flash_section: Option<(&'static str, Instant)>,
@@ -542,6 +545,9 @@ impl YumeKeyApp {
             rename_scope_mode: 0,
             show_typing_popup: false,
             typing_popup_anchor: Pos2::ZERO,
+            show_alttab_popup: false,
+            alttab_popup_anchor: Pos2::ZERO,
+            modal_focus_cancel: false,
             typing_dropdown_open: false,
             rename_rule_modal: None,
             guide_flash_section: None,
@@ -2360,12 +2366,12 @@ impl eframe::App for YumeKeyApp {
                                 &mut self.settings.auto_switch_profile,
                                 RichText::new("Auto").size(11.5).color(auto_col),
                             )
-                            .on_hover_text(t.tip_auto_switch)
                             .changed()
                         {
                             config::save_settings(&self.settings);
                             self.sync_auto_switch_scopes();
                         }
+                        self.hint_icon(ui, t.tip_auto_switch);
                     });
                 });
             });
@@ -2684,31 +2690,39 @@ impl eframe::App for YumeKeyApp {
                         ui.add_space(4.0);
 
                         // Direct shortcut to Global Profile Shortcuts right above Settings (#1, #16)
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(t.btn_profile_shortcuts)
-                                        .size(12.0)
-                                        .color(pal.text_main),
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            let btn_w = if self.settings.show_hints {
+                                (b_w - 20.0).max(80.0)
+                            } else {
+                                b_w
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(t.btn_profile_shortcuts)
+                                            .size(12.0)
+                                            .color(pal.text_main),
+                                    )
+                                    .fill(pal.bg_row)
+                                    .stroke(Stroke::new(0.75_f32, pal.soft_border()))
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(Vec2::new(btn_w, 28.0)),
                                 )
-                                .fill(pal.bg_row)
-                                .stroke(Stroke::new(0.75_f32, pal.soft_border()))
-                                .rounding(Rounding::same(6.0))
-                                .min_size(Vec2::new(b_w, 28.0)),
-                            )
-                            .on_hover_text(t.tip_profile_shortcuts)
-                            .clicked()
-                        {
-                            self.tab = SurfaceTab::Settings;
-                            self.settings_sub = SettingsSubTab::Hotkeys;
-                            self.ctx_menu = None;
-                        }
+                                .clicked()
+                            {
+                                self.tab = SurfaceTab::Settings;
+                                self.settings_sub = SettingsSubTab::Hotkeys;
+                                self.ctx_menu = None;
+                            }
+                            self.hint_icon(ui, t.tip_profile_shortcuts);
+                        });
 
                         ui.add_space(4.0);
                         ui.separator();
                         ui.add_space(4.0);
 
-                        // Compact Alt+Tab toggle + ⓘ (dimmed while Master Switch is OFF so user sees blocking is suspended!)
+                        // Compact Alt+Tab toggle + ⚙ popup + ⓘ (dimmed while Master Switch is OFF so user sees blocking is suspended!)
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 3.0;
                             let mut block_at =
@@ -2733,6 +2747,25 @@ impl eframe::App for YumeKeyApp {
                                     GuardMode::Default
                                 };
                                 guard_changed = true;
+                            }
+                            let at_cfg_btn = ui.add(
+                                egui::Button::new(RichText::new("⚙").size(11.0))
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .small(),
+                            );
+                            if at_cfg_btn.clicked() {
+                                if self.show_alttab_popup {
+                                    self.show_alttab_popup = false;
+                                } else {
+                                    self.show_alttab_popup = true;
+                                    self.show_typing_popup = false;
+                                    self.typing_dropdown_open = false;
+                                    self.alttab_popup_anchor = Pos2::new(
+                                        at_cfg_btn.rect.right() + 6.0,
+                                        (at_cfg_btn.rect.bottom() - 80.0).max(40.0),
+                                    );
+                                }
                             }
                             self.hint_icon(ui, t.tip_lock_alttab);
                         });
@@ -4716,6 +4749,12 @@ impl YumeKeyApp {
                                     t.typing_unlock_alttab,
                                 )
                                 .changed();
+                            typing_changed |= ui
+                                .checkbox(
+                                    &mut self.profile.typing_guard_in_global,
+                                    t.typing_in_global,
+                                )
+                                .changed();
                         });
                 });
             let main_rect = area_resp.response.rect;
@@ -4796,17 +4835,73 @@ impl YumeKeyApp {
             }
         }
 
+        if self.show_alttab_popup {
+            let mut at_changed = false;
+            let mut close_at = false;
+            let area_resp = egui::Area::new(egui::Id::new("alttab_guard_popup"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(self.alttab_popup_anchor)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .fill(pal.bg_card)
+                        .stroke(Stroke::new(1.0_f32, pal.accent))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(egui::Margin::same(10.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(220.0);
+                            ui.set_max_width(260.0);
+                            ui.label(
+                                RichText::new(t.alttab_popup_title)
+                                    .size(12.5)
+                                    .strong()
+                                    .color(pal.text_main),
+                            );
+                            ui.add_space(4.0);
+                            at_changed |= ui
+                                .checkbox(
+                                    &mut self.profile.alt_tab_lock_in_global,
+                                    t.alttab_in_global,
+                                )
+                                .changed();
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(t.alttab_default_off_note)
+                                    .size(10.5)
+                                    .color(pal.text_muted),
+                            );
+                        });
+                });
+            let main_rect = area_resp.response.rect;
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                    if !main_rect.contains(pos) {
+                        close_at = true;
+                    }
+                }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                close_at = true;
+            }
+            if at_changed {
+                self.sync_and_save();
+            }
+            if close_at {
+                self.show_alttab_popup = false;
+                self.sync_and_save();
+            }
+        }
+
         // Rename Single Macro Modal (triggered by double-click, right-click, or F2 #2)
         if let Some((ridx, mut draft)) = self.rename_rule_modal.take() {
             let mut keep = true;
             let mut commit = false;
-            egui::Window::new("重新命名巨集")
+            egui::Window::new(t.btn_rename)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("新巨集名稱:");
+                        ui.label(t.modal_profile_name);
                         let te = ui.add(
                             egui::TextEdit::singleline(&mut draft).desired_width(200.0),
                         );
@@ -4821,7 +4916,7 @@ impl YumeKeyApp {
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("確定").clicked() {
+                        if ui.button(t.modal_btn_ok).clicked() {
                             commit = true;
                             keep = false;
                         }
@@ -5039,8 +5134,15 @@ impl YumeKeyApp {
                         );
                     });
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(t.modal_btn_create).clicked() {
+                    match modal_action_buttons(
+                        ui,
+                        t.modal_btn_create,
+                        t.modal_btn_cancel,
+                        false,
+                        &mut self.modal_focus_cancel,
+                        &pal,
+                    ) {
+                        ModalChoice::Confirm => {
                             let exe = self.new_profile_exe.trim().to_string();
                             let name = if self.new_profile_name.trim().is_empty() {
                                 if !exe.is_empty() && self.new_profile_scope_mode != 2 {
@@ -5089,27 +5191,35 @@ impl YumeKeyApp {
                             }
                             self.show_running_exes_picker = false;
                         }
-                        if ui.button(t.modal_btn_cancel).clicked() {
+                        ModalChoice::Cancel => {
                             self.show_new_profile_modal = false;
                             self.show_running_exes_picker = false;
                         }
-                    });
+                        ModalChoice::None => {}
+                    }
                 });
         }
 
         if self.show_new_clicker_modal {
-            egui::Window::new("新增滑鼠設定檔")
+            egui::Window::new(t.modal_new_clicker_title)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("檔案名稱:");
+                        ui.label(t.modal_file_name);
                         ui.text_edit_singleline(&mut self.new_clicker_name);
                     });
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("建立").clicked() {
+                    match modal_action_buttons(
+                        ui,
+                        t.modal_btn_create,
+                        t.modal_btn_cancel,
+                        false,
+                        &mut self.modal_focus_cancel,
+                        &pal,
+                    ) {
+                        ModalChoice::Confirm => {
                             let stem = MacroProfile::sanitize_filename(
                                 if self.new_clicker_name.trim().is_empty() {
                                     "mouse_preset"
@@ -5127,14 +5237,15 @@ impl YumeKeyApp {
                                 config::save_settings(&self.settings);
                                 self.clicker_presets = config::list_clicker_presets();
                                 self.sync_clicker_and_save();
-                                self.toast(format!("已建立滑鼠檔 {}", stem));
+                                self.toast(format!("{} {}", t.modal_btn_create, stem));
                             }
                             self.show_new_clicker_modal = false;
                         }
-                        if ui.button(t.modal_btn_cancel).clicked() {
+                        ModalChoice::Cancel => {
                             self.show_new_clicker_modal = false;
                         }
-                    });
+                        ModalChoice::None => {}
+                    }
                 });
         }
 
@@ -5145,15 +5256,22 @@ impl YumeKeyApp {
                 .strip_suffix(".json")
                 .unwrap_or(&self.settings.active_clicker_file)
                 .to_string();
-            egui::Window::new("確認刪除滑鼠設定檔")
+            egui::Window::new(t.modal_del_clicker_title)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.label(format!("確定要永久刪除滑鼠設定檔「{}」嗎？", cur_stem));
+                    ui.label(t.modal_del_clicker_msg.replace("{}", &cur_stem));
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if red_delete_button(ui, "確定刪除", &pal).clicked() {
+                    match modal_action_buttons(
+                        ui,
+                        t.btn_confirm_delete,
+                        t.modal_btn_cancel,
+                        true,
+                        &mut self.modal_focus_cancel,
+                        &pal,
+                    ) {
+                        ModalChoice::Confirm => {
                             let old =
                                 config::clickers_dir().join(&self.settings.active_clicker_file);
                             let _ = std::fs::remove_file(old);
@@ -5168,12 +5286,13 @@ impl YumeKeyApp {
                                 self.sync_clicker_and_save();
                             }
                             self.show_delete_clicker_modal = false;
-                            self.toast("已刪除滑鼠檔");
+                            self.toast(format!("{} {}", t.btn_confirm_delete, cur_stem));
                         }
-                        if ui.button(t.modal_btn_cancel).clicked() {
+                        ModalChoice::Cancel => {
                             self.show_delete_clicker_modal = false;
                         }
-                    });
+                        ModalChoice::None => {}
+                    }
                 });
         }
 
@@ -5384,18 +5503,26 @@ impl YumeKeyApp {
                         self.sync_and_save();
                     }
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(t.modal_btn_ok).clicked() {
+                    match modal_action_buttons(
+                        ui,
+                        t.modal_btn_ok,
+                        t.modal_btn_cancel,
+                        false,
+                        &mut self.modal_focus_cancel,
+                        &pal,
+                    ) {
+                        ModalChoice::Confirm => {
                             self.show_rename_modal = false;
                             self.show_running_exes_picker = false;
                             self.attempt_rename_profile();
                         }
-                        if ui.button(t.modal_btn_cancel).clicked() {
+                        ModalChoice::Cancel => {
                             self.rename_draft = self.profile.name.clone();
                             self.show_rename_modal = false;
                             self.show_running_exes_picker = false;
                         }
-                    });
+                        ModalChoice::None => {}
+                    }
                 });
         }
 
@@ -5452,7 +5579,7 @@ impl YumeKeyApp {
 
                         ui.label(pal.styled(t.regex_sec_examples, TextRole::Heading2, false));
                         for (pat, desc) in [
-                            ("^(trgame|talesrunner)\\.exe$", t.regex_ex_exe),
+                            ("^(game|launcher)\\.exe$", t.regex_ex_exe),
                             ("^10000$", t.regex_ex_exact),
                             ("^[A-Za-z0-9_]+$", t.regex_ex_ident),
                             ("\\d{3}-\\d{2}-\\d{4}", t.regex_ex_digits),
@@ -5471,18 +5598,25 @@ impl YumeKeyApp {
         }
 
         if self.show_clicker_rename_modal {
-            egui::Window::new("重新命名滑鼠設定檔")
+            egui::Window::new(t.modal_rename_profile)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("新名稱:");
+                        ui.label(t.modal_file_name);
                         ui.text_edit_singleline(&mut self.clicker_rename_draft);
                     });
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("確定").clicked() {
+                    match modal_action_buttons(
+                        ui,
+                        t.modal_btn_ok,
+                        t.modal_btn_cancel,
+                        false,
+                        &mut self.modal_focus_cancel,
+                        &pal,
+                    ) {
+                        ModalChoice::Confirm => {
                             let stem = MacroProfile::sanitize_filename(&self.clicker_rename_draft);
                             let new_file = format!("{}.json", stem);
                             let old_path =
@@ -5492,39 +5626,49 @@ impl YumeKeyApp {
                                 self.settings.active_clicker_file = new_file;
                                 config::save_settings(&self.settings);
                                 self.clicker_presets = config::list_clicker_presets();
-                                self.toast("已重新命名滑鼠檔");
+                                self.toast(format!("{} {}", t.modal_btn_ok, stem));
                             }
                             self.show_clicker_rename_modal = false;
                         }
-                        if ui.button(t.modal_btn_cancel).clicked() {
+                        ModalChoice::Cancel => {
                             self.show_clicker_rename_modal = false;
                         }
-                    });
+                        ModalChoice::None => {}
+                    }
                 });
         }
 
         if self.show_delete_profile_modal {
-            egui::Window::new("確認刪除設定檔")
+            egui::Window::new(t.modal_del_profile_title)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.label(format!("確定要永久刪除設定檔「{}」嗎？", self.profile.name));
+                    ui.label(t.modal_del_profile_msg.replace("{}", &self.profile.name));
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if red_delete_button(ui, "確定刪除", &pal).clicked() {
+                    match modal_action_buttons(
+                        ui,
+                        t.btn_confirm_delete,
+                        t.modal_btn_cancel,
+                        true,
+                        &mut self.modal_focus_cancel,
+                        &pal,
+                    ) {
+                        ModalChoice::Confirm => {
                             let old = self.active_file.clone();
+                            let old_name = self.profile.name.clone();
                             let _ = config::delete_profile(&old);
                             self.profiles = config::load_all_profiles();
                             let next = self.profiles[0].0.clone();
                             self.switch_profile(&next);
                             self.show_delete_profile_modal = false;
-                            self.toast("已刪除設定檔");
+                            self.toast(format!("{} {}", t.btn_confirm_delete, old_name));
                         }
-                        if ui.button(t.modal_btn_cancel).clicked() {
+                        ModalChoice::Cancel => {
                             self.show_delete_profile_modal = false;
                         }
-                    });
+                        ModalChoice::None => {}
+                    }
                 });
         }
 
@@ -5548,8 +5692,15 @@ impl YumeKeyApp {
                 .show(ctx, |ui| {
                     ui.label(msg);
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if red_delete_button(ui, t.btn_confirm_delete, &pal).clicked() {
+                    match modal_action_buttons(
+                        ui,
+                        t.btn_confirm_delete,
+                        t.modal_btn_cancel,
+                        true,
+                        &mut self.modal_focus_cancel,
+                        &pal,
+                    ) {
+                        ModalChoice::Confirm => {
                             self.push_undo_snapshot();
                             for i in idxs.iter().copied().rev() {
                                 if i < self.profile.rules.len() {
@@ -5568,10 +5719,11 @@ impl YumeKeyApp {
                             self.sync_and_save();
                             self.confirm_delete_macros = None;
                         }
-                        if ui.button(t.modal_btn_cancel).clicked() {
+                        ModalChoice::Cancel => {
                             self.confirm_delete_macros = None;
                         }
-                    });
+                        ModalChoice::None => {}
+                    }
                 });
         }
 
@@ -6065,4 +6217,89 @@ fn load_logo_texture(ctx: &egui::Context, custom_path: &str) -> Option<egui::Tex
         color_img,
         egui::TextureOptions::LINEAR,
     ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModalChoice {
+    None,
+    Confirm,
+    Cancel,
+}
+
+/// Renders [Confirm] and [Cancel] buttons with full keyboard navigation:
+/// - `Esc`: always Cancel
+/// - When no text box has focus: `Left`/`Right`/`Tab` switches between Confirm and Cancel (with focus ring),
+///   and `Enter`/`Space` activates the focused button.
+/// - When a text box has focus: `Enter` confirms directly (while Left/Right keep moving the text caret).
+fn modal_action_buttons(
+    ui: &mut egui::Ui,
+    confirm_label: &str,
+    cancel_label: &str,
+    destructive: bool,
+    focus_cancel: &mut bool,
+    pal: &Palette,
+) -> ModalChoice {
+    let ctx = ui.ctx().clone();
+    let typing_text = ctx.wants_keyboard_input();
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *focus_cancel = false;
+        return ModalChoice::Cancel;
+    }
+
+    if !typing_text {
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+            *focus_cancel = false;
+        } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+            *focus_cancel = true;
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Tab)) {
+            *focus_cancel = !*focus_cancel;
+        }
+    }
+
+    let mut choice = ModalChoice::None;
+    ui.horizontal(|ui| {
+        let confirm_resp = if destructive {
+            red_delete_button(ui, confirm_label, pal)
+        } else {
+            ui.button(confirm_label)
+        };
+        let cancel_resp = ui.button(cancel_label);
+
+        if !typing_text {
+            let focused_rect = if *focus_cancel {
+                cancel_resp.rect
+            } else {
+                confirm_resp.rect
+            };
+            ui.painter().rect_stroke(
+                focused_rect.expand(2.0),
+                Rounding::same(5.0),
+                Stroke::new(1.5_f32, pal.accent),
+            );
+        }
+
+        if confirm_resp.clicked() {
+            choice = ModalChoice::Confirm;
+        } else if cancel_resp.clicked() {
+            choice = ModalChoice::Cancel;
+        }
+    });
+
+    if choice == ModalChoice::None {
+        let activate = ctx.input(|i| i.key_pressed(egui::Key::Enter))
+            || (!typing_text && ctx.input(|i| i.key_pressed(egui::Key::Space)));
+        if activate {
+            choice = if !typing_text && *focus_cancel {
+                ModalChoice::Cancel
+            } else {
+                ModalChoice::Confirm
+            };
+        }
+    }
+
+    if choice != ModalChoice::None {
+        *focus_cancel = false;
+    }
+    choice
 }

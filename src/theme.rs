@@ -976,6 +976,7 @@ struct SimulatedState {
     scroll_up: bool,
     scroll_down: bool,
     move_pos: Option<(i32, i32)>,
+    move_rel: Option<(i32, i32)>,
 }
 
 fn simulate_until_step(
@@ -1062,6 +1063,9 @@ fn simulate_until_step(
             }
             MacroAction::MouseMoveAbs { x, y, .. } if is_cur => {
                 sim.move_pos = Some((*x, *y));
+            }
+            MacroAction::MouseMoveRel { dx, dy, .. } if is_cur => {
+                sim.move_rel = Some((*dx, *dy));
             }
             _ => {}
         }
@@ -1312,7 +1316,44 @@ fn draw_mouse_visual(
     p.rect(x2, Rounding::same(3.0), x2bg, Stroke::new(0.7_f32, soft_b));
     p.text(x2.center(), egui::Align2::CENTER_CENTER, "5", FontId::proportional(8.5), x2fg);
 
-    if let Some((mx, my)) = sim.move_pos {
+    if let Some((dx, dy)) = sim.move_rel {
+        let center = Pos2::new(body.center().x, body.bottom() - 32.0);
+        let radius = 19.0_f32;
+        let ring_bg = mix_color(pal.bg_row, pal.accent, 0.08);
+        p.circle(center, radius, ring_bg, Stroke::new(1.1_f32, pal.accent));
+        // Subtle crosshair axes
+        let axis_col = soft_b;
+        p.line_segment(
+            [Pos2::new(center.x - radius + 3.0, center.y), Pos2::new(center.x + radius - 3.0, center.y)],
+            Stroke::new(0.6_f32, axis_col),
+        );
+        p.line_segment(
+            [Pos2::new(center.x, center.y - radius + 3.0), Pos2::new(center.x, center.y + radius - 3.0)],
+            Stroke::new(0.6_f32, axis_col),
+        );
+        let fx = dx as f32;
+        let fy = dy as f32;
+        let mag = fx.hypot(fy);
+        let knob = if mag > 0.01 {
+            let max_r = radius - 4.5;
+            let len = (mag / 100.0).clamp(0.0, 1.0) * max_r;
+            let len = len.max(5.0_f32.min(max_r));
+            Pos2::new(center.x + (fx / mag) * len, center.y + (fy / mag) * len)
+        } else {
+            center
+        };
+        if mag > 0.01 {
+            p.line_segment([center, knob], Stroke::new(2.0_f32, pal.accent));
+        }
+        p.circle_filled(knob, 4.0, pal.accent);
+        p.text(
+            Pos2::new(body.center().x, body.bottom() - 7.0),
+            egui::Align2::CENTER_CENTER,
+            format!("{:+},{:+}", dx, dy),
+            FontId::proportional(8.5),
+            pal.accent,
+        );
+    } else if let Some((mx, my)) = sim.move_pos {
         p.text(
             Pos2::new(body.center().x, body.bottom() - 22.0),
             egui::Align2::CENTER_CENTER,

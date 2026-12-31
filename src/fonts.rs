@@ -10,7 +10,9 @@ pub fn configure_fonts(ctx: &egui::Context, preferred_lang: Language) {
     let candidates: &[(&str, &str)] = &[
         ("cjk_tw", r"C:\Windows\Fonts\msjh.ttc"),
         ("cjk_tw_bold", r"C:\Windows\Fonts\msjhbd.ttc"),
-        ("cjk_cn", r"C:\Windows\Fonts\simhei.ttf"),
+        ("cjk_cn", r"C:\Windows\Fonts\msyh.ttc"),
+        ("cjk_cn_bold", r"C:\Windows\Fonts\msyhbd.ttc"),
+        ("cjk_cn_fb", r"C:\Windows\Fonts\simhei.ttf"),
         ("korean", r"C:\Windows\Fonts\malgun.ttf"),
         ("korean_bold", r"C:\Windows\Fonts\malgunbd.ttf"),
         ("thai", r"C:\Windows\Fonts\LeelawUI.ttf"),
@@ -29,8 +31,8 @@ pub fn configure_fonts(ctx: &egui::Context, preferred_lang: Language) {
     }
 
     let order: Vec<&str> = match preferred_lang {
-        Language::ZhTW => vec!["cjk_tw", "cjk_cn", "korean", "thai", "thai_fb", "symbols"],
-        Language::ZhCN => vec!["cjk_cn", "cjk_tw", "korean", "thai", "thai_fb", "symbols"],
+        Language::ZhTW => vec!["cjk_tw", "cjk_cn", "cjk_cn_fb", "korean", "thai", "thai_fb", "symbols"],
+        Language::ZhCN => vec!["cjk_cn", "cjk_tw", "cjk_cn_fb", "korean", "thai", "thai_fb", "symbols"],
         Language::Ko => vec!["korean", "cjk_tw", "cjk_cn", "thai", "thai_fb", "symbols"],
         Language::Th => vec!["thai", "thai_fb", "cjk_tw", "cjk_cn", "korean", "symbols"],
         Language::En => vec!["cjk_tw", "cjk_cn", "korean", "thai", "thai_fb", "symbols"],
@@ -56,9 +58,14 @@ pub fn configure_fonts(ctx: &egui::Context, preferred_lang: Language) {
 
     // Dedicated Bold font family for Notes editor (#5)
     let mut bold_chain: Vec<String> = Vec::new();
-    for b in ["cjk_tw_bold", "korean_bold"] {
-        if loaded.contains(&b) {
-            bold_chain.push(b.to_string());
+    let bold_order: &[&str] = match preferred_lang {
+        Language::ZhCN => &["cjk_cn_bold", "cjk_tw_bold", "korean_bold"],
+        Language::Ko => &["korean_bold", "cjk_tw_bold", "cjk_cn_bold"],
+        _ => &["cjk_tw_bold", "cjk_cn_bold", "korean_bold"],
+    };
+    for b in bold_order {
+        if loaded.contains(b) {
+            bold_chain.push((*b).to_string());
         }
     }
     for name in &order {

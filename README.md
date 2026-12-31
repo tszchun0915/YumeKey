@@ -1,86 +1,107 @@
-<p align="center">
-  <img src="assets/icon.png" width="96" alt="YumeKey Logo" />
-</p>
+<div align="center">
 
-<h1 align="center">YumeKey</h1>
+# YumeKey
 
-<p align="center">
-  <b>100% 純 AI 製作</b> — 以 Rust 原生打造的 Windows 鍵盤巨集與後台滑鼠連點工具<br/>
-  <sub>純本地免安裝 · 硬體掃描碼 · 自動更新 · 支援 5 大語系</sub>
-</p>
+**The Ultra-User-Friendly, Deeply Customizable Windows Keyboard & Mouse Macro Engine**
 
-<p align="center">
-  <b>🌐 支援語言（Languages）</b><br/>
-  <b>正體中文</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.en.md">English</a> · <a href="README.ko.md">한국어</a> · <a href="README.th.md">ไทย</a>
-</p>
+**English** | [正體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md) | [ภาษาไทย](README.th.md)
+
+[![Release](https://img.shields.io/github/v/release/tszchun0915/YumeKey?color=a855f7&style=flat-square)](https://github.com/tszchun0915/YumeKey/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-blue?style=flat-square)](#)
+[![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange?style=flat-square)](#)
+
+</div>
 
 ---
 
-## ⬇ 直接下載（v5.3.0）
+## Why YumeKey? Break Free from Gaming-Brand Lock-In
 
-前往右側 **[Releases](../../releases/latest)** 直接下載：
-- **`YumeKey.exe`**：單檔免安裝，下載即開即用（內建一鍵背景下載自動取代，並可勾選「無感自動更新」）。
-- **`YumeKey.zip`**：壓縮包（內含 `YumeKey.exe` 與本說明檔）。
+Tired of buying expensive gaming keyboards and mice just to get macro support — only to be stuck with bloated, 500MB+ proprietary drivers like Razer Synapse, Logitech G HUB, or Corsair iCUE that require cloud accounts, hog RAM, and lock your macros to one hardware brand?
 
----
+**YumeKey sets you free.**
 
-## 🚨 固定緊急快捷鍵（任何情況皆生效）
-
-| 快捷鍵 | 功能 | 說明 |
-| :--- | :--- | :--- |
-| **`Ctrl + Alt + Shift + Q`** | 強制關閉程式 | 立即結束整個 YumeKey（即使正在循環或鎖定快捷鍵） |
-| **`Ctrl + Alt + Shift + X`** | 緊急停用巨集 | 立即關閉所有巨集並釋放按鍵 |
+- **Works with ANY keyboard & mouse** — office keyboards, custom mechanical boards, ergonomic mice, laptops, or gaming gear. Never buy a peripheral just for its macro software again.
+- **Beyond gaming-brand drivers** — packed with features even flagship gaming suites don't offer: visual keyboard/mouse/joystick preview, playback timeline scrubbing, human-like Bézier mouse trajectories, random-range waits, background auto-clicking, Regex window matching, cross-profile copy/paste, and one-click macro sharing.
+- **UI-level customization** — customize themes, accent colors, monochrome mode, unified UI scaling, window title/icon branding, and rich built-in Notes with embedded images.
+- **Native Rust, zero bloat, 100% portable** — tiny single executable (`YumeKey.exe`), zero telemetry, zero cloud sign-in, and all settings stored cleanly in a portable `YumeKey_Date/` folder.
 
 ---
 
-## ✨ 核心特色
+## Key Features
 
-- **純本地免安裝**：無需帳號、無廣告、無遙測上傳；開啟時僅可選擇自動檢查 GitHub 更新（可在設定中關閉或開啟後台無感自動更新）。
-- **Rust 原生輕量高速**：硬體掃描碼輸出、重開遊戲防掛後自動恢復辨識、Hook 異常自我修復。
-- **即開即用 & 方便分享**：所有設定與巨集皆存為純 JSON，支援「鍵位映射」與同名合併；分享給朋友後只需改一次遊戲鍵位即可全套沿用。
-- **13 款 4 分組主題 + 自訂主題創作器**：`自動／純黑／純白`、`淺色主題`、`深色主題`、`自訂主題` 4 組水平橫排（支援滑鼠上下滾輪左右捲動），且置頂通知（OSD）會即時同步目前主題配色。
-- **5 大 Unicode 語系**：內建正體中文、简体中文、English（預設）、한국어、ไทย，開箱即時切換無亂碼。
+### Visual Macro Editor & Live Preview
+- **Intuitive Step Editor**: Build complex macros visually without writing a single line of script. Supports multi-select, marquee box-select, drag-to-reorder with auto-scroll, undo/redo, duplicate, and keyboard navigation (`↑`/`↓`, `Shift+↑`/`↓`, `Ctrl+A`, `Ctrl+C`/`Ctrl+V`, `Delete`).
+- **Real-Time Keyboard, Mouse & Joystick Preview**: Click any step or scrub the playback timeline (with adjustable playback speed) to watch pressed/held/released keys, mouse clicks, coordinates, and a gamepad-style joystick indicator for relative pixel moves.
+- **Cycle Duration Display**: View single-cycle duration as either **Average** or **Min ~ Max** range when using random waits.
+- **Built-In Action Recorder**: Record keyboard edges, mouse clicks, and cursor positions directly into editable macro steps.
+
+### Complete Action & Trigger Suite
+- **Flexible Trigger Modes**: **Hold** (repeat while held), **Toggle** (press once to start/stop), and **Once** (fire once per press) — triggered by any keyboard key, modifier combo, or mouse button.
+- **Hardware-Level Input Engine**: Uses Windows `SendInput` with hardware ScanCodes and 1ms timer resolution so macros work reliably across games (including DirectInput titles) and desktop apps alike.
+- **Smart Key Handoff**: When a macro finishes, YumeKey automatically checks your real physical keyboard state so held keys seamlessly return control to you without getting stuck.
+- **Rich Step Actions**:
+  - **Game Keybinds**: Abstract action names mapped once per profile — rebind a key in one place and every macro updates automatically.
+  - **Direct Keys & Mouse Actions**: Tap, Down, Up, repeat by count or duration (`ms`), mouse buttons, and scroll wheels.
+  - **Coordinate Move (Foreground)**: Screen or app-relative coordinates with crosshair drag-to-pick, supporting **Instant** jump or **Trajectory** (human-like quadratic Bézier curve with ease-in-out timing).
+  - **Relative Move (Foreground)**: Move the cursor or camera by exact relative pixels (`X` left/right, `Y` up/down) with **Instant** or **Trajectory** mode and zero rounding drift.
+  - **Wait / Delay**: Choose **Fixed** (`ms`) or **Random Range** (`min ~ max ms`).
+  - **Nested Loops**: Repeat blocks by exact count or duration (`ms`).
+  - **Open Target**: Launch apps, folders, URLs, or Windows utilities (with optional admin elevation or focus-existing-window).
+  - **Send Text**: Type Unicode text directly or paste reliably via clipboard (automatically restoring your previous clipboard).
+  - **Visual Comments**: Organize long macros with zero-overhead note dividers.
+
+### Background Auto Clicker
+- Runs independently in the **background** (`PostMessageW`) inside your target window without hijacking your real cursor.
+- Supports multi-point clicking, crosshair drag-to-pick window coordinates, left/right/middle/double clicks, fixed or random intervals, and separate preset files.
+
+### Smart Profiles, Sharing & Automation
+- **Flexible Target Scoping**: Scope each profile to a **Single App**, **Multiple Apps**, **Regex pattern** (with built-in Regex cheat sheet & crosshair drag-to-add), or **Global**.
+- **Auto Profile Switching**: Optionally auto-detect the foreground window and switch to the matching profile automatically.
+- **Global Profile Hotkeys**: Bind hotkeys to jump directly to a profile or cycle through multiple profiles bound to the same shortcut.
+- **Startup Profile**: Choose **Remember Last Used** or lock startup to any specific profile.
+- **Effortless Sharing**: Export/import a **single macro**, **selected macros**, or **all macros** (automatically bundling any referenced Game Keybinds), or copy & paste macros directly across profiles with `Ctrl+C` / `Ctrl+V`.
+
+### Smart Guards & Safety
+- **Typing Pause**: Automatically detects Windows IME / caret typing state so macros pause (or switch to a dedicated typing profile) while you chat, then resume immediately when you're done. Configurable for Global mode.
+- **Alt+Tab Lock (Off by default)**: Optional guard to prevent accidental Alt+Tab window switching while gaming, with configurable Global mode behavior and clean unlocked Alt+Tab switching when disabled.
+- **Emergency Panic Hotkeys** (always active):
+  - `Ctrl + Alt + Shift + X` — Immediately disable all macros and release keys.
+  - `Ctrl + Alt + Shift + Q` — Force-quit YumeKey immediately.
+
+### Deep UI Customization & Rich Notes
+- **Custom Themes**: Built-in light & dark palettes, custom accent color themes, monochrome mode, and unified UI scaling with one-click Fit Size.
+- **Advanced Branding**: Customize the window title and icon to match your personal setup.
+- **Per-Profile Notes**: Word-style rich text notes with embedded, resizable images stored locally in `YumeKey_Date/notes_assets/`.
+- **Built-In Auto-Updater**: Check and update directly from GitHub Releases without losing any data.
 
 ---
 
-## 🧭 基礎玩法教學
+## Quick Start
 
-### 1. 建立與自動匹配目標程式
-1. 點擊標題列 **`＋`** 新增設定檔（或 **`重新命名`**），自由切換 **`[單項]` / `[多項]` / `[正則式]`**，並可用準星拖拉至目標遊戲或程式視窗。
-2. 勾選標題列右上 **`Auto`**，日後切換前景視窗時即會自動匹配對應設定檔。
-
-### 2. 編寫巨集與實用動作
-1. 切換到 **`巨集 → 設定檔編輯`**，點 **`＋`** 新增巨集、設定觸發鍵與模式（**長按 / 切換 / 一次**）。
-2. 支援多種步驟：
-   - **`+ 遊戲按鍵` / `+ 按鍵`**：支援按下、鬆開、點擊與組合鍵（區分左右 Ctrl / Alt / Shift / Win 與滑鼠側鍵／滾輪）。
-   - **`+ 打開`**：免受鎖 Win 影響直接開啟檔案、PowerShell、截圖工具、**語音輸入（兩階段繞過遊戲 `DISCL_NOWINKEY`）**，並支援「轉移視窗」與「管理員啟動」。
-   - **`+ 文字`**：支援「貼上模式」（自動還原剪貼簿）與「逐字 Unicode 輸入」。
-   - **`+ Loop` / `+ 等待` / `+ 座標` / `+ 備註`**：流程迴圈控制與時間軸鍵盤／滑鼠預覽。
-3. **清單快捷操作**：支援 `Ctrl` 多選、空白處框選、`↑↓ / Shift+↑↓`、`Space` 快速切換啟用／停用、**右鍵／`F2` 重新命名**、`Ctrl+Z` 復原。
-
-### 3. 打字偵測防干擾
-- 在左側欄勾選 **`打字暫停`**，點旁 **`⚙`** 開啟兩層浮動選單，可設定打字時：**暫停巨集**、**保持運作**，或 **切換打字專用設定檔**（單層覆蓋，離開輸入框或關閉遊戲自動切回，絕不死循環），並可獨立決定打字期間是否暫時解除「鎖 Alt+Tab」。
-
-### 4. 後台滑鼠連點
-- 切至頂部 **`滑鼠連點`** 分頁（與巨集設定檔完全獨立），按住準星拖拉至目標視窗放開即可加入座標，全程純後台點擊不干擾實體滑鼠。
+1. Download `YumeKey.exe` (or `YumeKey.zip`) from [**GitHub Releases**](https://github.com/tszchun0915/YumeKey/releases/latest).
+2. Place `YumeKey.exe` in any folder and run it (run as Administrator if targeting elevated games/apps).
+3. All data is saved right next to the executable in `YumeKey_Date/`:
+   - `settings.json` — App preferences, theme & language
+   - `profiles/*.json` — Macro profiles, keybinds & notes
+   - `clickers/*.json` — Background auto-clicker presets
+   - `notes_assets/` — Embedded images for the Notes tab
 
 ---
 
-## 📁 基礎介面位置與本地檔案
+## Build from Source
 
-- **左上角 Logo**：快速選單（設定、打開設定檔資料夾、儲存、匯入）。
-- **導覽列右上角**：永遠固定顯示 **`⛶ 最佳視窗`**（依目前縮放比例自動計算最佳大小，並與啟動預設大小完全一致）。
-- **左側欄底部**：`打字暫停 ⚙`、`鎖 Alt+Tab`、`⌨ 設定檔快捷鍵`、`⚙ 設定`（內含「功能與說明」互動指南）。
-- **本地設定位置**：程式會在執行檔同層自動建立 **`YumeKey_Date/`**：
-  - `YumeKey_Date/settings.json` — 主題、縮放、語言與程式偏好（覆蓋內建預設）
-  - `YumeKey_Date/profiles/*.json` — 各巨集設定檔
-  - `YumeKey_Date/clickers/*.json` — 獨立滑鼠連點設定檔
-  - `YumeKey_Date/notes_assets/` — 備註插入的圖片
+Requires Windows 10/11 and the Rust toolchain (`cargo`):
+
+```bash
+git clone https://github.com/tszchun0915/YumeKey.git
+cd YumeKey
+cargo build --release
+```
+
+The compiled binary will be at `target/release/YumeKey.exe`.
 
 ---
 
-## 🛡 系統管理員與從原始碼編譯
+## License
 
-- **系統管理員權限**：若目標遊戲以管理員身分執行，請點頂部提示條「以系統管理員身分重開」，或在設定勾選永久以管理員開啟。
-- **從原始碼編譯**：安裝 Rust（`x86_64-pc-windows-msvc`）後執行 `cargo build --release`。
-- **免責聲明**：本工具僅供一般操作自動化與個人學習研究使用，使用前請遵守各軟體與遊戲服務條款。
+MIT License — see [LICENSE](LICENSE).

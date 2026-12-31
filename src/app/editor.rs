@@ -2280,9 +2280,17 @@ impl YumeKeyApp {
                         }
 
                         // Bottom-right Single-Cycle Total Duration (#27)
-                        let cycle_ms =
-                            engine::compute_rule_duration_ms(&self.profile.rules[ridx].steps);
-                        let dur_txt = engine::format_duration_ms(cycle_ms);
+                        let (lo_ms, hi_ms) =
+                            engine::compute_rule_duration_range_ms(&self.profile.rules[ridx].steps);
+                        let dur_txt = if self.settings.cycle_duration_show_range && lo_ms != hi_ms {
+                            format!(
+                                "{} ~ {}",
+                                engine::format_duration_ms(lo_ms),
+                                engine::format_duration_ms(hi_ms)
+                            )
+                        } else {
+                            engine::format_duration_ms(lo_ms.saturating_add(hi_ms) / 2)
+                        };
                         ui.add_space(3.0);
                         ui.horizontal(|ui| {
                             if !self.sel_steps.is_empty() {

@@ -176,7 +176,9 @@ impl EngineState {
     }
 
     pub fn is_typing_now(&self) -> bool {
-        self.profile.typing_guard_enabled && self.caret_typing
+        let global_ok = !matches!(self.profile.scope, ScopeMode::Global)
+            || self.profile.typing_guard_in_global;
+        self.profile.typing_guard_enabled && global_ok && self.caret_typing
     }
 
     /// Whether macros are paused right now due to typing behavior (`PauseMacros`)
@@ -201,6 +203,13 @@ impl EngineState {
             && !self.paused
             && self.target_matched
             && (!self.is_typing_now() || !self.profile.typing_unlock_alt_tab)
+    }
+
+    /// Whether Alt+Tab blocking is actively enforced (respects `alt_tab_lock_in_global` when ScopeMode::Global)
+    pub fn is_alt_tab_lock_active(&self) -> bool {
+        let global_ok = !matches!(self.profile.scope, ScopeMode::Global)
+            || self.profile.alt_tab_lock_in_global;
+        self.is_guard_active() && self.profile.game_guard.alt_tab == GuardMode::Block && global_ok
     }
 
     pub fn current_pressing_label(&self) -> String {
@@ -1603,9 +1612,10 @@ pub fn optimize_recorded_steps(raw: Vec<MacroStep>) -> Vec<MacroStep> {
 }
 
 /// Computes total execution duration (in ms) of one full cycle of `steps` (#27)
-pub fn compute_rule_duration_ms(steps: &[MacroStep]) -> u64 {
+pub fn compute_rule_duration_range_ms(steps: &[MacroStep]) -> (u64, u64) {
     const CAP_MS: u64 = 600_001; // > 10 min cap
-    let mut total: u64 = 0;
+    let mut total_min: u64 = 0;
+    let mut total_max: u64 = 0;
     let mut i = 0;
     while i < steps.len() {
         if !steps[i].enabled {
@@ -1616,20 +1626,22 @@ pub fn compute_rule_duration_ms(steps: &[MacroStep]) -> u64 {
             MacroAction::LoopStart { mode, value } => {
                 let end_idx = find_matching_loop_end(steps, i);
                 let body = &steps[i + 1..end_idx.min(steps.len())];
-                let loop_ms = match mode {
+                let (lmin, lmax) = match mode {
                     LoopMode::Count => {
-                        let body_ms = compute_rule_duration_ms(body);
-                        body_ms.saturating_mul(*value)
+                        let (bmin, bmax) = compute_rule_duration_range_ms(body);
+                        (bmin.saturating_mul(*value), bmax.saturating_mul(*value))
                     }
-                    LoopMode::DurationMs => *value,
+                    LoopMode::DurationMs => (*value, *value),
                 };
-                total = total.saturating_add(loop_ms).min(CAP_MS);
+                total_min = total_min.saturating_add(lmin).min(CAP_MS);
+                total_max = total_max.saturating_add(lmax).min(CAP_MS);
                 i = end_idx + 1;
                 continue;
             }
             MacroAction::LoopEnd | MacroAction::Comment { .. } => {}
             MacroAction::OpenTarget { delay_ms, .. } | MacroAction::SendText { delay_ms, .. } => {
-                total = total.saturating_add(*delay_ms);
+                total_min = total_min.saturating_add(*delay_ms).min(CAP_MS);
+                total_max = total_max.saturating_add(*delay_ms).min(CAP_MS);
             }
             MacroAction::NamedTap {
                 press_mode,
@@ -1657,7 +1669,8 @@ pub fn compute_rule_duration_ms(steps: &[MacroStep]) -> u64 {
                     PressMode::Down => *hold_ms,
                     PressMode::Up => *release_ms,
                 };
-                total = total.saturating_add(step_ms).min(CAP_MS);
+                total_min = total_min.saturating_add(step_ms).min(CAP_MS);
+                total_max = total_max.saturating_add(step_ms).min(CAP_MS);
             }
             MacroAction::Mouse {
                 kind,
@@ -1671,51 +1684,50 @@ pub fn compute_rule_duration_ms(steps: &[MacroStep]) -> u64 {
                 } else {
                     wait_ms.saturating_mul(n)
                 };
-                total = total.saturating_add(ms).min(CAP_MS);
+                total_min = total_min.saturating_add(ms).min(CAP_MS);
+                total_max = total_max.saturating_add(ms).min(CAP_MS);
             }
             MacroAction::MouseClick { wait_ms, .. } => {
-                total = total.saturating_add(*wait_ms).min(CAP_MS);
+                total_min = total_min.saturating_add(*wait_ms).min(CAP_MS);
+                total_max = total_max.saturating_add(*wait_ms).min(CAP_MS);
             }
             MacroAction::MouseMoveAbs {
                 smooth_ms,
                 delay_ms,
                 ..
-            } => {
-                total = total
-                    .saturating_add(*smooth_ms)
-                    .saturating_add(*delay_ms)
-                    .min(CAP_MS);
             }
-            MacroAction::MouseMoveRel {
+            | MacroAction::MouseMoveRel {
                 smooth_ms,
                 delay_ms,
                 ..
             } => {
-                total = total
-                    .saturating_add(*smooth_ms)
-                    .saturating_add(*delay_ms)
-                    .min(CAP_MS);
+                let ms = smooth_ms.saturating_add(*delay_ms);
+                total_min = total_min.saturating_add(ms).min(CAP_MS);
+                total_max = total_max.saturating_add(ms).min(CAP_MS);
             }
             MacroAction::MouseScroll {
                 count, interval_ms, ..
             } => {
                 let n = (*count).max(1) as u64;
-                total = total
-                    .saturating_add(interval_ms.saturating_mul(n.saturating_sub(1)))
-                    .min(CAP_MS);
+                let ms = interval_ms.saturating_mul(n.saturating_sub(1));
+                total_min = total_min.saturating_add(ms).min(CAP_MS);
+                total_max = total_max.saturating_add(ms).min(CAP_MS);
             }
             MacroAction::Delay { ms, max_ms } => {
-                let est = match max_ms {
-                    Some(max) if *max > *ms => ms.saturating_add(*max) / 2,
-                    _ => *ms,
-                };
-                total = total.saturating_add(est).min(CAP_MS);
+                let hi = max_ms.map(|m| m.max(*ms)).unwrap_or(*ms);
+                total_min = total_min.saturating_add(*ms).min(CAP_MS);
+                total_max = total_max.saturating_add(hi).min(CAP_MS);
             }
             MacroAction::KeyDown { .. } | MacroAction::KeyUp { .. } => {}
         }
         i += 1;
     }
-    total
+    (total_min, total_max)
+}
+
+pub fn compute_rule_duration_ms(steps: &[MacroStep]) -> u64 {
+    let (lo, hi) = compute_rule_duration_range_ms(steps);
+    lo.saturating_add(hi) / 2
 }
 
 pub fn format_duration_ms(ms: u64) -> String {
@@ -2362,6 +2374,8 @@ fn run_key_poller_loop(state_arc: Arc<Mutex<EngineState>>) {
     let mut prev_down: HashSet<u32> = HashSet::new();
     let mut scan_vks: Vec<u32> = Vec::with_capacity(140);
     scan_vks.extend([
+        VK_LBUTTON as u32, VK_RBUTTON as u32, VK_MBUTTON as u32,
+        VK_XBUTTON1 as u32, VK_XBUTTON2 as u32,
         VK_BACK as u32, VK_TAB as u32, VK_RETURN as u32,
         VK_LSHIFT as u32, VK_RSHIFT as u32,
         VK_LCONTROL as u32, VK_RCONTROL as u32,
@@ -2600,10 +2614,8 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 }
 
                 // Sync lock-free flag for INJECTED_MAGIC & send_key safe-Tab wrapper
-                GUARD_ALT_TAB_LOCK.store(
-                    s.is_guard_active() && s.profile.game_guard.alt_tab == GuardMode::Block,
-                    Ordering::Relaxed,
-                );
+                let alt_tab_locked = s.is_alt_tab_lock_active();
+                GUARD_ALT_TAB_LOCK.store(alt_tab_locked, Ordering::Relaxed);
 
                 // 3-State Shortcut Guard: strictly disabled whenever Master Switch is OFF, paused, or typing!
                 if s.is_guard_active() {
@@ -2629,7 +2641,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                         }
                     }
 
-                    if g.alt_tab == GuardMode::Block && vk == VK_TAB as u32 {
+                    if alt_tab_locked && vk == VK_TAB as u32 {
                         // Lock Alt+Tab ON: physical Alt passes through natively (real hardware key!),
                         // while physical Tab DOWN is always routed through serialized `send_safe_tab_down`
                         // so Windows NEVER sees Alt+Tab yet DirectInput games receive real Tab & Alt!
@@ -2654,33 +2666,28 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                             swallow_event = true;
                         }
                         // Tab UP passes through natively so physical Tab DOWN/UP are cleanly paired!
-                    } else if vk == VK_TAB as u32 && alt {
-                        match g.alt_tab {
-                            GuardMode::Block => {}
-                            GuardMode::Allow | GuardMode::Default => {
-                                // When Lock Alt+Tab is OFF, pressing Alt+Tab automatically bypasses
-                                // macros until Alt is released so Alt/Tab macros never break Windows switching!
-                                s.bypass_until_mod_up = true;
-                                BYPASS_ALT_TAB_SWITCH.store(true, Ordering::Relaxed);
-                                if is_down && !alt_flag {
-                                    // Alt macro had lifted LAlt so raw Tab has LLKHF_ALTDOWN=0;
-                                    // swallow raw Tab and inject atomic [LAlt DOWN, Tab DOWN] after unlocking!
-                                    INJECTED_SWITCH_LALT.store(true, Ordering::Relaxed);
-                                    reinject_alt_tab_switch = true;
-                                    swallow_event = true;
-                                } else {
-                                    return CallNextHookEx(
-                                        std::ptr::null_mut(),
-                                        code,
-                                        wparam,
-                                        lparam,
-                                    );
-                                }
-                            }
+                    } else if !alt_tab_locked && vk == VK_TAB as u32 && alt {
+                        // When Lock Alt+Tab is OFF, pressing Alt+Tab immediately bypasses all macros
+                        // until physical Alt is released, so Alt(0~1ms) macros never drop Alt during switching!
+                        s.bypass_until_mod_up = true;
+                        BYPASS_ALT_TAB_SWITCH.store(true, Ordering::SeqCst);
+                        if is_down {
+                            reinject_alt_tab_switch = true;
+                        } else {
+                            return CallNextHookEx(
+                                std::ptr::null_mut(),
+                                code,
+                                wparam,
+                                lparam,
+                            );
                         }
                     }
 
-                    if !swallow_event && kbd.vkCode == VK_ESCAPE as u32 && (alt || ctrl) {
+                    if !swallow_event
+                        && !reinject_alt_tab_switch
+                        && kbd.vkCode == VK_ESCAPE as u32
+                        && (alt || ctrl)
+                    {
                         match g.alt_esc {
                             GuardMode::Block => {
                                 if is_down {
@@ -2697,7 +2704,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     }
                 }
 
-                if !swallow_event {
+                if !swallow_event && !reinject_alt_tab_switch {
                     // Suppress native CapsLock toggle OR Win Start Menu when used as an active macro trigger (#11, #21)
                     let swallow_special = s.master_enabled
                         && !s.paused
@@ -2733,14 +2740,19 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         }
 
         if release_switch_lalt {
+            let _guard = SEND_INPUT_LOCK.lock().ok();
             let up = make_kbd_input(VK_LMENU, false, true, false, INJECTED_SAFE_TAB_MAGIC);
             SendInput(1, &up, std::mem::size_of::<INPUT>() as i32);
         }
 
-        if swallow_event {
-            if reinject_safe_tab {
-                send_safe_tab_down(true);
-            } else if reinject_alt_tab_switch {
+        if reinject_alt_tab_switch {
+            // Wait for any in-flight macro SendInput to finish; because BYPASS_ALT_TAB_SWITCH is now
+            // true (checked inside SEND_INPUT_LOCK), no macro can lift Alt after this barrier!
+            let _guard = SEND_INPUT_LOCK.lock().ok();
+            let alt_still_down =
+                alt_flag && (is_async_down(VK_LMENU as u32) || is_async_down(VK_RMENU as u32));
+            if !alt_still_down {
+                INJECTED_SWITCH_LALT.store(true, Ordering::Relaxed);
                 let batch = [
                     make_kbd_input(VK_LMENU, true, true, false, INJECTED_SAFE_TAB_MAGIC),
                     make_kbd_input(VK_TAB, true, true, false, INJECTED_SAFE_TAB_MAGIC),
@@ -2750,6 +2762,15 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     batch.as_ptr(),
                     std::mem::size_of::<INPUT>() as i32,
                 );
+                return 1;
+            }
+            drop(_guard);
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
+
+        if swallow_event {
+            if reinject_safe_tab {
+                send_safe_tab_down(true);
             }
             return 1;
         }
@@ -2816,8 +2837,10 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         };
 
         if let Some(vk) = vk_opt {
+            KB_HOOK_EVENTS.fetch_add(1, Ordering::Relaxed);
             if let Some(state_arc) = GLOBAL_STATE.get() {
                 if let Ok(mut s) = state_arc.lock() {
+                    s.last_kb_hook_at = Some(Instant::now());
                     let was_down = s.physical_down.contains(&vk);
                     if is_down {
                         s.physical_down.insert(vk);
@@ -3051,8 +3074,11 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
                     }
                 }
 
-                let hook_alive = KB_HOOK_EVENTS.load(Ordering::Relaxed) > 0;
-                let active_down = if hook_alive {
+                let hook_alive_recently = !s.physical_down.is_empty()
+                    || s.last_kb_hook_at
+                        .map(|t| t.elapsed() < Duration::from_millis(1500))
+                        .unwrap_or(false);
+                let active_down = if hook_alive_recently {
                     &s.physical_down
                 } else {
                     &s.polled_down
@@ -3123,8 +3149,11 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
                                 !s.toggle_active.get(&rule_id).copied().unwrap_or(false)
                             }
                             TriggerMode::Hold => {
-                                let hook_alive = KB_HOOK_EVENTS.load(Ordering::Relaxed) > 0;
-                                let active_down = if hook_alive {
+                                let hook_alive_recently = !s.physical_down.is_empty()
+                                    || s.last_kb_hook_at
+                                        .map(|t| t.elapsed() < Duration::from_millis(1500))
+                                        .unwrap_or(false);
+                                let active_down = if hook_alive_recently {
                                     &s.physical_down
                                 } else {
                                     &s.polled_down
@@ -3885,6 +3914,9 @@ fn send_key(key: KeyCode, down: bool, use_scancode: bool) {
     }
 
     let _guard = SEND_INPUT_LOCK.lock().ok();
+    if BYPASS_ALT_TAB_SWITCH.load(Ordering::Acquire) {
+        return;
+    }
     if matches!(key, KeyCode::LAlt | KeyCode::Alt) {
         INJ_LALT_DOWN.store(down, Ordering::Relaxed);
     } else if key == KeyCode::RAlt {
@@ -4270,24 +4302,24 @@ mod tests {
     #[test]
     fn test_scope_multi_exe_and_regex() {
         let multi = ScopeMode::Process {
-            process_name: "trgame.exe".into(),
+            process_name: "game.exe".into(),
             window_title: String::new(),
             extra_processes: vec!["notepad.exe".into(), "calc.exe".into()],
             use_regex: false,
         };
-        assert!(scope_matches(&multi, "trgame.exe", ""));
+        assert!(scope_matches(&multi, "game.exe", ""));
         assert!(scope_matches(&multi, "NOTEPAD.EXE", ""));
         assert!(!scope_matches(&multi, "chrome.exe", ""));
 
         let re_scope = ScopeMode::Process {
-            process_name: r"^(trgame|talesrunner)\.exe$".into(),
+            process_name: r"^(game|launcher)\.exe$".into(),
             window_title: String::new(),
             extra_processes: Vec::new(),
             use_regex: true,
         };
-        assert!(scope_matches(&re_scope, "trgame.exe", ""));
-        assert!(scope_matches(&re_scope, "TalesRunner.exe", ""));
-        assert!(!scope_matches(&re_scope, "my_trgame.exe", ""));
+        assert!(scope_matches(&re_scope, "game.exe", ""));
+        assert!(scope_matches(&re_scope, "Launcher.exe", ""));
+        assert!(!scope_matches(&re_scope, "my_game.exe", ""));
     }
 
     #[test]
@@ -4300,7 +4332,7 @@ mod tests {
         let mut s = EngineState::new(
             prof,
             AutoClickerConfig::default(),
-            "trgame.json".into(),
+            "game.json".into(),
             Vec::new(),
         );
         s.target_matched = true;
@@ -4309,9 +4341,20 @@ mod tests {
         assert!(s.macros_paused_by_typing());
         assert!(!s.is_guard_active());
 
+        // Global scope opt-out for typing guard
+        s.profile.typing_guard_in_global = false;
+        assert!(!s.macros_paused_by_typing());
+        s.profile.typing_guard_in_global = true;
+
         // Keep Alt+Tab locked while typing when typing_unlock_alt_tab = false
         s.profile.typing_unlock_alt_tab = false;
         assert!(s.is_guard_active());
+
+        // Global scope opt-in for Alt+Tab lock (off by default in Global)
+        s.profile.game_guard.alt_tab = GuardMode::Block;
+        assert!(!s.is_alt_tab_lock_active());
+        s.profile.alt_tab_lock_in_global = true;
+        assert!(s.is_alt_tab_lock_active());
 
         // KeepRunning mode does not pause macros while typing
         s.profile.typing_behavior = TypingBehavior::KeepRunning;

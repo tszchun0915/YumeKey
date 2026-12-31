@@ -107,6 +107,34 @@ impl YumeKeyApp {
         ui.separator();
         ui.add_space(6.0);
 
+        // Section 2.5: 單輪耗時顯示（平均 / 最小~最大）
+        ui.label(pal.styled(t.editor_cycle_mode_title, TextRole::Heading2, false));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let mut dur_changed = false;
+            dur_changed |= ui
+                .radio_value(
+                    &mut self.settings.cycle_duration_show_range,
+                    false,
+                    t.editor_cycle_mode_avg,
+                )
+                .changed();
+            dur_changed |= ui
+                .radio_value(
+                    &mut self.settings.cycle_duration_show_range,
+                    true,
+                    t.editor_cycle_mode_range,
+                )
+                .changed();
+            if dur_changed {
+                config::save_settings(&self.settings);
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+
         // Section 3: Default Editor Delay
         ui.horizontal(|ui| {
             ui.label(pal.styled(t.set_def_delay_title, TextRole::Heading2, false));
@@ -766,17 +794,32 @@ impl YumeKeyApp {
                         .map(|(f, p)| (f.clone(), p.name.clone()))
                         .collect();
                     let cur_start = self.settings.startup_profile_file.clone();
-                    let start_label = prof_list
-                        .iter()
-                        .find(|(f, _)| *f == cur_start)
-                        .map(|(_, n)| n.clone())
-                        .unwrap_or_else(|| "Auto".to_string());
+                    let start_label = if cur_start.is_empty() {
+                        t.set_startup_last_used.to_string()
+                    } else {
+                        prof_list
+                            .iter()
+                            .find(|(f, _)| *f == cur_start)
+                            .map(|(_, n)| n.clone())
+                            .unwrap_or_else(|| t.set_startup_last_used.to_string())
+                    };
                     ui.horizontal(|ui| {
                         ui.label(t.set_startup_profile);
                         egui::ComboBox::from_id_salt("startup_prof_sel")
                             .selected_text(start_label)
-                            .width(150.0)
+                            .width(165.0)
                             .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.settings.startup_profile_file,
+                                        String::new(),
+                                        t.set_startup_last_used,
+                                    )
+                                    .clicked()
+                                {
+                                    config::save_settings(&self.settings);
+                                    self.toast(format!("{} {}", t.set_startup_profile, t.set_startup_last_used));
+                                }
                                 for (f, n) in &prof_list {
                                     if ui
                                         .selectable_value(
@@ -787,7 +830,7 @@ impl YumeKeyApp {
                                         .clicked()
                                     {
                                         config::save_settings(&self.settings);
-                                        self.toast(format!("開機預設 → {}", n));
+                                        self.toast(format!("{} {}", t.set_startup_profile, n));
                                     }
                                 }
                             });
@@ -1459,10 +1502,10 @@ impl YumeKeyApp {
                                 }
                             });
                             for (path, desc) in [
-                                ("settings.json", "App preferences, theme & language"),
-                                ("profiles/*.json", "Macro profiles, keybinds & notes"),
-                                ("clickers/*.json", "Background auto-clicker presets"),
-                                ("notes_assets/", "Embedded images for Notes tab"),
+                                ("settings.json", t.guide_data_settings),
+                                ("profiles/*.json", t.guide_data_profiles),
+                                ("clickers/*.json", t.guide_data_clickers),
+                                ("notes_assets/", t.guide_data_notes_assets),
                             ] {
                                 ui.horizontal(|ui| {
                                     ui.add_space(8.0);

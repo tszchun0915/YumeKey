@@ -750,6 +750,12 @@ pub struct MacroProfile {
     pub typing_switch_target: String,
     #[serde(default = "default_true")]
     pub typing_unlock_alt_tab: bool,
+    /// Whether Typing Pause applies when profile scope is Global
+    #[serde(default = "default_true")]
+    pub typing_guard_in_global: bool,
+    /// Whether Lock Alt+Tab applies when profile scope is Global
+    #[serde(default)]
+    pub alt_tab_lock_in_global: bool,
     pub game_guard: GameGuardConfig,
     pub rules: Vec<MacroRule>,
     #[serde(default)]
@@ -785,6 +791,8 @@ impl MacroProfile {
             typing_behavior: TypingBehavior::PauseMacros,
             typing_switch_target: String::new(),
             typing_unlock_alt_tab: true,
+            typing_guard_in_global: true,
+            alt_tab_lock_in_global: false,
             game_guard: GameGuardConfig::default(),
             rules: Vec::new(),
             auto_clicker: AutoClickerConfig::default(),
@@ -913,6 +921,9 @@ pub struct AppSettings {
     /// Preview visual mode: false = Simple (Pressed / Unpressed only, default), true = Detailed (4-state colors)
     #[serde(default)]
     pub preview_detailed: bool,
+    /// Show cycle duration as Min~Max range instead of average when random waits exist
+    #[serde(default)]
+    pub cycle_duration_show_range: bool,
     #[serde(default)]
     pub preview_target: PreviewTarget,
     #[serde(default)]
@@ -959,11 +970,12 @@ impl Default for AppSettings {
             show_step_preview: false,
             show_preview_mouse: true,
             preview_detailed: false,
+            cycle_duration_show_range: false,
             preview_target: PreviewTarget::Both,
             preview_layout: PreviewLayout::Horizontal,
             preview_kb_first: true,
-            active_profile_file: "blank.json".to_string(),
-            startup_profile_file: "blank.json".to_string(),
+            active_profile_file: String::new(),
+            startup_profile_file: String::new(),
             active_clicker_file: "default.json".to_string(),
             profile_hotkeys: Vec::new(),
             auto_switch_profile: false,
@@ -1011,12 +1023,6 @@ pub fn ensure_dirs_and_defaults() -> (AppSettings, Vec<(String, MacroProfile)>) 
     let cdir = clickers_dir();
     let _ = fs::create_dir_all(&cdir);
 
-    // Ensure only the clean blank default profile exists (no bundled game presets)
-    let blank_path = pdir.join("blank.json");
-    if !blank_path.exists() {
-        let _ = save_profile("blank.json", &MacroProfile::empty_blank());
-    }
-
     let def_click = cdir.join("default.json");
     if !def_click.exists() {
         let _ = save_clicker_preset(&def_click, &AutoClickerConfig::default());
@@ -1030,7 +1036,7 @@ pub fn ensure_dirs_and_defaults() -> (AppSettings, Vec<(String, MacroProfile)>) 
         s
     };
 
-    // Apply startup default profile if configured (#24)
+    // Apply startup default profile if explicitly configured (empty = remember last used!)
     if !settings.startup_profile_file.is_empty()
         && pdir.join(&settings.startup_profile_file).exists()
     {
@@ -1038,6 +1044,13 @@ pub fn ensure_dirs_and_defaults() -> (AppSettings, Vec<(String, MacroProfile)>) 
     }
 
     let profiles = load_all_profiles();
+    if settings.active_profile_file.is_empty()
+        || !profiles.iter().any(|(f, _)| *f == settings.active_profile_file)
+    {
+        if let Some((first, _)) = profiles.first() {
+            settings.active_profile_file = first.clone();
+        }
+    }
     (settings, profiles)
 }
 
