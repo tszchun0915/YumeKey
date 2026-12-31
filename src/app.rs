@@ -1773,13 +1773,11 @@ impl eframe::App for YumeKeyApp {
             }
         }
 
-        if self.hwnd_registered && !self.startup_window_applied {
+        if self.hwnd_registered && !self.startup_window_applied && !self.settings.start_minimized {
             self.startup_window_applied = true;
-            if !self.settings.start_minimized {
-                // Apply the EXACT same optimal window size formula as clicking [最佳視窗] after pixels_per_point is active!
-                let opt_sz = optimal_inner_size(self.settings.ui_zoom);
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(opt_sz));
-            }
+            // Apply the EXACT same optimal window size formula as clicking [最佳視窗] after pixels_per_point is active!
+            let opt_sz = optimal_inner_size(self.settings.ui_zoom, self.settings.text_scale);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(opt_sz));
         }
 
         handle_frameless_resize(ctx);
@@ -2360,7 +2358,7 @@ impl eframe::App for YumeKeyApp {
                         if opt_btn.clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
                             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                                optimal_inner_size(self.settings.ui_zoom),
+                                optimal_inner_size(self.settings.ui_zoom, self.settings.text_scale),
                             ));
                             self.toast(t.btn_best_window);
                         }
@@ -5796,8 +5794,10 @@ fn handle_frameless_resize(ctx: &egui::Context) {
     }
 }
 
-pub(super) fn optimal_inner_size(ui_zoom: f32) -> Vec2 {
-    let ratio = (ui_zoom / 1.10).clamp(0.75, 1.45);
+pub(crate) fn optimal_inner_size(ui_zoom: f32, text_scale: f32) -> Vec2 {
+    let zoom_ratio = (ui_zoom / 1.10).clamp(0.75, 1.45);
+    let text_ratio = text_scale.clamp(0.80, 1.50);
+    let ratio = (zoom_ratio * (1.0 + (text_ratio - 1.0) * 0.65)).clamp(0.75, 1.65);
     Vec2::new((1180.0 * ratio).round(), (790.0 * ratio).round())
 }
 
