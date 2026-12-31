@@ -2569,10 +2569,11 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                                 if is_down {
                                     TAB_SWALLOWED_BY_GUARD.store(true, Ordering::Relaxed);
                                     s.last_event = "已攔截 Alt+Tab".into();
-                                } else if is_up {
-                                    TAB_SWALLOWED_BY_GUARD.store(false, Ordering::Relaxed);
+                                    return 1;
                                 }
-                                return 1;
+                                // Do NOT swallow Tab UP here: if Tab DOWN was swallowed,
+                                // its matching Tab UP was already caught by TAB_SWALLOWED_BY_GUARD above.
+                                // If Tab was pressed BEFORE Alt, letting Tab UP pass through prevents stuck Tab!
                             }
                             GuardMode::Allow | GuardMode::Default => {
                                 // When Lock Alt+Tab is OFF, pressing Alt+Tab automatically bypasses
