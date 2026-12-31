@@ -215,6 +215,8 @@ static GLOBAL_STATE: OnceLock<Arc<Mutex<EngineState>>> = OnceLock::new();
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static TOTAL_ACTIONS: AtomicU64 = AtomicU64::new(0);
 static KB_HOOK_OK: AtomicBool = AtomicBool::new(false);
+static GUARD_ALT_TAB_LOCK: AtomicBool = AtomicBool::new(false);
+static TAB_SWALLOWED_BY_GUARD: AtomicBool = AtomicBool::new(false);
 static KB_HOOK_EVENTS: AtomicU64 = AtomicU64::new(0);
 static HOOK_NEEDS_REINSTALL: AtomicBool = AtomicBool::new(false);
 
@@ -2437,6 +2439,19 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if code >= 0 && lparam != 0 {
         let kbd = &*(lparam as *const KBDLLHOOKSTRUCT);
         if kbd.dwExtraInfo == INJECTED_MAGIC {
+            // Even macro-injected Tab must NEVER trigger Windows Alt+Tab when Lock Alt+Tab is ON.
+            // Lock-free atomic check guarantees zero leaks across all 4 Alt/Tab macro combinations.
+            let is_tab_down = kbd.vkCode == VK_TAB as u32
+                && (wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN);
+            if is_tab_down && GUARD_ALT_TAB_LOCK.load(Ordering::Relaxed) {
+                let alt_any = (kbd.flags & LLKHF_ALTDOWN) != 0
+                    || is_async_down(VK_MENU as u32)
+                    || is_async_down(VK_LMENU as u32)
+                    || is_async_down(VK_RMENU as u32);
+                if alt_any {
+                    return 1;
+                }
+            }
             return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
         }
 
@@ -2482,7 +2497,11 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 
                 let ctrl = has_ctrl(&s.physical_down);
                 let shift = has_shift(&s.physical_down);
-                let alt = alt_flag || has_alt(&s.physical_down) || is_async_down(VK_MENU as u32);
+                let alt = alt_flag
+                    || has_alt(&s.physical_down)
+                    || is_async_down(VK_MENU as u32)
+                    || is_async_down(VK_LMENU as u32)
+                    || is_async_down(VK_RMENU as u32);
 
                 // Fixed Emergency Panic Hotkeys (ALWAYS active, even if locked/typing/looping!):
                 // Ctrl + Alt + Shift + Q -> Force-quit YumeKey immediately
@@ -2504,6 +2523,20 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 // Release bypass_until_mod_up immediately when physical Alt & Ctrl are released
                 if s.bypass_until_mod_up && is_up && !has_alt(&s.physical_down) && !ctrl {
                     s.bypass_until_mod_up = false;
+                }
+
+                // Sync lock-free flag for INJECTED_MAGIC Tab guard
+                GUARD_ALT_TAB_LOCK.store(
+                    s.is_guard_active() && s.profile.game_guard.alt_tab == GuardMode::Block,
+                    Ordering::Relaxed,
+                );
+
+                // Swallow orphaned Tab key-up if its matching key-down was blocked by Lock Alt+Tab
+                if kbd.vkCode == VK_TAB as u32
+                    && is_up
+                    && TAB_SWALLOWED_BY_GUARD.swap(false, Ordering::Relaxed)
+                {
+                    return 1;
                 }
 
                 // 3-State Shortcut Guard: strictly disabled whenever Master Switch is OFF, paused, or typing!
@@ -2534,7 +2567,10 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                         match g.alt_tab {
                             GuardMode::Block => {
                                 if is_down {
+                                    TAB_SWALLOWED_BY_GUARD.store(true, Ordering::Relaxed);
                                     s.last_event = "已攔截 Alt+Tab".into();
+                                } else if is_up {
+                                    TAB_SWALLOWED_BY_GUARD.store(false, Ordering::Relaxed);
                                 }
                                 return 1;
                             }
@@ -2818,6 +2854,10 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
                     prev_matched = matched;
                 }
                 s.target_matched = matched;
+                GUARD_ALT_TAB_LOCK.store(
+                    s.is_guard_active() && s.profile.game_guard.alt_tab == GuardMode::Block,
+                    Ordering::Relaxed,
+                );
 
                 // Anti-infinite-loop single-level Typing Profile Overlay management:
                 // Only loads when typing starts on a matched target; ALWAYS clears when typing ends or focus leaves!
