@@ -3237,7 +3237,7 @@ fn reconcile_keys_after_macro(
                 ..
             } => {
                 if let Some(kb) = bindings.iter().find(|b| b.name == *action_name) {
-                    let k = kb.key.key;
+                    let k = kb.combo.key;
                     if !k.is_mouse() {
                         final_macro_state.insert(k, matches!(press_mode, PressMode::Down));
                     }
