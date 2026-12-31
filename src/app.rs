@@ -1136,7 +1136,7 @@ impl YumeKeyApp {
                     for rule in incoming.rules {
                         self.profile.rules.push(rule);
                     }
-                    self.mark_dirty();
+                    self.sync_and_save();
                     self.toast(format!(
                         "Imported {} macro(s) + {} game key(s)",
                         added_rules, added_keys
@@ -2774,7 +2774,7 @@ impl YumeKeyApp {
                 {
                     self.perform_undo();
                 }
-                let export_lbl = if self.sel_rules.is_empty() {
+                let export_lbl = if self.sel_macros.is_empty() {
                     t.btn_export
                 } else {
                     t.btn_export_selected
@@ -2786,10 +2786,10 @@ impl YumeKeyApp {
                     )
                     .clicked()
                 {
-                    let indices: Vec<usize> = if self.sel_rules.is_empty() {
+                    let indices: Vec<usize> = if self.sel_macros.is_empty() {
                         (0..self.profile.rules.len()).collect()
                     } else {
-                        self.sel_rules.iter().copied().collect()
+                        self.sel_macros.items.iter().copied().collect()
                     };
                     self.export_macros_with_game_keys(&indices);
                 }
