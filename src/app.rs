@@ -772,12 +772,47 @@ impl YumeKeyApp {
             )
         });
 
-        // Right-click ANYWHERE on a row opens the full-row floating context menu (#2!)
+        // Auto-scroll list when dragging near top or bottom edge so items can be dropped above/below viewport
+        if list_dragging {
+            if let Some(pos) = cur_pos {
+                let edge = 30.0;
+                let mut dy = 0.0_f32;
+                if pos.y < scroll_rect.top() + edge {
+                    dy = -((scroll_rect.top() + edge - pos.y).clamp(4.0, 28.0) * 0.45);
+                } else if pos.y > scroll_rect.bottom() - edge {
+                    dy = (pos.y - (scroll_rect.bottom() - edge)).clamp(4.0, 28.0) * 0.45;
+                }
+                if dy.abs() > 0.1 {
+                    let salt = match target {
+                        ListTarget::MacroList => "scroll_macro_list",
+                        ListTarget::Keybinds => "scroll_keybinds",
+                        ListTarget::RuleList => "scroll_editor_rules",
+                        ListTarget::Steps => "scroll_editor_steps",
+                        ListTarget::ClickPoints => "scroll_clicker_points",
+                        ListTarget::ProfileHotkeys => "scroll_profile_hotkeys",
+                    };
+                    let id = ui.make_persistent_id(salt);
+                    if let Some(mut st) = egui::scroll_area::State::load(ui.ctx(), id) {
+                        st.offset.y = (st.offset.y + dy).max(0.0);
+                        st.store(ui.ctx(), id);
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+        }
+
+        // Right-click ANYWHERE on a row (or empty space in macro/step lists) opens the floating context menu (#2!)
         if sec_clicked && !list_dragging {
             if let Some(pos) = cur_pos {
                 if scroll_rect.contains(pos) {
                     if let Some(&(idx, _)) = row_rects.iter().find(|(_, r)| r.contains(pos)) {
                         self.sel_mut(target).right_click(idx);
+                        self.focused_list = Some(target);
+                        self.ctx_menu = Some((target, pos));
+                    } else if matches!(
+                        target,
+                        ListTarget::MacroList | ListTarget::RuleList | ListTarget::Steps
+                    ) {
                         self.focused_list = Some(target);
                         self.ctx_menu = Some((target, pos));
                     }
@@ -2944,8 +2979,19 @@ impl YumeKeyApp {
                 {
                     self.perform_undo();
                 }
+                if !self.sel_macros.is_empty()
+                    && ui
+                        .add_enabled(
+                            !self.profile.rules.is_empty(),
+                            egui::Button::new(RichText::new(t.btn_export_all).size(11.5)),
+                        )
+                        .clicked()
+                {
+                    let all: Vec<usize> = (0..self.profile.rules.len()).collect();
+                    self.export_macros_with_game_keys(&all);
+                }
                 let export_lbl = if self.sel_macros.is_empty() {
-                    t.btn_export
+                    t.btn_export_all
                 } else {
                     t.btn_export_selected
                 };
@@ -2985,6 +3031,25 @@ impl YumeKeyApp {
                 return;
             }
             ui.label(RichText::new("此設定檔目前為空白。").color(pal.text_muted));
+            let empty_avail = ui.available_size().max(Vec2::new(120.0, 120.0));
+            let (_, empty_resp) = ui.allocate_exact_size(empty_avail, egui::Sense::click());
+            let mut empty_paste = false;
+            if !self.rule_clipboard.is_empty() {
+                empty_resp.context_menu(|ui| {
+                    if ui.button(t.ctx_paste).clicked() {
+                        empty_paste = true;
+                        ui.close_menu();
+                    }
+                });
+            }
+            if empty_paste {
+                self.push_undo_snapshot();
+                if self.paste_rules_from_clipboard(0) > 0 {
+                    self.sel_macros.select_only(0);
+                    self.trigger_item_highlight(ListTarget::MacroList, 0);
+                    self.sync_and_save();
+                }
+            }
             return;
         }
 
