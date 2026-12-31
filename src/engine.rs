@@ -34,6 +34,7 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const INJECTED_MAGIC: usize = 0x594B_4559;
+const INJECTED_SAFE_TAB_MAGIC: usize = INJECTED_MAGIC + 1;
 
 pub struct EngineState {
     pub profile: MacroProfile,
@@ -216,9 +217,10 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 static TOTAL_ACTIONS: AtomicU64 = AtomicU64::new(0);
 static KB_HOOK_OK: AtomicBool = AtomicBool::new(false);
 static GUARD_ALT_TAB_LOCK: AtomicBool = AtomicBool::new(false);
-static TAB_SWALLOWED_BY_GUARD: AtomicBool = AtomicBool::new(false);
-static PHYS_ALT_DOWN: AtomicBool = AtomicBool::new(false);
-static INJ_ALT_DOWN: AtomicBool = AtomicBool::new(false);
+static PHYS_LALT_DOWN: AtomicBool = AtomicBool::new(false);
+static PHYS_RALT_DOWN: AtomicBool = AtomicBool::new(false);
+static INJ_LALT_DOWN: AtomicBool = AtomicBool::new(false);
+static INJ_RALT_DOWN: AtomicBool = AtomicBool::new(false);
 static TYPING_GUARD_ENABLED: AtomicBool = AtomicBool::new(true);
 static KB_HOOK_EVENTS: AtomicU64 = AtomicU64::new(0);
 static HOOK_NEEDS_REINSTALL: AtomicBool = AtomicBool::new(false);
@@ -2441,37 +2443,35 @@ unsafe fn run_hook_loop() {
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam != 0 {
         let kbd = &*(lparam as *const KBDLLHOOKSTRUCT);
+        if kbd.dwExtraInfo == INJECTED_SAFE_TAB_MAGIC {
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
+
         let is_down = wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN;
         let is_up = wparam as u32 == WM_KEYUP || wparam as u32 == WM_SYSKEYUP;
-        let is_alt_vk = kbd.vkCode == VK_MENU as u32
-            || kbd.vkCode == VK_LMENU as u32
-            || kbd.vkCode == VK_RMENU as u32;
 
         if kbd.dwExtraInfo == INJECTED_MAGIC {
-            if is_alt_vk {
-                INJ_ALT_DOWN.store(is_down, Ordering::Relaxed);
+            if kbd.vkCode == VK_LMENU as u32 || kbd.vkCode == VK_MENU as u32 {
+                INJ_LALT_DOWN.store(is_down, Ordering::Relaxed);
+            } else if kbd.vkCode == VK_RMENU as u32 {
+                INJ_RALT_DOWN.store(is_down, Ordering::Relaxed);
             }
-            // Even macro-injected Tab must NEVER trigger Windows Alt+Tab when Lock Alt+Tab is ON.
-            // Exact FIFO tracking via PHYS_ALT_DOWN / INJ_ALT_DOWN eliminates GetAsyncKeyState races!
+            // Safety net: any normal INJECTED_MAGIC Tab down while Alt is held is swallowed
+            // (normal send_key already routes Tab down through send_safe_tab_down).
             if kbd.vkCode == VK_TAB as u32
                 && is_down
                 && GUARD_ALT_TAB_LOCK.load(Ordering::Relaxed)
+                && any_alt_down_now((kbd.flags & LLKHF_ALTDOWN) != 0)
             {
-                let alt_any = PHYS_ALT_DOWN.load(Ordering::Relaxed)
-                    || INJ_ALT_DOWN.load(Ordering::Relaxed)
-                    || (kbd.flags & LLKHF_ALTDOWN) != 0
-                    || is_async_down(VK_MENU as u32)
-                    || is_async_down(VK_LMENU as u32)
-                    || is_async_down(VK_RMENU as u32);
-                if alt_any {
-                    return 1;
-                }
+                return 1;
             }
             return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
         }
 
-        if is_alt_vk {
-            PHYS_ALT_DOWN.store(is_down, Ordering::Relaxed);
+        if kbd.vkCode == VK_LMENU as u32 || kbd.vkCode == VK_MENU as u32 {
+            PHYS_LALT_DOWN.store(is_down, Ordering::Relaxed);
+        } else if kbd.vkCode == VK_RMENU as u32 {
+            PHYS_RALT_DOWN.store(is_down, Ordering::Relaxed);
         }
 
         KB_HOOK_EVENTS.fetch_add(1, Ordering::Relaxed);
@@ -2479,6 +2479,8 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         // Preserve exact Left/Right VK codes (LCtrl/RCtrl/LAlt/RAlt/LShift/RShift/LWin/RWin/Apps #10)
         let vk = kbd.vkCode;
         let alt_flag = (kbd.flags & LLKHF_ALTDOWN) != 0;
+        let mut reinject_safe_tab = false;
+        let mut swallow_event = false;
 
         if let Some(state_arc) = GLOBAL_STATE.get() {
             if let Ok(mut s) = state_arc.lock() {
@@ -2514,13 +2516,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 
                 let ctrl = has_ctrl(&s.physical_down);
                 let shift = has_shift(&s.physical_down);
-                let alt = alt_flag
-                    || PHYS_ALT_DOWN.load(Ordering::Relaxed)
-                    || INJ_ALT_DOWN.load(Ordering::Relaxed)
-                    || has_alt(&s.physical_down)
-                    || is_async_down(VK_MENU as u32)
-                    || is_async_down(VK_LMENU as u32)
-                    || is_async_down(VK_RMENU as u32);
+                let alt = any_alt_down_now(alt_flag) || has_alt(&s.physical_down);
 
                 // Fixed Emergency Panic Hotkeys (ALWAYS active, even if locked/typing/looping!):
                 // Ctrl + Alt + Shift + Q -> Force-quit YumeKey immediately
@@ -2544,19 +2540,11 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     s.bypass_until_mod_up = false;
                 }
 
-                // Sync lock-free flag for INJECTED_MAGIC Tab guard
+                // Sync lock-free flag for INJECTED_MAGIC Tab guard & send_key safe-Tab wrapper
                 GUARD_ALT_TAB_LOCK.store(
                     s.is_guard_active() && s.profile.game_guard.alt_tab == GuardMode::Block,
                     Ordering::Relaxed,
                 );
-
-                // Swallow orphaned Tab key-up if its matching key-down was blocked by Lock Alt+Tab
-                if kbd.vkCode == VK_TAB as u32
-                    && is_up
-                    && TAB_SWALLOWED_BY_GUARD.swap(false, Ordering::Relaxed)
-                {
-                    return 1;
-                }
 
                 // 3-State Shortcut Guard: strictly disabled whenever Master Switch is OFF, paused, or typing!
                 if s.is_guard_active() {
@@ -2586,13 +2574,15 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                         match g.alt_tab {
                             GuardMode::Block => {
                                 if is_down {
-                                    TAB_SWALLOWED_BY_GUARD.store(true, Ordering::Relaxed);
+                                    if !was_down {
+                                        let _ = handle_key_press_edge(&mut s, vk, ctrl, shift, alt);
+                                        reinject_safe_tab = true;
+                                    }
                                     s.last_event = "已攔截 Alt+Tab".into();
-                                    return 1;
+                                    swallow_event = true;
                                 }
-                                // Do NOT swallow Tab UP here: if Tab DOWN was swallowed,
-                                // its matching Tab UP was already caught by TAB_SWALLOWED_BY_GUARD above.
-                                // If Tab was pressed BEFORE Alt, letting Tab UP pass through prevents stuck Tab!
+                                // Tab UP always passes through cleanly because Tab DOWN was delivered
+                                // via send_safe_tab_down (or before Alt was pressed).
                             }
                             GuardMode::Allow | GuardMode::Default => {
                                 // When Lock Alt+Tab is OFF, pressing Alt+Tab automatically bypasses
@@ -2606,7 +2596,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                         }
                     }
 
-                    if kbd.vkCode == VK_ESCAPE as u32 && (alt || ctrl) {
+                    if !swallow_event && kbd.vkCode == VK_ESCAPE as u32 && (alt || ctrl) {
                         match g.alt_esc {
                             GuardMode::Block => {
                                 if is_down {
@@ -2623,37 +2613,46 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     }
                 }
 
-                // Suppress native CapsLock toggle OR Win Start Menu when used as an active macro trigger (#11, #21)
-                let swallow_special = s.master_enabled
-                    && !s.paused
-                    && !s.macros_paused_by_typing()
-                    && s.target_matched
-                    && ((vk == VK_CAPITAL as u32
-                        && s.profile
-                            .rules
-                            .iter()
-                            .any(|r| r.enabled && r.trigger.key == KeyCode::CapsLock))
-                        || (is_vk_win(vk)
+                if !swallow_event {
+                    // Suppress native CapsLock toggle OR Win Start Menu when used as an active macro trigger (#11, #21)
+                    let swallow_special = s.master_enabled
+                        && !s.paused
+                        && !s.macros_paused_by_typing()
+                        && s.target_matched
+                        && ((vk == VK_CAPITAL as u32
                             && s.profile
                                 .rules
                                 .iter()
-                                .any(|r| r.enabled && r.trigger.key.matches_vk(vk))));
+                                .any(|r| r.enabled && r.trigger.key == KeyCode::CapsLock))
+                            || (is_vk_win(vk)
+                                && s.profile
+                                    .rules
+                                    .iter()
+                                    .any(|r| r.enabled && r.trigger.key.matches_vk(vk))));
 
-                if is_down && !was_down {
-                    if handle_key_press_edge(&mut s, vk, ctrl, shift, alt) || swallow_special {
+                    if is_down && !was_down {
+                        if handle_key_press_edge(&mut s, vk, ctrl, shift, alt) || swallow_special {
+                            return 1;
+                        }
+                    } else if is_up && s.recording {
+                        if !s.profile.record_hotkey.matches(vk, ctrl, shift, alt) {
+                            record_key_edge(&mut s, vk, false);
+                        }
+                        if swallow_special {
+                            return 1;
+                        }
+                    } else if swallow_special {
                         return 1;
                     }
-                } else if is_up && s.recording {
-                    if !s.profile.record_hotkey.matches(vk, ctrl, shift, alt) {
-                        record_key_edge(&mut s, vk, false);
-                    }
-                    if swallow_special {
-                        return 1;
-                    }
-                } else if swallow_special {
-                    return 1;
                 }
             }
+        }
+
+        if swallow_event {
+            if reinject_safe_tab {
+                send_safe_tab_down(true);
+            }
+            return 1;
         }
     }
 
@@ -3461,6 +3460,144 @@ fn send_vk_tap_dummy() {
     }
 }
 
+fn any_alt_down_now(alt_flag: bool) -> bool {
+    alt_flag
+        || PHYS_LALT_DOWN.load(Ordering::Relaxed)
+        || PHYS_RALT_DOWN.load(Ordering::Relaxed)
+        || INJ_LALT_DOWN.load(Ordering::Relaxed)
+        || INJ_RALT_DOWN.load(Ordering::Relaxed)
+        || is_async_down(VK_MENU as u32)
+        || is_async_down(VK_LMENU as u32)
+        || is_async_down(VK_RMENU as u32)
+}
+
+fn make_kbd_input(vk: u16, down: bool, use_scancode: bool, extended: bool, magic: usize) -> INPUT {
+    unsafe {
+        let scan = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16;
+        let mut flags: u32 = 0;
+        if use_scancode && scan != 0 {
+            flags |= KEYEVENTF_SCANCODE;
+        }
+        if !down {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        if extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: if use_scancode && scan != 0 { 0 } else { vk },
+                    wScan: scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: magic,
+                },
+            },
+        }
+    }
+}
+
+/// Atomically delivers a real hardware-scancode `Tab` DOWN to the foreground game
+/// even while `Alt` is held, by temporarily lifting `Alt` for 0ms inside a single
+/// `SendInput` batch (with a dummy `0xFF` tap so the menu bar never activates).
+/// Because kernel `VK_MENU` is UP at the instant `VK_TAB` DOWN arrives, Windows
+/// NEVER triggers Alt+Tab window switching, while the game receives both Alt & Tab!
+fn send_safe_tab_down(use_scancode: bool) {
+    let mut lalt = PHYS_LALT_DOWN.load(Ordering::Relaxed)
+        || INJ_LALT_DOWN.load(Ordering::Relaxed)
+        || is_async_down(VK_LMENU as u32);
+    let ralt = PHYS_RALT_DOWN.load(Ordering::Relaxed)
+        || INJ_RALT_DOWN.load(Ordering::Relaxed)
+        || is_async_down(VK_RMENU as u32);
+    if !lalt && !ralt && is_async_down(VK_MENU as u32) {
+        lalt = true;
+    }
+
+    let mut batch: Vec<INPUT> = Vec::with_capacity(7);
+    if lalt || ralt {
+        // Dummy 0xFF tap marks Alt as used so lifting Alt never activates the window menu bar
+        batch.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0xFF,
+                    wScan: 0,
+                    dwFlags: 0,
+                    time: 0,
+                    dwExtraInfo: INJECTED_SAFE_TAB_MAGIC,
+                },
+            },
+        });
+        batch.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0xFF,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: INJECTED_SAFE_TAB_MAGIC,
+                },
+            },
+        });
+        if lalt {
+            batch.push(make_kbd_input(
+                VK_LMENU,
+                false,
+                use_scancode,
+                false,
+                INJECTED_SAFE_TAB_MAGIC,
+            ));
+        }
+        if ralt {
+            batch.push(make_kbd_input(
+                VK_RMENU,
+                false,
+                use_scancode,
+                true,
+                INJECTED_SAFE_TAB_MAGIC,
+            ));
+        }
+    }
+
+    batch.push(make_kbd_input(
+        VK_TAB,
+        true,
+        use_scancode,
+        false,
+        INJECTED_SAFE_TAB_MAGIC,
+    ));
+
+    if lalt {
+        batch.push(make_kbd_input(
+            VK_LMENU,
+            true,
+            use_scancode,
+            false,
+            INJECTED_SAFE_TAB_MAGIC,
+        ));
+    }
+    if ralt {
+        batch.push(make_kbd_input(
+            VK_RMENU,
+            true,
+            use_scancode,
+            true,
+            INJECTED_SAFE_TAB_MAGIC,
+        ));
+    }
+
+    unsafe {
+        SendInput(
+            batch.len() as u32,
+            batch.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+    }
+}
+
 fn send_key(key: KeyCode, down: bool, use_scancode: bool) {
     if key.is_mouse() {
         match key {
@@ -3473,32 +3610,18 @@ fn send_key(key: KeyCode, down: bool, use_scancode: bool) {
         return;
     }
 
+    if key == KeyCode::Tab
+        && down
+        && GUARD_ALT_TAB_LOCK.load(Ordering::Relaxed)
+        && any_alt_down_now(false)
+    {
+        send_safe_tab_down(use_scancode);
+        return;
+    }
+
     unsafe {
         let vk = key.to_vk() as u16;
-        let scan = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16;
-        let mut flags: u32 = 0;
-        if use_scancode && scan != 0 {
-            flags |= KEYEVENTF_SCANCODE;
-        }
-        if !down {
-            flags |= KEYEVENTF_KEYUP;
-        }
-        if key.is_extended() {
-            flags |= KEYEVENTF_EXTENDEDKEY;
-        }
-
-        let input = INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: if use_scancode && scan != 0 { 0 } else { vk },
-                    wScan: scan,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: INJECTED_MAGIC,
-                },
-            },
-        };
+        let input = make_kbd_input(vk, down, use_scancode, key.is_extended(), INJECTED_MAGIC);
         SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
     }
 }
