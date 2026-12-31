@@ -222,6 +222,7 @@ static PHYS_RALT_DOWN: AtomicBool = AtomicBool::new(false);
 static INJ_LALT_DOWN: AtomicBool = AtomicBool::new(false);
 static INJ_RALT_DOWN: AtomicBool = AtomicBool::new(false);
 static TYPING_GUARD_ENABLED: AtomicBool = AtomicBool::new(true);
+static INJECTED_SWITCH_LALT: AtomicBool = AtomicBool::new(false);
 static KB_HOOK_EVENTS: AtomicU64 = AtomicU64::new(0);
 static HOOK_NEEDS_REINSTALL: AtomicBool = AtomicBool::new(false);
 
@@ -2496,6 +2497,8 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         let vk = kbd.vkCode;
         let alt_flag = (kbd.flags & LLKHF_ALTDOWN) != 0;
         let mut reinject_safe_tab = false;
+        let mut reinject_alt_tab_switch = false;
+        let mut release_switch_lalt = false;
         let mut swallow_event = false;
 
         if let Some(state_arc) = GLOBAL_STATE.get() {
@@ -2551,9 +2554,15 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     }
                 }
 
-                // Release bypass_until_mod_up immediately when physical Alt & Ctrl are released
-                if s.bypass_until_mod_up && is_up && !has_alt(&s.physical_down) && !ctrl {
-                    s.bypass_until_mod_up = false;
+                // Release bypass_until_mod_up immediately when physical Alt & Ctrl are released,
+                // and guarantee any injected switch LAlt is released so Alt NEVER gets stuck!
+                if is_up && !has_alt(&s.physical_down) {
+                    if INJECTED_SWITCH_LALT.swap(false, Ordering::Relaxed) {
+                        release_switch_lalt = true;
+                    }
+                    if s.bypass_until_mod_up && !ctrl {
+                        s.bypass_until_mod_up = false;
+                    }
                 }
 
                 // Sync lock-free flag for INJECTED_MAGIC Tab guard & send_key safe-Tab wrapper
@@ -2614,9 +2623,19 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                                 // macros until Alt is released so Alt/Tab macros never break Windows switching!
                                 s.bypass_until_mod_up = true;
                                 if is_down && !alt_flag {
-                                    send_key(KeyCode::LAlt, true, true);
+                                    // Alt macro had lifted LAlt so raw Tab has LLKHF_ALTDOWN=0;
+                                    // swallow raw Tab and inject atomic [LAlt DOWN, Tab DOWN] after unlocking!
+                                    INJECTED_SWITCH_LALT.store(true, Ordering::Relaxed);
+                                    reinject_alt_tab_switch = true;
+                                    swallow_event = true;
+                                } else {
+                                    return CallNextHookEx(
+                                        std::ptr::null_mut(),
+                                        code,
+                                        wparam,
+                                        lparam,
+                                    );
                                 }
-                                return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
                             }
                         }
                     }
@@ -2673,9 +2692,24 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             }
         }
 
+        if release_switch_lalt {
+            let up = make_kbd_input(VK_LMENU, false, true, false, INJECTED_SAFE_TAB_MAGIC);
+            SendInput(1, &up, std::mem::size_of::<INPUT>() as i32);
+        }
+
         if swallow_event {
             if reinject_safe_tab {
                 send_safe_tab_down(true);
+            } else if reinject_alt_tab_switch {
+                let batch = [
+                    make_kbd_input(VK_LMENU, true, true, false, INJECTED_SAFE_TAB_MAGIC),
+                    make_kbd_input(VK_TAB, true, true, false, INJECTED_SAFE_TAB_MAGIC),
+                ];
+                SendInput(
+                    batch.len() as u32,
+                    batch.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                );
             }
             return 1;
         }
