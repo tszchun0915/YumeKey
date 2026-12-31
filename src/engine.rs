@@ -217,6 +217,9 @@ static TOTAL_ACTIONS: AtomicU64 = AtomicU64::new(0);
 static KB_HOOK_OK: AtomicBool = AtomicBool::new(false);
 static GUARD_ALT_TAB_LOCK: AtomicBool = AtomicBool::new(false);
 static TAB_SWALLOWED_BY_GUARD: AtomicBool = AtomicBool::new(false);
+static PHYS_ALT_DOWN: AtomicBool = AtomicBool::new(false);
+static INJ_ALT_DOWN: AtomicBool = AtomicBool::new(false);
+static TYPING_GUARD_ENABLED: AtomicBool = AtomicBool::new(true);
 static KB_HOOK_EVENTS: AtomicU64 = AtomicU64::new(0);
 static HOOK_NEEDS_REINSTALL: AtomicBool = AtomicBool::new(false);
 
@@ -1711,7 +1714,7 @@ fn is_windows_ime_or_typing_active() -> bool {
                 IMC_GETOPENSTATUS,
                 0,
                 SMTO_ABORTIFHUNG,
-                30,
+                8,
                 &mut result,
             );
             ok != 0 && result != 0
@@ -2438,13 +2441,25 @@ unsafe fn run_hook_loop() {
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam != 0 {
         let kbd = &*(lparam as *const KBDLLHOOKSTRUCT);
+        let is_down = wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN;
+        let is_up = wparam as u32 == WM_KEYUP || wparam as u32 == WM_SYSKEYUP;
+        let is_alt_vk = kbd.vkCode == VK_MENU as u32
+            || kbd.vkCode == VK_LMENU as u32
+            || kbd.vkCode == VK_RMENU as u32;
+
         if kbd.dwExtraInfo == INJECTED_MAGIC {
+            if is_alt_vk {
+                INJ_ALT_DOWN.store(is_down, Ordering::Relaxed);
+            }
             // Even macro-injected Tab must NEVER trigger Windows Alt+Tab when Lock Alt+Tab is ON.
-            // Lock-free atomic check guarantees zero leaks across all 4 Alt/Tab macro combinations.
-            let is_tab_down = kbd.vkCode == VK_TAB as u32
-                && (wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN);
-            if is_tab_down && GUARD_ALT_TAB_LOCK.load(Ordering::Relaxed) {
-                let alt_any = (kbd.flags & LLKHF_ALTDOWN) != 0
+            // Exact FIFO tracking via PHYS_ALT_DOWN / INJ_ALT_DOWN eliminates GetAsyncKeyState races!
+            if kbd.vkCode == VK_TAB as u32
+                && is_down
+                && GUARD_ALT_TAB_LOCK.load(Ordering::Relaxed)
+            {
+                let alt_any = PHYS_ALT_DOWN.load(Ordering::Relaxed)
+                    || INJ_ALT_DOWN.load(Ordering::Relaxed)
+                    || (kbd.flags & LLKHF_ALTDOWN) != 0
                     || is_async_down(VK_MENU as u32)
                     || is_async_down(VK_LMENU as u32)
                     || is_async_down(VK_RMENU as u32);
@@ -2455,10 +2470,12 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
         }
 
+        if is_alt_vk {
+            PHYS_ALT_DOWN.store(is_down, Ordering::Relaxed);
+        }
+
         KB_HOOK_EVENTS.fetch_add(1, Ordering::Relaxed);
 
-        let is_down = wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN;
-        let is_up = wparam as u32 == WM_KEYUP || wparam as u32 == WM_SYSKEYUP;
         // Preserve exact Left/Right VK codes (LCtrl/RCtrl/LAlt/RAlt/LShift/RShift/LWin/RWin/Apps #10)
         let vk = kbd.vkCode;
         let alt_flag = (kbd.flags & LLKHF_ALTDOWN) != 0;
@@ -2498,6 +2515,8 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 let ctrl = has_ctrl(&s.physical_down);
                 let shift = has_shift(&s.physical_down);
                 let alt = alt_flag
+                    || PHYS_ALT_DOWN.load(Ordering::Relaxed)
+                    || INJ_ALT_DOWN.load(Ordering::Relaxed)
                     || has_alt(&s.physical_down)
                     || is_async_down(VK_MENU as u32)
                     || is_async_down(VK_LMENU as u32)
@@ -2805,11 +2824,16 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
     let mut prev_matched = true;
 
     loop {
-        let check_win = last_win_check.elapsed() >= Duration::from_millis(80);
+        let check_win = last_win_check.elapsed() >= Duration::from_millis(150);
         let (proc_name, title, caret_now) = if check_win {
             last_win_check = Instant::now();
             let (p, t) = get_foreground_info();
-            (p, t, is_windows_ime_or_typing_active())
+            let ime = if TYPING_GUARD_ENABLED.load(Ordering::Relaxed) {
+                is_windows_ime_or_typing_active()
+            } else {
+                false
+            };
+            (p, t, ime)
         } else {
             (String::new(), String::new(), false)
         };
@@ -2819,6 +2843,7 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
 
         if let Ok(mut s) = state_arc.lock() {
             if check_win {
+                TYPING_GUARD_ENABLED.store(s.profile.typing_guard_enabled, Ordering::Relaxed);
                 s.active_window_proc = proc_name;
                 s.active_window_title = title;
                 s.caret_typing = caret_now;
