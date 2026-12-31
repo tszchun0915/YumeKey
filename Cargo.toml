@@ -1,6 +1,6 @@
 [package]
 name = "yumekey"
-version = "5.4.1"
+version = "5.4.2"
 edition = "2021"
 description = "YumeKey - Dreamy Rust keyboard & mouse macro utility"
 

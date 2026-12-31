@@ -2982,7 +2982,14 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
     let running_rules: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
     loop {
-        let mut actions_to_run: Vec<(String, Vec<MacroStep>, Vec<KeyBinding>, bool)> = Vec::new();
+        let mut actions_to_run: Vec<(
+            String,
+            KeyCombo,
+            TriggerMode,
+            Vec<MacroStep>,
+            Vec<KeyBinding>,
+            bool,
+        )> = Vec::new();
         let mut min_wait_ms: u64 = 5;
 
         if let Ok(mut s) = state_arc.lock() {
@@ -3005,6 +3012,8 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
                     if let Some(rule) = rules_owned.iter().find(|r| r.id == id && r.enabled) {
                         actions_to_run.push((
                             rule.id.clone(),
+                            rule.trigger.clone(),
+                            rule.trigger_mode,
                             rule.steps.clone(),
                             bindings.clone(),
                             use_scancode,
@@ -3052,6 +3061,8 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
                             last_fire.insert(rule.id.clone(), now);
                             actions_to_run.push((
                                 rule.id.clone(),
+                                rule.trigger.clone(),
+                                rule.trigger_mode,
                                 rule.steps.clone(),
                                 bindings.clone(),
                                 use_scancode,
@@ -3062,7 +3073,7 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
             }
         }
 
-        for (rule_id, steps, bindings, use_scancode) in actions_to_run {
+        for (rule_id, trigger, trigger_mode, steps, bindings, use_scancode) in actions_to_run {
             if let Ok(mut rr) = running_rules.lock() {
                 if !rr.insert(rule_id.clone()) {
                     continue;
@@ -3072,6 +3083,32 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
             let rr = running_rules.clone();
             thread::spawn(move || {
                 execute_steps(&steps, &bindings, use_scancode, &st);
+                let finished = if let Ok(s) = st.lock() {
+                    if !s.master_enabled || s.paused || s.macros_paused_by_typing() || !s.target_matched {
+                        true
+                    } else {
+                        match trigger_mode {
+                            TriggerMode::Once => true,
+                            TriggerMode::Toggle => {
+                                !s.toggle_active.get(&rule_id).copied().unwrap_or(false)
+                            }
+                            TriggerMode::Hold => {
+                                let hook_alive = KB_HOOK_EVENTS.load(Ordering::Relaxed) > 0;
+                                let active_down = if hook_alive {
+                                    &s.physical_down
+                                } else {
+                                    &s.polled_down
+                                };
+                                !combo_is_held_in_set(&trigger, active_down)
+                            }
+                        }
+                    }
+                } else {
+                    true
+                };
+                if finished {
+                    reconcile_keys_after_macro(&steps, &bindings, use_scancode, &st);
+                }
                 if let Ok(mut set) = rr.lock() {
                     set.remove(&rule_id);
                 }
@@ -3173,6 +3210,85 @@ fn find_matching_loop_end(steps: &[MacroStep], start_idx: usize) -> usize {
         }
     }
     steps.len()
+}
+
+/// When a macro finishes (Once ends, Toggle turns off, or Hold trigger is released),
+/// synchronize every keyboard key touched by the macro with the user's ACTUAL physical
+/// keyboard state:
+/// - If the user's finger is still physically holding a key that the macro released (`UP`),
+///   re-press it (`DOWN`) so control seamlessly returns to their finger until they let go!
+/// - If the user is NOT holding a key that the macro left `DOWN`, release it (`UP`) so
+///   it never gets stuck held down!
+fn reconcile_keys_after_macro(
+    steps: &[MacroStep],
+    bindings: &[KeyBinding],
+    use_scancode: bool,
+    state_arc: &Arc<Mutex<EngineState>>,
+) {
+    let mut final_macro_state: HashMap<KeyCode, bool> = HashMap::new();
+    for st in steps {
+        if !st.enabled {
+            continue;
+        }
+        match &st.action {
+            MacroAction::NamedTap {
+                action_name,
+                press_mode,
+                ..
+            } => {
+                if let Some(kb) = bindings.iter().find(|b| b.name == *action_name) {
+                    let k = kb.key.key;
+                    if !k.is_mouse() {
+                        final_macro_state.insert(k, matches!(press_mode, PressMode::Down));
+                    }
+                }
+            }
+            MacroAction::KeyTap {
+                combo, press_mode, ..
+            } => {
+                let k = combo.key;
+                if !k.is_mouse() {
+                    final_macro_state.insert(k, matches!(press_mode, PressMode::Down));
+                }
+            }
+            MacroAction::KeyDown { combo } => {
+                if !combo.key.is_mouse() {
+                    final_macro_state.insert(combo.key, true);
+                }
+            }
+            MacroAction::KeyUp { combo } => {
+                if !combo.key.is_mouse() {
+                    final_macro_state.insert(combo.key, false);
+                }
+            }
+            _ => {}
+        }
+    }
+    if final_macro_state.is_empty() {
+        return;
+    }
+
+    let phys_snapshot: HashSet<u32> = if let Ok(s) = state_arc.lock() {
+        let hook_alive = KB_HOOK_EVENTS.load(Ordering::Relaxed) > 0;
+        if hook_alive {
+            s.physical_down.clone()
+        } else {
+            s.polled_down.clone()
+        }
+    } else {
+        return;
+    };
+
+    for (key, left_down) in final_macro_state {
+        let phys_held = phys_snapshot.iter().any(|&pvk| key.matches_vk(pvk));
+        if phys_held && !left_down {
+            // User is still physically holding this key -> hand control back immediately!
+            send_key(key, true, use_scancode);
+        } else if !phys_held && left_down {
+            // User is NOT holding this key -> make sure it is cleanly released!
+            send_key(key, false, use_scancode);
+        }
+    }
 }
 
 fn execute_steps(

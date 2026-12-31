@@ -746,6 +746,7 @@ impl YumeKeyApp {
         &mut self,
         ui: &egui::Ui,
         target: ListTarget,
+        scroll_id: egui::Id,
         scroll_rect: Rect,
         row_rects: &[(usize, Rect)],
         row_child_hit: &[bool],
@@ -772,30 +773,42 @@ impl YumeKeyApp {
             )
         });
 
-        // Auto-scroll list when dragging near top or bottom edge so items can be dropped above/below viewport
-        if list_dragging {
+        // Prevent click-through when a floating modal window or popup is on top of this list!
+        let actively_dragging_this =
+            list_dragging || (self.marquee_target == Some(target) && self.marquee_active);
+        if !actively_dragging_this {
             if let Some(pos) = cur_pos {
-                let edge = 30.0;
+                if ui.ctx().layer_id_at(pos) != Some(ui.layer_id()) {
+                    return None;
+                }
+            }
+        }
+
+        // Auto-scroll list when row-dragging OR marquee-selecting near/past top or bottom edge
+        if actively_dragging_this {
+            if let Some(pos) = cur_pos {
+                let edge = 32.0;
                 let mut dy = 0.0_f32;
                 if pos.y < scroll_rect.top() + edge {
-                    dy = -((scroll_rect.top() + edge - pos.y).clamp(4.0, 28.0) * 0.45);
+                    dy = -((scroll_rect.top() + edge - pos.y).clamp(4.0, 48.0) * 0.45);
                 } else if pos.y > scroll_rect.bottom() - edge {
-                    dy = (pos.y - (scroll_rect.bottom() - edge)).clamp(4.0, 28.0) * 0.45;
+                    dy = (pos.y - (scroll_rect.bottom() - edge)).clamp(4.0, 48.0) * 0.45;
                 }
                 if dy.abs() > 0.1 {
-                    let salt = match target {
-                        ListTarget::MacroList => "scroll_macro_list",
-                        ListTarget::Keybinds => "scroll_keybinds",
-                        ListTarget::RuleList => "scroll_editor_rules",
-                        ListTarget::Steps => "scroll_editor_steps",
-                        ListTarget::ClickPoints => "scroll_clicker_points",
-                        ListTarget::ProfileHotkeys => "scroll_profile_hotkeys",
-                    };
-                    let id = ui.make_persistent_id(salt);
-                    if let Some(mut st) = egui::scroll_area::State::load(ui.ctx(), id) {
-                        st.offset.y = (st.offset.y + dy).max(0.0);
-                        st.store(ui.ctx(), id);
-                        ui.ctx().request_repaint();
+                    if let Some(mut st) = egui::scroll_area::State::load(ui.ctx(), scroll_id) {
+                        let old_y = st.offset.y;
+                        let new_y = (old_y + dy).max(0.0);
+                        let actual_dy = new_y - old_y;
+                        if actual_dy.abs() > 0.05 {
+                            st.offset.y = new_y;
+                            st.store(ui.ctx(), scroll_id);
+                            if self.marquee_target == Some(target) {
+                                if let Some(ref mut ms) = self.marquee_start {
+                                    ms.y -= actual_dy;
+                                }
+                            }
+                            ui.ctx().request_repaint();
+                        }
                     }
                 }
             }
@@ -3274,6 +3287,7 @@ impl YumeKeyApp {
         self.handle_list_pointer_interaction(
             ui,
             ListTarget::MacroList,
+            scroll_out.id,
             scroll_out.inner_rect,
             &row_rects,
             &row_child_hit,
@@ -3741,6 +3755,7 @@ impl YumeKeyApp {
             self.handle_list_pointer_interaction(
                 ui,
                 ListTarget::Keybinds,
+                scroll_out.id,
                 scroll_out.inner_rect,
                 &row_rects,
                 &row_child_hit,
@@ -4357,6 +4372,7 @@ impl YumeKeyApp {
                 self.handle_list_pointer_interaction(
                     ui,
                     ListTarget::ClickPoints,
+                    scroll_out.id,
                     scroll_out.inner_rect,
                     &row_rects,
                     &row_child_hit,

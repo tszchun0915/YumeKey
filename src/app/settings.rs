@@ -1221,6 +1221,7 @@ impl YumeKeyApp {
                     self.handle_list_pointer_interaction(
                         ui,
                         ListTarget::ProfileHotkeys,
+                        scroll_out.id,
                         scroll_out.inner_rect,
                         &row_rects,
                         &row_clicked_child,

@@ -337,6 +337,7 @@ impl YumeKeyApp {
                         if let Some(clicked_i) = self.handle_list_pointer_interaction(
                             ui,
                             ListTarget::RuleList,
+                            rlist_scroll.id,
                             rlist_scroll.inner_rect,
                             &rule_rects,
                             &rule_child_hit,
@@ -1996,6 +1997,7 @@ impl YumeKeyApp {
                         if let Some(clicked_si) = self.handle_list_pointer_interaction(
                             ui,
                             ListTarget::Steps,
+                            scroll_out.id,
                             scroll_rect,
                             &step_rects,
                             &step_child_hit,
