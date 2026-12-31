@@ -1695,15 +1695,13 @@ fn is_windows_ime_or_typing_active() -> bool {
         info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
         let has_gui_info = tid != 0 && GetGUIThreadInfo(tid, &mut info) != 0;
 
-        // 1. Check Windows IME open status on focused control (or foreground window)
-        let target_hwnd = if has_gui_info && !info.hwndFocus.is_null() {
-            info.hwndFocus
-        } else {
-            hwnd
-        };
-        let ime_wnd = ImmGetDefaultIMEWnd(target_hwnd);
-        if !ime_wnd.is_null() {
-            const IMC_GETOPENSTATUS: WPARAM = 0x0005;
+        // 1. Check Windows IME open status on BOTH focused control AND top-level foreground window
+        const IMC_GETOPENSTATUS: WPARAM = 0x0005;
+        let check_ime = |h: HWND| -> bool {
+            let ime_wnd = ImmGetDefaultIMEWnd(h);
+            if ime_wnd.is_null() {
+                return false;
+            }
             let mut result: usize = 0;
             let ok = SendMessageTimeoutW(
                 ime_wnd,
@@ -1714,9 +1712,13 @@ fn is_windows_ime_or_typing_active() -> bool {
                 30,
                 &mut result,
             );
-            if ok != 0 && result != 0 {
-                return true;
-            }
+            ok != 0 && result != 0
+        };
+        if has_gui_info && !info.hwndFocus.is_null() && check_ime(info.hwndFocus) {
+            return true;
+        }
+        if check_ime(hwnd) {
+            return true;
         }
         // 2. Check active Win32 text caret (ignore stale/hidden zero-sized carets)
         if has_gui_info && !info.hwndCaret.is_null() {

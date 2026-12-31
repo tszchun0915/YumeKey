@@ -28,7 +28,7 @@ impl YumeKeyApp {
         // Section 1: 巨集錄影（含暫停鍵 & 錄製開關鍵，依圖三設計！）
         ui.horizontal(|ui| {
             ui.label(pal.styled(t.set_recorder_title, TextRole::Heading2, false));
-            self.hint_icon(ui, "純單鍵按放會自動優化為點擊步驟，同時按住組合則保留完整按下/鬆開");
+            self.hint_icon(ui, t.tip_recorder_opt);
         });
         ui.add_space(4.0);
         let mut rec_changed = false;
@@ -79,7 +79,7 @@ impl YumeKeyApp {
         // Section 2: 預覽顯示模式（簡單 / 詳細）
         ui.horizontal(|ui| {
             ui.label(pal.styled(t.preview_mode_title, TextRole::Heading2, false));
-            self.hint_icon(ui, "簡單模式僅顯示已按下與未按；詳細模式區分按住、按下、鬆開與點擊 4 色");
+            self.hint_icon(ui, t.tip_preview_mode);
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -843,13 +843,13 @@ impl YumeKeyApp {
                         let mut brand_changed = false;
 
                         ui.horizontal(|ui| {
-                            ui.label("自訂視窗標題:");
+                            ui.label(t.brand_win_title_lbl);
                             let te = ui.add(
                                 egui::TextEdit::singleline(
                                     &mut self.settings.branding.custom_window_title,
                                 )
                                 .desired_width(170.0)
-                                .hint_text("留空預設 YumeKey"),
+                                .hint_text(t.brand_win_title_hint),
                             );
                             if te.changed() {
                                 brand_changed = true;
@@ -874,8 +874,8 @@ impl YumeKeyApp {
 
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            ui.label("自訂 Logo 圖示:");
-                            if ui.small_button("📁 選擇圖片").clicked() {
+                            ui.label(t.brand_logo_lbl);
+                            if ui.small_button(t.brand_pick_img_btn).clicked() {
                                 if let Some(p) = rfd::FileDialog::new()
                                     .add_filter("Image", &["png", "jpg", "jpeg", "ico", "webp"])
                                     .pick_file()
@@ -901,18 +901,18 @@ impl YumeKeyApp {
 
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            ui.label("自訂 .exe 檔名:");
+                            ui.label(t.brand_exe_lbl);
                             let ee = ui.add(
                                 egui::TextEdit::singleline(
                                     &mut self.settings.branding.custom_exe_name,
                                 )
                                 .desired_width(140.0)
-                                .hint_text("例如 MyTool.exe"),
+                                .hint_text(t.brand_exe_hint),
                             );
                             if ee.changed() {
                                 brand_changed = true;
                             }
-                            if ui.small_button("套用並重啟").clicked() {
+                            if ui.small_button(t.brand_apply_restart_btn).clicked() {
                                 config::save_settings(&self.settings);
                                 match engine::rename_current_exe_and_restart(
                                     &self.settings.branding.custom_exe_name,
@@ -925,17 +925,17 @@ impl YumeKeyApp {
 
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            if ui.button("↺ 還原預設").clicked() {
+                            if ui.button(t.brand_restore_default_btn).clicked() {
                                 self.settings.branding = crate::config::AdvancedBranding::default();
                                 config::save_settings(&self.settings);
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(
                                     "YumeKey".to_string(),
                                 ));
                                 self.reload_logo(ctx);
-                                self.toast("已還原預設標題與 Logo");
+                                self.toast(t.brand_restored_toast);
                             }
                             if ui
-                                .small_button("還原檔名為 YumeKey.exe 並重啟")
+                                .small_button(t.brand_restore_exe_btn)
                                 .clicked()
                             {
                                 self.settings.branding.custom_exe_name.clear();
@@ -1248,16 +1248,24 @@ impl YumeKeyApp {
 
                     // Floating full-row context menu for ProfileHotkeys
                     self.render_floating_context_menu(ui.ctx(), ListTarget::ProfileHotkeys, |ui, close| {
-                        if ui.button("複製選定").clicked() {
+                        if ui.button(t.ctx_dup_selected).clicked() {
                             ctx_dup = true;
                             *close = true;
                         }
                         ui.separator();
-                        if ui.button(RichText::new("刪除選定").color(pal.danger)).clicked() {
+                        if ui.button(RichText::new(t.ctx_del_selected).color(pal.danger)).clicked() {
                             ctx_del_sel = true;
                             *close = true;
                         }
                     });
+                    if !ui.ctx().wants_keyboard_input()
+                        && self.capture_target.is_none()
+                        && self.focused_list == Some(ListTarget::ProfileHotkeys)
+                        && !self.sel_hotkeys.is_empty()
+                        && ui.input(|i| i.key_pressed(egui::Key::Delete))
+                    {
+                        ctx_del_sel = true;
+                    }
 
                     if ui.input(|inp| inp.pointer.any_released()) {
                         if let (Some(src), Some(slot)) = (self.hotkey_drag_src, self.drag_hover_idx)

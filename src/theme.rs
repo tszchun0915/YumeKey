@@ -1245,7 +1245,14 @@ fn draw_tkl_keyboard(ui: &mut egui::Ui, sim: &SimulatedState, detailed: bool, pa
     });
 }
 
-fn draw_mouse_visual(ui: &mut egui::Ui, sim: &SimulatedState, detailed: bool, pal: &Palette) {
+fn draw_mouse_visual(
+    ui: &mut egui::Ui,
+    sim: &SimulatedState,
+    detailed: bool,
+    mouse_l: &str,
+    mouse_r: &str,
+    pal: &Palette,
+) {
     let (_, _, _, col_tap) = state_colors(pal);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(96.0, 122.0), egui::Sense::hover());
     let p = ui.painter();
@@ -1265,7 +1272,7 @@ fn draw_mouse_visual(ui: &mut egui::Ui, sim: &SimulatedState, detailed: bool, pa
         Pos2::new(body.center().x - 2.0, body.top() + 46.0),
     );
     p.rect(lbtn, Rounding::same(14.0), lbg, Stroke::new(0.7_f32, soft_b));
-    p.text(lbtn.center(), egui::Align2::CENTER_CENTER, "左", FontId::proportional(10.5), lfg);
+    p.text(lbtn.center(), egui::Align2::CENTER_CENTER, mouse_l, FontId::proportional(10.5), lfg);
 
     let (rbg, rfg) = key_paint_colors(KeyCode::MouseRight, sim, detailed, pal);
     let rbtn = Rect::from_min_max(
@@ -1273,7 +1280,7 @@ fn draw_mouse_visual(ui: &mut egui::Ui, sim: &SimulatedState, detailed: bool, pa
         Pos2::new(body.right() - 4.0, body.top() + 46.0),
     );
     p.rect(rbtn, Rounding::same(14.0), rbg, Stroke::new(0.7_f32, soft_b));
-    p.text(rbtn.center(), egui::Align2::CENTER_CENTER, "右", FontId::proportional(10.5), rfg);
+    p.text(rbtn.center(), egui::Align2::CENTER_CENTER, mouse_r, FontId::proportional(10.5), rfg);
 
     let (mbg, mfg) = if sim.scroll_up || sim.scroll_down {
         if detailed {
@@ -1731,7 +1738,7 @@ pub fn draw_step_preview_bottom(
             draw_tkl_keyboard(ui, &sim, detailed, pal);
             if *show_mouse {
                 ui.add_space(10.0);
-                draw_mouse_visual(ui, &sim, detailed, pal);
+                draw_mouse_visual(ui, &sim, detailed, t.step_mouse_left, t.step_mouse_right, pal);
             }
         });
     });

@@ -339,80 +339,99 @@ impl YumeKeyApp {
             changed = true;
         }
 
-        // Main scrollable document canvas
+        // Main scrollable document canvas:
+        // - Horizontal width fits Fit Size (fixed base width, shows H-scrollbar when window shrinks)
+        // - Vertical height stretches with window height, shows V-scrollbar on overflow
+        // - Wheel = vertical scroll, Ctrl + wheel = horizontal scroll
         let avail_h = ui.available_height().max(200.0);
+        let avail_w = ui.available_width().max(200.0);
+        let base_doc_w = avail_w.max(760.0);
         pal.card().show(ui, |ui| {
-            ui.set_min_height(avail_h - 22.0);
-            egui::ScrollArea::vertical()
+            let canvas_h = (avail_h - 22.0).max(160.0);
+            ui.set_min_height(canvas_h);
+            ui.set_max_height(canvas_h);
+
+            let (ctrl_held, wheel_y) = ui.input(|i| (i.modifiers.ctrl, i.smooth_scroll_delta.y));
+            let mut scroll = egui::ScrollArea::both()
                 .id_salt("scroll_profile_notes")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let canvas_origin = ui.cursor().min;
+                .auto_shrink([false, false]);
+            if ctrl_held && wheel_y.abs() > 0.1 {
+                let id = ui.make_persistent_id("scroll_profile_notes");
+                let mut state =
+                    egui::scroll_area::State::load(ui.ctx(), id).unwrap_or_default();
+                state.offset.x = (state.offset.x - wheel_y).max(0.0);
+                state.store(ui.ctx(), id);
+                scroll = scroll.vertical_scroll_offset(state.offset.y);
+            }
+            scroll.show(ui, |ui| {
+                ui.set_min_width(base_doc_w - 24.0);
+                ui.set_max_width(base_doc_w - 24.0);
+                let canvas_origin = ui.cursor().min;
 
-                    let paths: Vec<String> = self
-                        .profile
-                        .profile_notes
-                        .images
-                        .iter()
-                        .map(|im| im.path.clone())
-                        .collect();
-                    let textures: Vec<Option<egui::TextureHandle>> = paths
-                        .iter()
-                        .map(|p| self.get_note_texture(ctx, p))
-                        .collect();
+                let paths: Vec<String> = self
+                    .profile
+                    .profile_notes
+                    .images
+                    .iter()
+                    .map(|im| im.path.clone())
+                    .collect();
+                let textures: Vec<Option<egui::TextureHandle>> = paths
+                    .iter()
+                    .map(|p| self.get_note_texture(ctx, p))
+                    .collect();
 
-                    let mut remove_idx: Option<usize> = None;
+                let mut remove_idx: Option<usize> = None;
 
-                    let left_indices: Vec<usize> = self
-                        .profile
-                        .profile_notes
-                        .images
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, im)| im.align == NoteImageAlign::Left)
-                        .map(|(i, _)| i)
-                        .collect();
-                    let right_indices: Vec<usize> = self
-                        .profile
-                        .profile_notes
-                        .images
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, im)| im.align == NoteImageAlign::Right)
-                        .map(|(i, _)| i)
-                        .collect();
-                    let free_indices: Vec<usize> = self
-                        .profile
-                        .profile_notes
-                        .images
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, im)| im.align == NoteImageAlign::Free)
-                        .map(|(i, _)| i)
-                        .collect();
+                let left_indices: Vec<usize> = self
+                    .profile
+                    .profile_notes
+                    .images
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, im)| im.align == NoteImageAlign::Left)
+                    .map(|(i, _)| i)
+                    .collect();
+                let right_indices: Vec<usize> = self
+                    .profile
+                    .profile_notes
+                    .images
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, im)| im.align == NoteImageAlign::Right)
+                    .map(|(i, _)| i)
+                    .collect();
+                let free_indices: Vec<usize> = self
+                    .profile
+                    .profile_notes
+                    .images
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, im)| im.align == NoteImageAlign::Free)
+                    .map(|(i, _)| i)
+                    .collect();
 
-                    let total_w = ui.available_width();
-                    let left_col_w = if left_indices.is_empty() {
-                        0.0
-                    } else {
-                        left_indices
-                            .iter()
-                            .map(|&i| self.profile.profile_notes.images[i].width + 14.0)
-                            .fold(0.0_f32, f32::max)
-                            .min(total_w * 0.40)
-                    };
-                    let right_col_w = if right_indices.is_empty() {
-                        0.0
-                    } else {
-                        right_indices
-                            .iter()
-                            .map(|&i| self.profile.profile_notes.images[i].width + 14.0)
-                            .fold(0.0_f32, f32::max)
-                            .min(total_w * 0.40)
-                    };
-                    let gap = (if left_col_w > 0.0 { 10.0 } else { 0.0 })
-                        + (if right_col_w > 0.0 { 10.0 } else { 0.0 });
-                    let center_w = (total_w - left_col_w - right_col_w - gap).max(200.0);
+                let total_w = base_doc_w - 24.0;
+                let left_col_w = if left_indices.is_empty() {
+                    0.0
+                } else {
+                    left_indices
+                        .iter()
+                        .map(|&i| self.profile.profile_notes.images[i].width + 14.0)
+                        .fold(0.0_f32, f32::max)
+                        .min(total_w * 0.40)
+                };
+                let right_col_w = if right_indices.is_empty() {
+                    0.0
+                } else {
+                    right_indices
+                        .iter()
+                        .map(|&i| self.profile.profile_notes.images[i].width + 14.0)
+                        .fold(0.0_f32, f32::max)
+                        .min(total_w * 0.40)
+                };
+                let gap = (if left_col_w > 0.0 { 10.0 } else { 0.0 })
+                    + (if right_col_w > 0.0 { 10.0 } else { 0.0 });
+                let center_w = (total_w - left_col_w - right_col_w - gap).max(200.0);
 
                     let base_fs = self.profile.profile_notes.font_size.clamp(10.0, 36.0);
                     let note_font = FontId::new(

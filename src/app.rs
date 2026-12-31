@@ -263,6 +263,8 @@ pub struct YumeKeyApp {
     pub(super) marquee_target: Option<ListTarget>,
     pub(super) marquee_start: Option<Pos2>,
     pub(super) marquee_active: bool,
+    pub(super) marquee_base: std::collections::BTreeSet<usize>,
+    pub(super) confirm_delete_macros: Option<(ListTarget, Vec<usize>)>,
     // Preview Playback Bar state (#9)
     pub(super) preview_playing: bool,
     pub(super) preview_pos_ms: f64,
@@ -472,6 +474,8 @@ impl YumeKeyApp {
             marquee_target: None,
             marquee_start: None,
             marquee_active: false,
+            marquee_base: std::collections::BTreeSet::new(),
+            confirm_delete_macros: None,
             preview_playing: false,
             preview_pos_ms: 0.0,
             preview_speed: 1.0,
@@ -488,7 +492,7 @@ impl YumeKeyApp {
             scroll_to_item: None,
             note_textures: HashMap::new(),
             note_last_cursor: None,
-            note_view_mode: 1,
+            note_view_mode: 2,
             show_custom_theme_creator: false,
             custom_theme_draft: CustomTheme::default(),
             step_comment_target: None,
@@ -795,6 +799,11 @@ impl YumeKeyApp {
                     self.marquee_target = Some(target);
                     self.marquee_start = Some(pos);
                     self.marquee_active = false;
+                    self.marquee_base = if ctrl {
+                        self.sel_mut(target).items.clone()
+                    } else {
+                        std::collections::BTreeSet::new()
+                    };
                 }
             }
         }
@@ -813,10 +822,15 @@ impl YumeKeyApp {
                             self.pal.accent.linear_multiply(0.18),
                             Stroke::new(1.3_f32, self.pal.accent),
                         );
+                        let base = if ctrl {
+                            self.marquee_base.clone()
+                        } else {
+                            std::collections::BTreeSet::new()
+                        };
                         let sel = self.sel_mut(target);
-                        sel.items.clear();
-                        let mut first = None;
-                        let mut last = None;
+                        sel.items = base;
+                        let mut first = sel.anchor;
+                        let mut last = sel.cursor;
                         for &(idx, rrect) in row_rects {
                             if mrect.intersects(rrect) {
                                 sel.items.insert(idx);
@@ -848,7 +862,7 @@ impl YumeKeyApp {
                                     self.sel_mut(target).click(idx, ctrl, shift);
                                     left_clicked_row = Some(idx);
                                 }
-                            } else {
+                            } else if !ctrl {
                                 // Clicked empty background space -> clear selection (#6, #10)
                                 self.sel_mut(target).clear();
                             }
@@ -858,6 +872,7 @@ impl YumeKeyApp {
                 self.marquee_target = None;
                 self.marquee_start = None;
                 self.marquee_active = false;
+                self.marquee_base.clear();
             }
         }
 
@@ -3111,6 +3126,15 @@ impl YumeKeyApp {
             self.sel_rule_items.select_only(i);
             self.macro_sub = MacroSubTab::Editor;
         }
+        if !ui.ctx().wants_keyboard_input()
+            && self.capture_target.is_none()
+            && self.focused_list == Some(ListTarget::MacroList)
+            && !self.sel_macros.is_empty()
+            && ui.input(|i| i.key_pressed(egui::Key::Delete))
+        {
+            self.confirm_delete_macros =
+                Some((ListTarget::MacroList, self.sel_macros.sorted_indices()));
+        }
         if ctx_toggle {
             self.push_undo_snapshot();
             for i in self.sel_macros.sorted_indices() {
@@ -3793,7 +3817,7 @@ impl YumeKeyApp {
                 );
                 self.hint_icon(
                     ui,
-                    "採用後台點擊，不會移動實體滑鼠游標；支援拖拉排序、單/多選與右鍵選單",
+                    t.tip_clicker_points,
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if red_delete_button(ui, t.btn_clear, &pal).clicked() {
@@ -4154,6 +4178,14 @@ impl YumeKeyApp {
                         }
                     },
                 );
+                if !ui.ctx().wants_keyboard_input()
+                    && self.capture_target.is_none()
+                    && self.focused_list == Some(ListTarget::ClickPoints)
+                    && !self.sel_points.is_empty()
+                    && ui.input(|i| i.key_pressed(egui::Key::Delete))
+                {
+                    ctx_del_sel = true;
+                }
 
                 if ui.input(|inp| inp.pointer.any_released()) {
                     if let (Some(src), Some(slot)) = (self.point_drag_src, self.drag_hover_idx) {
@@ -5160,38 +5192,38 @@ impl YumeKeyApp {
                         };
 
                         ui.label(pal.styled(t.regex_sec_basic, TextRole::Heading2, false));
-                        row(ui, ".", "Any single character / 任意單個字元");
-                        row(ui, "\\d / \\D", "Digit / non-digit (數字 / 非數字)");
-                        row(ui, "\\w / \\W", "Word char / non-word (字母數字底線)");
-                        row(ui, "\\s", "Whitespace (空白字元)");
-                        row(ui, "[abc] / [^abc]", "Any of a,b,c / not a,b,c");
-                        row(ui, "[A-Z] / [0-9]", "Uppercase A-Z / Digit 0-9");
+                        row(ui, ".", t.regex_desc_dot);
+                        row(ui, "\\d / \\D", t.regex_desc_digit);
+                        row(ui, "\\w / \\W", t.regex_desc_word);
+                        row(ui, "\\s", t.regex_desc_ws);
+                        row(ui, "[abc] / [^abc]", t.regex_desc_set);
+                        row(ui, "[A-Z] / [0-9]", t.regex_desc_range);
                         ui.add_space(6.0);
 
                         ui.label(pal.styled(t.regex_sec_quant, TextRole::Heading2, false));
-                        row(ui, "*", "0 or more (零次或多次)");
-                        row(ui, "+", "1 or more (一次或多次)");
-                        row(ui, "?", "0 or 1 (零次或一次)");
-                        row(ui, "{n,m}", "Between n and m times (n 到 m 次)");
+                        row(ui, "*", t.regex_desc_star);
+                        row(ui, "+", t.regex_desc_plus);
+                        row(ui, "?", t.regex_desc_quest);
+                        row(ui, "{n,m}", t.regex_desc_brace);
                         ui.add_space(6.0);
 
                         ui.label(pal.styled(t.regex_sec_anchor, TextRole::Heading2, false));
-                        row(ui, "^ / $", "Start / End of string (開頭 / 結尾)");
-                        row(ui, "(a|b)", "Match a or b (匹配 a 或 b)");
-                        row(ui, "(?:...)", "Non-capturing group (非捕獲分組)");
+                        row(ui, "^ / $", t.regex_desc_anchor);
+                        row(ui, "(a|b)", t.regex_desc_alt);
+                        row(ui, "(?:...)", t.regex_desc_noncap);
                         ui.add_space(6.0);
 
                         ui.label(pal.styled(t.regex_sec_examples, TextRole::Heading2, false));
                         for (pat, desc) in [
-                            ("^(trgame|talesrunner)\\.exe$", "同時匹配 trgame.exe 或 talesrunner.exe"),
-                            ("^10000$", "完全等於 \"10000\" 的字串"),
-                            ("^[A-Za-z0-9_]+$", "由字母、數字或底線組成"),
-                            ("\\d{3}-\\d{2}-\\d{4}", "三位數字-兩位數字-四位數字"),
+                            ("^(trgame|talesrunner)\\.exe$", t.regex_ex_exe),
+                            ("^10000$", t.regex_ex_exact),
+                            ("^[A-Za-z0-9_]+$", t.regex_ex_ident),
+                            ("\\d{3}-\\d{2}-\\d{4}", t.regex_ex_digits),
                         ] {
                             ui.horizontal(|ui| {
                                 if ui.small_button(RichText::new(pat).monospace()).clicked() {
                                     engine::clipboard_set_text(pat);
-                                    self.toast(format!("已複製正則: {}", pat));
+                                    self.toast(format!("{}{}", t.regex_copied_toast, pat));
                                 }
                                 ui.label(RichText::new(desc).size(11.0).color(pal.text_muted));
                             });
@@ -5254,6 +5286,53 @@ impl YumeKeyApp {
                         }
                         if ui.button("取消").clicked() {
                             self.show_delete_profile_modal = false;
+                        }
+                    });
+                });
+        }
+
+        if let Some((target, idxs)) = self.confirm_delete_macros.clone() {
+            let msg = if idxs.len() == 1 {
+                let name = self
+                    .profile
+                    .rules
+                    .get(idxs[0])
+                    .map(|r| r.name.as_str())
+                    .unwrap_or("");
+                t.modal_del_macros_msg_one.replace("{}", name)
+            } else {
+                t.modal_del_macros_msg_many
+                    .replace("{}", &idxs.len().to_string())
+            };
+            egui::Window::new(t.modal_del_macros_title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(msg);
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if red_delete_button(ui, t.btn_confirm_delete, &pal).clicked() {
+                            self.push_undo_snapshot();
+                            for i in idxs.iter().copied().rev() {
+                                if i < self.profile.rules.len() {
+                                    self.profile.rules.remove(i);
+                                }
+                            }
+                            match target {
+                                ListTarget::MacroList => self.sel_macros.clear(),
+                                ListTarget::RuleList => self.sel_rule_items.clear(),
+                                _ => {}
+                            }
+                            if self.selected_rule_idx >= self.profile.rules.len() {
+                                self.selected_rule_idx =
+                                    self.profile.rules.len().saturating_sub(1);
+                            }
+                            self.sync_and_save();
+                            self.confirm_delete_macros = None;
+                        }
+                        if ui.button(t.modal_btn_cancel).clicked() {
+                            self.confirm_delete_macros = None;
                         }
                     });
                 });

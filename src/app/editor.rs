@@ -56,7 +56,7 @@ impl YumeKeyApp {
                                         .profile
                                         .rules
                                         .iter()
-                                        .any(|r| r.name == format!("巨集 {}", n))
+                                        .any(|r| r.name == format!("{} {}", t.default_macro_prefix, n))
                                     {
                                         n += 1;
                                     }
@@ -73,7 +73,7 @@ impl YumeKeyApp {
                                                 n,
                                                 self.profile.rules.len() + 1
                                             ),
-                                            name: format!("巨集 {}", n),
+                                            name: format!("{} {}", t.default_macro_prefix, n),
                                             note: String::new(),
                                             enabled: true,
                                             trigger: KeyCombo::single(KeyCode::F1),
@@ -219,7 +219,7 @@ impl YumeKeyApp {
                                             let disp = if r_en {
                                                 label.clone()
                                             } else {
-                                                format!("{} [停]", label)
+                                                format!("{} {}", label, t.status_disabled_tag_short)
                                             };
                                             // Visual button (Sense::hover) so unified full-row click/Ctrl/Shift/Right-click works cleanly!
                                             let avail_w = ui.available_width().max(90.0);
@@ -700,7 +700,7 @@ impl YumeKeyApp {
                         // Keyboard shortcuts: Playback (Space, ←/→ #9) + Cut/Copy/Paste
                         let text_focused = ui.ctx().wants_keyboard_input();
                         if !text_focused && self.capture_target.is_none() {
-                            let (do_cut, do_copy, do_paste, do_space, do_left, do_right) =
+                            let (do_cut, do_copy, do_paste, do_space, do_left, do_right, do_del) =
                                 ui.input(|i| {
                                     (
                                         i.modifiers.ctrl && i.key_pressed(egui::Key::X),
@@ -709,12 +709,37 @@ impl YumeKeyApp {
                                         i.key_pressed(egui::Key::Space),
                                         i.key_pressed(egui::Key::ArrowLeft),
                                         i.key_pressed(egui::Key::ArrowRight),
+                                        i.key_pressed(egui::Key::Delete),
                                     )
                                 });
 
-                            // Playback controls when Preview Panel is ON (#9!)
+                            if do_del {
+                                if self.focused_list == Some(ListTarget::RuleList)
+                                    && !self.sel_rule_items.is_empty()
+                                {
+                                    self.confirm_delete_macros = Some((
+                                        ListTarget::RuleList,
+                                        self.sel_rule_items.sorted_indices(),
+                                    ));
+                                } else if self.focused_list == Some(ListTarget::Steps)
+                                    && !self.sel_steps.is_empty()
+                                {
+                                    self.push_undo_snapshot();
+                                    let idxs = self.sel_steps.sorted_indices();
+                                    for si in idxs.into_iter().rev() {
+                                        if si < self.profile.rules[ridx].steps.len() {
+                                            self.profile.rules[ridx].steps.remove(si);
+                                        }
+                                    }
+                                    self.sel_steps.clear();
+                                    self.inspected_step_idx = None;
+                                    changed = true;
+                                }
+                            }
+
+                            // Playback controls when Preview Panel is ON (#9!), NOT when Macro List is focused
                             if let Some(ref tl) = timeline {
-                                if do_space {
+                                if do_space && self.focused_list != Some(ListTarget::RuleList) {
                                     if !self.preview_playing
                                         && self.preview_pos_ms >= tl.total_ms - 1.0
                                     {
@@ -722,7 +747,7 @@ impl YumeKeyApp {
                                     }
                                     self.preview_playing = !self.preview_playing;
                                 }
-                                if do_left {
+                                if do_left && self.focused_list != Some(ListTarget::RuleList) {
                                     if let Some((ms, st_i)) =
                                         tl.step_prev_next_ms(self.preview_pos_ms, -1)
                                     {
@@ -732,7 +757,9 @@ impl YumeKeyApp {
                                         self.sel_steps.select_only(st_i);
                                         self.scroll_to_item = Some((ListTarget::Steps, st_i));
                                     }
-                                } else if do_right {
+                                } else if do_right
+                                    && self.focused_list != Some(ListTarget::RuleList)
+                                {
                                     if let Some((ms, st_i)) =
                                         tl.step_prev_next_ms(self.preview_pos_ms, 1)
                                     {
@@ -1747,21 +1774,21 @@ impl YumeKeyApp {
                                                                         .color(pal.accent),
                                                                 );
                                                                 let presets: [(&str, &str); 9] = [
-                                                                    ("截圖工具", "ms-screenclip:"),
-                                                                    ("語音輸入", "__VOICE_TYPING__"),
+                                                                    (t.preset_snip, "ms-screenclip:"),
+                                                                    (t.preset_voice, "__VOICE_TYPING__"),
                                                                     ("PowerShell", "powershell.exe"),
-                                                                    ("Windows 設定", "ms-settings:"),
-                                                                    ("記事本", "notepad.exe"),
-                                                                    ("小算盤", "calc.exe"),
-                                                                    ("檔案總管", "explorer.exe"),
-                                                                    ("工作管理員", "taskmgr.exe"),
-                                                                    ("小畫家", "mspaint.exe"),
+                                                                    (t.preset_win_settings, "ms-settings:"),
+                                                                    (t.preset_notepad, "notepad.exe"),
+                                                                    (t.preset_calc, "calc.exe"),
+                                                                    (t.preset_explorer, "explorer.exe"),
+                                                                    (t.preset_taskmgr, "taskmgr.exe"),
+                                                                    (t.preset_paint, "mspaint.exe"),
                                                                 ];
                                                                 let cur_p = presets
                                                                     .iter()
                                                                     .find(|(_, cmd)| cmd.eq_ignore_ascii_case(target.trim()))
                                                                     .map(|(lbl, _)| *lbl)
-                                                                    .unwrap_or("常用功能");
+                                                                    .unwrap_or(t.preset_group_label);
                                                                 let cb = egui::ComboBox::from_id_salt(format!(
                                                                     "open_pre_{}_{}",
                                                                     ridx, sidx
@@ -1779,7 +1806,7 @@ impl YumeKeyApp {
                                                                 if cb.response.hovered() || cb.response.clicked() {
                                                                     child_hit = true;
                                                                 }
-                                                                if ui.small_button("📁").on_hover_text("選擇檔案或程式").clicked() {
+                                                                if ui.small_button("📁").on_hover_text(t.step_open_pick_tip).clicked() {
                                                                     child_hit = true;
                                                                     if let Some(p) = rfd::FileDialog::new().pick_file() {
                                                                         *target = p.display().to_string();
@@ -1793,10 +1820,10 @@ impl YumeKeyApp {
                                                                 );
                                                                 let fc = ui
                                                                     .checkbox(focus_window_only, RichText::new(t.step_open_focus).size(11.0))
-                                                                    .on_hover_text("若目標程式已開啟，直接將焦點切換到該視窗（未開啟則自動啟動）");
+                                                                    .on_hover_text(t.step_open_focus_tip);
                                                                 let ad = ui
                                                                     .checkbox(run_as_admin, RichText::new(t.step_open_admin).size(11.0))
-                                                                    .on_hover_text("以系統管理員身分開啟");
+                                                                    .on_hover_text(t.step_open_admin_tip);
                                                                 ui.label(RichText::new(t.step_open_wait).size(11.0).color(pal.text_muted));
                                                                 let dv = ui.add(
                                                                     egui::DragValue::new(delay_ms)
