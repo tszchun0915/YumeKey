@@ -411,6 +411,7 @@ impl YumeKeyApp {
             .map(|(f, p)| (f.clone(), p.scope.clone()))
             .collect();
         engine.update_auto_switch(settings.auto_switch_profile, scopes);
+        engine.set_last_profile_map(settings.last_profile_for_proc.clone());
         let is_admin = engine::is_running_as_admin();
         let perm_admin = engine::is_permanent_admin_enabled();
         let autostart = engine::is_autostart_enabled();
@@ -1330,13 +1331,7 @@ impl YumeKeyApp {
             .drag_cooldown_until
             .map_or(false, |until| Instant::now() < until);
         if self.drag_mode == DragMode::None && !cooling {
-            let lmb_down = unsafe {
-                (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
-                    windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON as i32,
-                ) as u16
-                    & 0x8000)
-                    != 0
-            };
+            let lmb_down = engine::is_left_mouse_down();
             if lmb_down {
                 self.drag_mode = mode;
                 self.drag_started_at = Some(Instant::now());
@@ -1544,6 +1539,13 @@ impl YumeKeyApp {
             }
         }
 
+        {
+            let m = self.engine.get_last_profile_map();
+            if m != self.settings.last_profile_for_proc {
+                self.settings.last_profile_for_proc = m;
+                config::save_settings(&self.settings);
+            }
+        }
         if let Some((target_file, is_auto)) = self.engine.take_profile_switch_with_source() {
             let prev = self.active_file.clone();
             self.switch_profile(&target_file);
@@ -1621,13 +1623,7 @@ impl YumeKeyApp {
                 DragMode::None => String::new(),
             };
 
-            let lmb_still_down = unsafe {
-                (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
-                    windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON as i32,
-                ) as u16
-                    & 0x8000)
-                    != 0
-            };
+            let lmb_still_down = engine::is_left_mouse_down();
 
             if !lmb_still_down && held_ms >= 80 {
                 if moved_dist >= 6 {
@@ -3895,8 +3891,19 @@ impl YumeKeyApp {
                     self.sel_binds.cursor,
                     self.profile.key_bindings.len(),
                 );
-                for (off, b) in self.bind_clipboard.iter().cloned().enumerate() {
+                let mut off = 0usize;
+                let mut skipped = 0usize;
+                for b in self.bind_clipboard.clone() {
+                    if self.profile.key_bindings.iter().any(|x| x.name == b.name) {
+                        skipped += 1;
+                        continue;
+                    }
                     self.profile.key_bindings.insert(ins + off, b);
+                    off += 1;
+                }
+                if skipped > 0 {
+                    let m = t.bind_paste_skipped.replace("{}", &skipped.to_string());
+                    self.toast(m);
                 }
                 self.sel_binds.select_only(ins);
                 self.trigger_item_highlight(ListTarget::Keybinds, ins);

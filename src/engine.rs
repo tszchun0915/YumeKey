@@ -363,6 +363,19 @@ impl MacroEngine {
         None
     }
 
+    pub fn set_last_profile_map(&self, map: HashMap<String, String>) {
+        if let Ok(mut s) = self.state.lock() {
+            s.last_profile_for_proc = map;
+        }
+    }
+
+    pub fn get_last_profile_map(&self) -> HashMap<String, String> {
+        if let Ok(s) = self.state.lock() {
+            return s.last_profile_for_proc.clone();
+        }
+        HashMap::new()
+    }
+
     pub fn set_master(&self, enabled: bool) {
         if let Ok(mut s) = self.state.lock() {
             s.master_enabled = enabled;
@@ -1832,6 +1845,10 @@ fn is_async_down(vk: u32) -> bool {
     unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
 }
 
+pub fn is_left_mouse_down() -> bool {
+    is_async_down(VK_LBUTTON as u32)
+}
+
 fn combo_is_held_in_set(combo: &KeyCombo, down: &HashSet<u32>) -> bool {
     let main_ok = down.iter().any(|&vk| combo.key.matches_vk(vk));
     if !main_ok {
@@ -2169,6 +2186,16 @@ fn check_profile_switch_hotkeys(
         .profile_hotkeys
         .iter()
         .filter(|ph| ph.combo.matches(vk, ctrl, shift, alt))
+        .filter(|ph| {
+            if !ph.only_in_target_app {
+                return true;
+            }
+            s.all_profile_scopes.iter().any(|(f, sc)| {
+                *f == ph.profile_file
+                    && scope_has_filter(sc)
+                    && scope_matches(sc, &s.active_window_proc, &s.active_window_title)
+            })
+        })
         .map(|ph| ph.profile_file.clone())
         .collect();
     if matches.is_empty() {
@@ -2612,7 +2639,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 // Fixed Emergency Panic Hotkeys (ALWAYS active, even if locked/typing/looping!):
                 // Ctrl + Alt + Shift + Q -> Force-quit YumeKey immediately
                 // Ctrl + Alt + Shift + X -> Force-disable macros & release all keys
-                if is_down && !was_down && ctrl && alt && shift {
+                if is_down && !was_down && ctrl && has_alt(&s.physical_down) && shift {
                     if vk == KeyCode::Q.to_vk() {
                         std::process::exit(0);
                     } else if vk == KeyCode::X.to_vk() {
@@ -4240,10 +4267,12 @@ mod tests {
             ProfileHotkey {
                 profile_file: "profile_a.json".into(),
                 combo: KeyCombo::ctrl(KeyCode::F1),
+                only_in_target_app: false,
             },
             ProfileHotkey {
                 profile_file: "blank.json".into(),
                 combo: KeyCombo::ctrl(KeyCode::F1),
+                only_in_target_app: false,
             },
         ];
         let mut s = EngineState::new(

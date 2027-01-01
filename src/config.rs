@@ -824,11 +824,14 @@ impl MacroProfile {
     }
 }
 
-/// Global hotkey binding to switch active profile by priority order (#24, #25)
+/// Global or app-scoped hotkey binding to switch active profile by priority order (#24, #25)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileHotkey {
     pub profile_file: String,
     pub combo: KeyCombo,
+    /// When true, this hotkey only triggers when the target profile's app scope matches the foreground window
+    #[serde(default)]
+    pub only_in_target_app: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -940,6 +943,9 @@ pub struct AppSettings {
     /// Auto-switch profile when foreground window matches a non-Global profile's process scope
     #[serde(default)]
     pub auto_switch_profile: bool,
+    /// Persisted last-used profile branch per lowercase process name (for Auto switching across restarts)
+    #[serde(default)]
+    pub last_profile_for_proc: std::collections::HashMap<String, String>,
     /// Collapsed advanced branding customization (window title, logo, exe name)
     #[serde(default)]
     pub branding: AdvancedBranding,
@@ -979,6 +985,7 @@ impl Default for AppSettings {
             active_clicker_file: "default.json".to_string(),
             profile_hotkeys: Vec::new(),
             auto_switch_profile: false,
+            last_profile_for_proc: std::collections::HashMap::new(),
             branding: AdvancedBranding::default(),
         }
     }

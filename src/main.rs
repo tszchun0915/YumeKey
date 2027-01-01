@@ -1,13 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[forbid(unsafe_code)]
 mod app;
+#[forbid(unsafe_code)]
 mod config;
 mod engine;
+#[forbid(unsafe_code)]
 mod fonts;
+#[forbid(unsafe_code)]
 mod i18n;
+#[forbid(unsafe_code)]
 mod keys;
 mod osd;
 mod single_instance;
+#[forbid(unsafe_code)]
 mod theme;
 mod tray;
 

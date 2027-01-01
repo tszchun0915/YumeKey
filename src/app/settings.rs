@@ -1066,6 +1066,7 @@ impl YumeKeyApp {
                                     ProfileHotkey {
                                         profile_file: self.active_file.clone(),
                                         combo: KeyCombo::ctrl(KeyCode::F1),
+                                        only_in_target_app: false,
                                     },
                                 );
                                 self.sel_hotkeys.select_only(ins);
@@ -1197,6 +1198,13 @@ impl YumeKeyApp {
                                             child_hit = true;
                                         }
                                         ui.label("←");
+                                        let only = self.settings.profile_hotkeys[i].only_in_target_app;
+                                        let lbl = if only { t.ph_scope_local } else { t.ph_scope_global };
+                                        if ui.small_button(lbl).on_hover_text(t.ph_scope_hint).clicked() {
+                                            self.settings.profile_hotkeys[i].only_in_target_app = !only;
+                                            hk_changed = true;
+                                            child_hit = true;
+                                        }
                                         let disp =
                                             self.settings.profile_hotkeys[i].combo.display();
                                         if self.capture_button(
