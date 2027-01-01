@@ -15,6 +15,20 @@ use crate::theme::{
 use egui::{Color32, Rect, RichText, Rounding, Stroke, Vec2};
 use std::time::Instant;
 
+
+trait MaybeHoverExt {
+    fn on_hint_hover(self, show: bool, text: impl Into<egui::WidgetText>) -> Self;
+}
+impl MaybeHoverExt for egui::Response {
+    fn on_hint_hover(self, show: bool, text: impl Into<egui::WidgetText>) -> Self {
+        if show {
+            self.on_hover_text(text)
+        } else {
+            self
+        }
+    }
+}
+
 impl YumeKeyApp {
     /// Records the most recently edited delay value so `RememberLast` mode can reuse it (#14).
     fn record_input_delay(&mut self, ms: u64) {
@@ -29,6 +43,7 @@ impl YumeKeyApp {
     pub(super) fn ui_editor_razer(&mut self, ui: &mut egui::Ui, recording: bool) {
         let t = self.t();
         let pal = self.pal;
+        let show_hints = self.settings.show_hints;
         let mut changed = false;
         let full_h = ui.available_height();
         let pointer_pos = ui.ctx().input(|i| i.pointer.latest_pos());
@@ -657,7 +672,7 @@ impl YumeKeyApp {
                                     }
                                 })
                                 .response
-                                .on_hover_text(t.trig_passthrough_tip);
+                                .on_hint_hover(show_hints, t.trig_passthrough_tip);
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if red_delete_button(ui, t.btn_del, &pal).clicked() {
@@ -919,7 +934,7 @@ impl YumeKeyApp {
                             }
                             if ui
                                 .small_button(t.editor_add_rel_move)
-                                .on_hover_text(t.step_rel_move_hint)
+                                .on_hint_hover(show_hints, t.step_rel_move_hint)
                                 .clicked()
                             {
                                 add_steps = Some(vec![MacroStep::new(MacroAction::MouseMoveRel {
@@ -1297,7 +1312,7 @@ impl YumeKeyApp {
                                                                     }
                                                                 });
                                                                 if is_missing {
-                                                                    cb.response.clone().on_hover_text(
+                                                                    cb.response.clone().on_hint_hover(show_hints, 
                                                                         t.step_game_key_missing_tip,
                                                                     );
                                                                 }
@@ -1629,7 +1644,7 @@ impl YumeKeyApp {
                                                                             t.step_move_instant
                                                                         },
                                                                     )
-                                                                    .on_hover_text(
+                                                                    .on_hint_hover(show_hints, 
                                                                         t.step_move_smooth_hint,
                                                                     );
                                                                 if sm_btn.hovered() {
@@ -1711,7 +1726,7 @@ impl YumeKeyApp {
                                                                     .size(12.0)
                                                                     .color(pal.accent),
                                                                 )
-                                                                .on_hover_text(
+                                                                .on_hint_hover(show_hints, 
                                                                     t.step_rel_move_hint,
                                                                 );
                                                                 let rx = ui
@@ -1721,7 +1736,7 @@ impl YumeKeyApp {
                                                                             .prefix("X:")
                                                                             .suffix("px"),
                                                                     )
-                                                                    .on_hover_text(
+                                                                    .on_hint_hover(show_hints, 
                                                                         t.step_rel_move_hint,
                                                                     );
                                                                 let ry = ui
@@ -1731,7 +1746,7 @@ impl YumeKeyApp {
                                                                             .prefix("Y:")
                                                                             .suffix("px"),
                                                                     )
-                                                                    .on_hover_text(
+                                                                    .on_hint_hover(show_hints, 
                                                                         t.step_rel_move_hint,
                                                                     );
                                                                 if rx.hovered() || ry.hovered() {
@@ -1747,7 +1762,7 @@ impl YumeKeyApp {
                                                                             t.step_move_instant
                                                                         },
                                                                     )
-                                                                    .on_hover_text(
+                                                                    .on_hint_hover(show_hints, 
                                                                         t.step_move_smooth_hint,
                                                                     );
                                                                 if sm_btn.hovered() {
@@ -1859,7 +1874,7 @@ impl YumeKeyApp {
                                                                             t.step_wait_fixed
                                                                         },
                                                                     )
-                                                                    .on_hover_text(
+                                                                    .on_hint_hover(show_hints, 
                                                                         t.step_wait_mode_hint,
                                                                     );
                                                                 if mode_btn.hovered() {
@@ -2032,7 +2047,7 @@ impl YumeKeyApp {
                                                                 if cb.response.hovered() || cb.response.clicked() {
                                                                     child_hit = true;
                                                                 }
-                                                                if ui.small_button("📁").on_hover_text(t.step_open_pick_tip).clicked() {
+                                                                if ui.small_button("📁").on_hint_hover(show_hints, t.step_open_pick_tip).clicked() {
                                                                     child_hit = true;
                                                                     if let Some(p) = rfd::FileDialog::new().pick_file() {
                                                                         *target = p.display().to_string();
@@ -2046,10 +2061,10 @@ impl YumeKeyApp {
                                                                 );
                                                                 let fc = ui
                                                                     .checkbox(focus_window_only, RichText::new(t.step_open_focus).size(11.0))
-                                                                    .on_hover_text(t.step_open_focus_tip);
+                                                                    .on_hint_hover(show_hints, t.step_open_focus_tip);
                                                                 let ad = ui
                                                                     .checkbox(run_as_admin, RichText::new(t.step_open_admin).size(11.0))
-                                                                    .on_hover_text(t.step_open_admin_tip);
+                                                                    .on_hint_hover(show_hints, t.step_open_admin_tip);
                                                                 ui.label(RichText::new(t.step_open_wait).size(11.0).color(pal.text_muted));
                                                                 let dv = ui.add(
                                                                     egui::DragValue::new(delay_ms)
@@ -2078,7 +2093,7 @@ impl YumeKeyApp {
                                                                 let mode_lbl = if *paste_mode { t.step_text_paste } else { t.step_text_type };
                                                                 if ui
                                                                     .small_button(mode_lbl)
-                                                                    .on_hover_text("貼上：透過剪貼簿高速貼上並自動還原；逐字：Unicode 直接輸入")
+                                                                    .on_hint_hover(show_hints, "貼上：透過剪貼簿高速貼上並自動還原；逐字：Unicode 直接輸入")
                                                                     .clicked()
                                                                 {
                                                                     *paste_mode = !*paste_mode;

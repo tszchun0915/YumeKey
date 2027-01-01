@@ -358,6 +358,9 @@ impl MacroEngine {
 
     pub fn update_clicker(&self, clicker: AutoClickerConfig) {
         if let Ok(mut s) = self.state.lock() {
+            if !clicker.enabled {
+                s.clicker_running = false;
+            }
             s.clicker = clicker;
         }
     }
@@ -2414,7 +2417,7 @@ fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, 
         return true;
     }
 
-    if s.clicker.hotkey.matches(vk, ctrl, shift, alt) {
+    if s.clicker.enabled && s.clicker.hotkey.matches(vk, ctrl, shift, alt) {
         s.clicker_running = !s.clicker_running;
         if s.clicker_running {
             s.clicker_count = 0;
@@ -2423,6 +2426,7 @@ fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, 
             crate::osd::show("滑鼠連點已關閉", (235, 96, 112));
         }
         s.last_event = if s.clicker_running { "連點開啟".into() } else { "連點關閉".into() };
+        return true;
     }
 
     // Typing state is driven solely by real-time Windows IME / Caret detection (`caret_typing`),

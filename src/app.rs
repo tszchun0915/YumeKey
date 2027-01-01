@@ -4204,9 +4204,15 @@ impl YumeKeyApp {
                 );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mut sw = running;
-                    if toggle_switch(ui, &mut sw, &pal).clicked() {
-                        self.engine.toggle_clicker();
+                    ui.add_enabled_ui(self.clicker.enabled, |ui| {
+                        let mut sw = running && self.clicker.enabled;
+                        if toggle_switch(ui, &mut sw, &pal).clicked() {
+                            self.engine.toggle_clicker();
+                        }
+                    });
+                    ui.add_space(6.0);
+                    if ui.checkbox(&mut self.clicker.enabled, t.clicker_enable_func).changed() {
+                        changed = true;
                     }
                 });
             });

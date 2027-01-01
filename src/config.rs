@@ -655,6 +655,8 @@ pub struct ClickPoint {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutoClickerConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub hotkey: KeyCombo,
     #[serde(default = "default_true")]
     pub default_window_coord: bool,
@@ -677,6 +679,7 @@ fn default_click_delay() -> u64 {
 impl Default for AutoClickerConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             hotkey: KeyCombo::single(KeyCode::F6),
             default_window_coord: true,
             button: MouseButton::Left,

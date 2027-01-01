@@ -421,6 +421,7 @@ pub struct Strings {
     pub guard_allow_ctrl_shift_esc: &'static str,
     pub guard_allow_ctrl_shift_esc_desc: &'static str,
     pub guard_priority_note: &'static str,
+    pub clicker_enable_func: &'static str,
 }
 
 pub fn tr(lang: Language) -> &'static Strings {
@@ -850,6 +851,7 @@ static ZH_TW: Strings = Strings {
     guard_allow_ctrl_shift_esc: "放行 Ctrl+Shift+Esc（工作管理員）",
     guard_allow_ctrl_shift_esc_desc: "預設勾選：即使 Ctrl/Shift 設有高頻巨集仍可隨時開啟工作管理員。",
     guard_priority_note: "優先順序：🚨 緊急關閉 ＞ 設定檔切換快捷鍵 ＆ 已勾選的系統放行 ＞ 巨集觸發鍵（預設攔截原鍵）。",
+    clicker_enable_func: "啟用連點功能",
 };
 
 static ZH_CN: Strings = Strings {
@@ -1269,6 +1271,7 @@ static ZH_CN: Strings = Strings {
     guard_allow_ctrl_shift_esc: "放行 Ctrl+Shift+Esc（任务管理器）",
     guard_allow_ctrl_shift_esc_desc: "默认勾选：即使 Ctrl/Shift 设有高频宏仍可随时打开任务管理器。",
     guard_priority_note: "优先级：🚨 紧急关闭 ＞ 配置切换快捷键 ＆ 已勾选的系统放行 ＞ 宏触发键（默认拦截原键）。",
+    clicker_enable_func: "启用连点功能",
 };
 
 static EN: Strings = Strings {
@@ -1688,6 +1691,7 @@ static EN: Strings = Strings {
     guard_allow_ctrl_shift_esc: "Allow Ctrl+Shift+Esc (Task Manager)",
     guard_allow_ctrl_shift_esc_desc: "Checked by default: opens Task Manager reliably even when Ctrl/Shift run high-frequency macros.",
     guard_priority_note: "Priority: 🚨 Panic Kill > Profile Hotkeys & Allowed System Shortcuts > Macro Triggers (blocked by default).",
+    clicker_enable_func: "Enable Clicker",
 };
 
 static KO: Strings = Strings {
@@ -2107,6 +2111,7 @@ static KO: Strings = Strings {
     guard_allow_ctrl_shift_esc: "Ctrl+Shift+Esc 허용 (작업 관리자)",
     guard_allow_ctrl_shift_esc_desc: "기본 체크: Ctrl/Shift 매크로 중에도 언제든 작업 관리자를 열 수 있습니다.",
     guard_priority_note: "우선순위: 🚨 긴급 중지 > 프로필 전환 단축키 & 허용된 시스템 단축키 > 매크로 트리거(기본 차단).",
+    clicker_enable_func: "오토클리커 사용",
 };
 
 static TH: Strings = Strings {
@@ -2526,4 +2531,5 @@ static TH: Strings = Strings {
     guard_allow_ctrl_shift_esc: "อนุญาต Ctrl+Shift+Esc (Task Manager)",
     guard_allow_ctrl_shift_esc_desc: "ติ๊กเป็นค่าเริ่มต้น: เปิด Task Manager ได้เสมอแม้ Ctrl/Shift มีมาโครความถี่สูง",
     guard_priority_note: "ลำดับความสำคัญ: 🚨 หยุดฉุกเฉิน > ปุ่มสลับโปรไฟล์ & ปุ่มลัดระบบที่อนุญาต > ปุ่มทริกเกอร์มาโคร (บล็อกเป็นค่าเริ่มต้น)",
+    clicker_enable_func: "เปิดใช้งานคลิกอัตโนมัติ",
 };
