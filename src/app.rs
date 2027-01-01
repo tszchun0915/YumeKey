@@ -2094,7 +2094,7 @@ impl eframe::App for YumeKeyApp {
                     && self.macro_sub == MacroSubTab::List
                     && !self.profile.rules.is_empty()
                 {
-                    let idx = self.sel_macros.cursor.min(self.profile.rules.len() - 1);
+                    let idx = self.sel_macros.cursor.unwrap_or(self.selected_rule_idx).min(self.profile.rules.len() - 1);
                     self.selected_rule_idx = idx;
                     self.sel_rule_items.select_only(idx);
                     self.macro_sub = MacroSubTab::Editor;
@@ -2104,8 +2104,8 @@ impl eframe::App for YumeKeyApp {
                     self.tab = SurfaceTab::Macro;
                 } else if self.tab == SurfaceTab::Macro
                     && self.macro_sub != MacroSubTab::List
-                    && self.sel_binds.selected.len() <= 1
-                    && self.sel_steps.selected.len() <= 1
+                    && self.sel_binds.len() <= 1
+                    && self.sel_steps.len() <= 1
                 {
                     self.macro_sub = MacroSubTab::List;
                 }
