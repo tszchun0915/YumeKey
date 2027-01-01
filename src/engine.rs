@@ -252,6 +252,7 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 static TOTAL_ACTIONS: AtomicU64 = AtomicU64::new(0);
 static KB_HOOK_OK: AtomicBool = AtomicBool::new(false);
 static GUARD_ALT_TAB_LOCK: AtomicBool = AtomicBool::new(false);
+static CAPTURE_CANCEL_HOVERED: AtomicBool = AtomicBool::new(false);
 static PHYS_LALT_DOWN: AtomicBool = AtomicBool::new(false);
 static PHYS_RALT_DOWN: AtomicBool = AtomicBool::new(false);
 static INJ_LALT_DOWN: AtomicBool = AtomicBool::new(false);
@@ -409,8 +410,16 @@ impl MacroEngine {
         }
     }
 
+    pub fn set_capture_cancel_hovered(&self, hovered: bool) {
+        CAPTURE_CANCEL_HOVERED.store(hovered, Ordering::Relaxed);
+    }
+
     pub fn toggle_clicker(&self) {
         if let Ok(mut s) = self.state.lock() {
+            if !s.clicker.enabled {
+                s.clicker_running = false;
+                return;
+            }
             s.clicker_running = !s.clicker_running;
             if s.clicker_running {
                 s.clicker_count = 0;
@@ -428,6 +437,8 @@ impl MacroEngine {
             s.reset_capture_buffers();
             s.capture_swallow_until_up.clear();
             s.capture_finished_at = None;
+            CAPTURE_CANCEL_HOVERED.store(false, Ordering::Relaxed);
+            CAPTURE_CANCEL_HOVERED.store(false, Ordering::Relaxed);
             s.capturing_key = true;
             s.capture_started_at = Some(Instant::now());
             s.captured_combo = None;
@@ -3097,7 +3108,8 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                             .capture_started_at
                             .map(|t| t.elapsed() >= Duration::from_millis(180))
                             .unwrap_or(true);
-                        if vk != VK_LBUTTON as u32 || past_grace {
+                        let cancel_hovered = vk == VK_LBUTTON as u32 && CAPTURE_CANCEL_HOVERED.load(Ordering::Relaxed);
+                        if !cancel_hovered && (vk != VK_LBUTTON as u32 || past_grace) {
                             s.captured_combo = Some(KeyCombo {
                                 ctrl: is_async_down(VK_CONTROL as u32),
                                 shift: is_async_down(VK_SHIFT as u32),
@@ -3678,50 +3690,58 @@ fn reconcile_keys_after_macro(
         thread::sleep(Duration::from_millis(6));
     }
 
-    let phys_snapshot: HashSet<u32> = if let Ok(s) = state_arc.lock() {
-        let hook_alive = KB_HOOK_EVENTS.load(Ordering::Relaxed) > 0;
-        if hook_alive {
-            s.physical_down.clone()
-        } else {
-            s.polled_down.clone()
-        }
-    } else {
-        return;
-    };
-
-    let mut batch: Vec<INPUT> = Vec::with_capacity(final_macro_state.len());
-    for (key, left_down) in final_macro_state {
-        if BYPASS_ALT_TAB_SWITCH.load(Ordering::Relaxed)
-            && matches!(key, KeyCode::Alt | KeyCode::LAlt | KeyCode::RAlt | KeyCode::Tab)
-        {
-            continue;
-        }
-        let phys_held = phys_snapshot.iter().any(|&pvk| key.matches_vk(pvk))
-            || (matches!(key, KeyCode::Alt | KeyCode::LAlt | KeyCode::RAlt)
-                && is_async_down(key.to_vk()));
-        if phys_held && !left_down && !aborted {
-            if key == KeyCode::Tab && GUARD_ALT_TAB_LOCK.load(Ordering::Relaxed) {
-                send_safe_tab_down(use_scancode);
+    // Acquire SEND_INPUT_LOCK first, then take an up-to-the-microsecond physical snapshot
+    // so a light Left/Right tap released milliseconds earlier can NEVER be falsely re-pressed!
+    let mut need_safe_tab = false;
+    {
+        let _guard = SEND_INPUT_LOCK.lock().ok();
+        let phys_snapshot: HashSet<u32> = if let Ok(s) = state_arc.lock() {
+            let hook_alive = KB_HOOK_EVENTS.load(Ordering::Relaxed) > 0;
+            if hook_alive {
+                s.physical_down.clone()
             } else {
-                // Restore all physically held keys (e.g. 前 + 左/右) together in one atomic SendInput batch!
-                let vk = key.to_vk() as u16;
-                batch.push(make_kbd_input(vk, true, use_scancode, key.is_extended(), INJECTED_MAGIC));
+                s.polled_down.clone()
             }
-        } else if !phys_held && (left_down || aborted) {
-            // User is NOT holding this key -> make sure it is cleanly released (especially if aborted mid-combo)!
-            let vk = key.to_vk() as u16;
-            batch.push(make_kbd_input(vk, false, use_scancode, key.is_extended(), INJECTED_MAGIC));
+        } else {
+            return;
+        };
+
+        let mut batch: Vec<INPUT> = Vec::with_capacity(final_macro_state.len());
+        for (key, left_down) in final_macro_state {
+            if BYPASS_ALT_TAB_SWITCH.load(Ordering::Relaxed)
+                && matches!(key, KeyCode::Alt | KeyCode::LAlt | KeyCode::RAlt | KeyCode::Tab)
+            {
+                continue;
+            }
+            let phys_held = phys_snapshot.iter().any(|&pvk| key.matches_vk(pvk))
+                || (matches!(key, KeyCode::Alt | KeyCode::LAlt | KeyCode::RAlt)
+                    && is_async_down(key.to_vk()));
+            if phys_held && !left_down && !aborted {
+                if key == KeyCode::Tab && GUARD_ALT_TAB_LOCK.load(Ordering::Relaxed) {
+                    need_safe_tab = true;
+                } else {
+                    // Restore all physically held keys (e.g. 前 + 左/右) together in one atomic SendInput batch!
+                    let vk = key.to_vk() as u16;
+                    batch.push(make_kbd_input(vk, true, use_scancode, key.is_extended(), INJECTED_MAGIC));
+                }
+            } else if !phys_held && (left_down || aborted) {
+                // User is NOT holding this key -> make sure it is cleanly released (especially if aborted mid-combo)!
+                let vk = key.to_vk() as u16;
+                batch.push(make_kbd_input(vk, false, use_scancode, key.is_extended(), INJECTED_MAGIC));
+            }
+        }
+        if !batch.is_empty() {
+            unsafe {
+                SendInput(
+                    batch.len() as u32,
+                    batch.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                );
+            }
         }
     }
-    if !batch.is_empty() {
-        let _guard = SEND_INPUT_LOCK.lock().ok();
-        unsafe {
-            SendInput(
-                batch.len() as u32,
-                batch.as_ptr(),
-                std::mem::size_of::<INPUT>() as i32,
-            );
-        }
+    if need_safe_tab {
+        send_safe_tab_down(use_scancode);
     }
 }
 

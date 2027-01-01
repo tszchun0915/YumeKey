@@ -56,6 +56,13 @@ pub(super) enum ListTarget {
     ProfileHotkeys,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NavZone {
+    TopBar,
+    Sidebar,
+    Content,
+}
+
 /// Unified standard single/multi-selection state shared by ALL 6 lists (#2, #7, #10, #11):
 /// - Click -> single select ONLY that row (sets cursor + anchor)
 /// - Ctrl+Click -> toggle row
@@ -260,6 +267,7 @@ pub struct YumeKeyApp {
     pub(super) sel_points: ListSel,
     pub(super) sel_hotkeys: ListSel,
     pub(super) focused_list: Option<ListTarget>,
+    pub(super) nav_zone: NavZone,
     pub(super) ctx_menu: Option<(ListTarget, Pos2)>,
     pub(super) marquee_target: Option<ListTarget>,
     pub(super) marquee_start: Option<Pos2>,
@@ -356,6 +364,20 @@ pub struct YumeKeyApp {
     regex_cursor_range: Option<(usize, usize)>,
     regex_pending_cursor: Option<usize>,
     pub(super) logo_texture: Option<egui::TextureHandle>,
+}
+
+
+trait AppMaybeHoverExt {
+    fn on_hint_hover(self, show: bool, text: impl Into<egui::WidgetText>) -> Self;
+}
+impl AppMaybeHoverExt for egui::Response {
+    fn on_hint_hover(self, show: bool, text: impl Into<egui::WidgetText>) -> Self {
+        if show {
+            self.on_hover_text(text)
+        } else {
+            self
+        }
+    }
 }
 
 impl YumeKeyApp {
@@ -481,6 +503,7 @@ impl YumeKeyApp {
             sel_points: ListSel::default(),
             sel_hotkeys: ListSel::default(),
             focused_list: None,
+            nav_zone: NavZone::Content,
             ctx_menu: None,
             marquee_target: None,
             marquee_start: None,
@@ -726,8 +749,9 @@ impl YumeKeyApp {
         len: usize,
         default_active: bool,
     ) -> Option<usize> {
-        let is_focused = self.focused_list == Some(target)
-            || (self.focused_list.is_none() && default_active);
+        let is_focused = self.nav_zone == NavZone::Content
+            && (self.focused_list == Some(target)
+                || (self.focused_list.is_none() && default_active));
         if !is_focused || ui.ctx().wants_keyboard_input() || self.capture_target.is_none().eq(&false) {
             return None;
         }
@@ -1926,7 +1950,9 @@ impl YumeKeyApp {
                         .fill(self.pal.accent)
                         .rounding(Rounding::same(6.0)),
                 );
-                if ui.small_button(t.btn_cancel).clicked() {
+                let cancel_resp = ui.small_button(t.btn_cancel);
+                self.engine.set_capture_cancel_hovered(cancel_resp.hovered());
+                if cancel_resp.clicked() {
                     self.cancel_capture();
                     clicked = true;
                 }
@@ -2043,10 +2069,12 @@ impl eframe::App for YumeKeyApp {
             || self.confirm_delete_macros.is_some()
             || self.step_comment_target.is_some();
         if !any_modal && self.capture_target.is_none() && !ctx.wants_keyboard_input() && !ctx.memory(|m| m.any_popup_open()) {
-            let (tab_next, tab_prev, nav_left, nav_right, nav_enter, nav_esc) = ctx.input(|i| {
+            let (tab_next, tab_prev, nav_up, nav_down, nav_left, nav_right, nav_enter, nav_esc) = ctx.input(|i| {
                 (
                     i.key_pressed(egui::Key::Tab) && !i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.alt,
                     i.key_pressed(egui::Key::Tab) && i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.alt,
+                    i.key_pressed(egui::Key::ArrowUp) && !i.modifiers.ctrl && !i.modifiers.alt,
+                    i.key_pressed(egui::Key::ArrowDown) && !i.modifiers.ctrl && !i.modifiers.alt,
                     i.key_pressed(egui::Key::ArrowLeft) && !i.modifiers.ctrl && !i.modifiers.alt,
                     i.key_pressed(egui::Key::ArrowRight) && !i.modifiers.ctrl && !i.modifiers.alt,
                     i.key_pressed(egui::Key::Enter) && !i.modifiers.ctrl && !i.modifiers.alt,
@@ -2067,6 +2095,7 @@ impl eframe::App for YumeKeyApp {
                         let cur = subs.iter().position(|s| *s == self.macro_sub).unwrap_or(0) as isize;
                         let nxt = (cur + dir).rem_euclid(subs.len() as isize) as usize;
                         self.macro_sub = subs[nxt];
+                        self.nav_zone = NavZone::Sidebar;
                     }
                     SurfaceTab::Settings => {
                         let subs = [
@@ -2079,35 +2108,154 @@ impl eframe::App for YumeKeyApp {
                         let cur = subs.iter().position(|s| *s == self.settings_sub).unwrap_or(0) as isize;
                         let nxt = (cur + dir).rem_euclid(subs.len() as isize) as usize;
                         self.settings_sub = subs[nxt];
+                        self.nav_zone = NavZone::Sidebar;
                     }
                     _ => {}
                 }
-            } else if nav_left || nav_right {
-                let top_tabs = [SurfaceTab::Macro, SurfaceTab::Clicker, SurfaceTab::Notes];
-                if let Some(cur) = top_tabs.iter().position(|t| *t == self.tab) {
-                    let dir: isize = if nav_right { 1 } else { -1 };
-                    let nxt = (cur as isize + dir).rem_euclid(top_tabs.len() as isize) as usize;
-                    self.tab = top_tabs[nxt];
-                }
-            } else if nav_enter {
-                if self.tab == SurfaceTab::Macro
-                    && self.macro_sub == MacroSubTab::List
-                    && !self.profile.rules.is_empty()
-                {
-                    let idx = self.sel_macros.cursor.unwrap_or(self.selected_rule_idx).min(self.profile.rules.len() - 1);
-                    self.selected_rule_idx = idx;
-                    self.sel_rule_items.select_only(idx);
-                    self.macro_sub = MacroSubTab::Editor;
-                }
-            } else if nav_esc {
-                if self.tab == SurfaceTab::Settings {
-                    self.tab = SurfaceTab::Macro;
-                } else if self.tab == SurfaceTab::Macro
-                    && self.macro_sub != MacroSubTab::List
-                    && self.sel_binds.len() <= 1
-                    && self.sel_steps.len() <= 1
-                {
-                    self.macro_sub = MacroSubTab::List;
+            } else {
+                match self.nav_zone {
+                    NavZone::TopBar => {
+                        if nav_left || nav_right {
+                            let top_tabs = [SurfaceTab::Macro, SurfaceTab::Clicker, SurfaceTab::Notes];
+                            if let Some(cur) = top_tabs.iter().position(|t| *t == self.tab) {
+                                let dir: isize = if nav_right { 1 } else { -1 };
+                                let nxt = (cur as isize + dir).rem_euclid(top_tabs.len() as isize) as usize;
+                                self.tab = top_tabs[nxt];
+                            }
+                        } else if nav_down || nav_enter {
+                            if self.tab == SurfaceTab::Macro || self.tab == SurfaceTab::Settings {
+                                self.nav_zone = NavZone::Sidebar;
+                            } else {
+                                self.nav_zone = NavZone::Content;
+                            }
+                        }
+                    }
+                    NavZone::Sidebar => {
+                        if nav_up || nav_down {
+                            let dir: isize = if nav_down { 1 } else { -1 };
+                            match self.tab {
+                                SurfaceTab::Macro => {
+                                    let subs = [
+                                        MacroSubTab::List,
+                                        MacroSubTab::Keybinds,
+                                        MacroSubTab::Editor,
+                                        MacroSubTab::Guard,
+                                    ];
+                                    let cur = subs.iter().position(|s| *s == self.macro_sub).unwrap_or(0) as isize;
+                                    if nav_up && cur == 0 {
+                                        self.nav_zone = NavZone::TopBar;
+                                    } else {
+                                        let nxt = (cur + dir).clamp(0, subs.len() as isize - 1) as usize;
+                                        self.macro_sub = subs[nxt];
+                                    }
+                                }
+                                SurfaceTab::Settings => {
+                                    let subs = [
+                                        SettingsSubTab::ThemeZoom,
+                                        SettingsSubTab::SystemLang,
+                                        SettingsSubTab::ToolsStartup,
+                                        SettingsSubTab::Hotkeys,
+                                        SettingsSubTab::Guide,
+                                    ];
+                                    let cur = subs.iter().position(|s| *s == self.settings_sub).unwrap_or(0) as isize;
+                                    if nav_up && cur == 0 {
+                                        self.nav_zone = NavZone::TopBar;
+                                    } else {
+                                        let nxt = (cur + dir).clamp(0, subs.len() as isize - 1) as usize;
+                                        self.settings_sub = subs[nxt];
+                                    }
+                                }
+                                _ => {
+                                    self.nav_zone = NavZone::Content;
+                                }
+                            }
+                        } else if nav_left {
+                            self.nav_zone = NavZone::TopBar;
+                        } else if nav_right || nav_enter {
+                            self.nav_zone = NavZone::Content;
+                            if self.tab == SurfaceTab::Macro {
+                                match self.macro_sub {
+                                    MacroSubTab::List => self.focused_list = Some(ListTarget::MacroList),
+                                    MacroSubTab::Keybinds => self.focused_list = Some(ListTarget::Keybinds),
+                                    MacroSubTab::Editor => {
+                                        self.focused_list = Some(ListTarget::RuleList);
+                                        if self.sel_rule_items.is_empty() && !self.profile.rules.is_empty() {
+                                            let idx = self.selected_rule_idx.min(self.profile.rules.len() - 1);
+                                            self.sel_rule_items.select_only(idx);
+                                        }
+                                    }
+                                    MacroSubTab::Guard => {}
+                                }
+                            }
+                        } else if nav_esc {
+                            if self.tab == SurfaceTab::Settings {
+                                self.tab = SurfaceTab::Macro;
+                            } else {
+                                self.nav_zone = NavZone::TopBar;
+                            }
+                        }
+                    }
+                    NavZone::Content => {
+                        if self.tab == SurfaceTab::Macro && self.macro_sub == MacroSubTab::Editor {
+                            let in_steps = self.focused_list == Some(ListTarget::Steps);
+                            if nav_left {
+                                if in_steps {
+                                    self.focused_list = Some(ListTarget::RuleList);
+                                    if self.sel_rule_items.is_empty() && !self.profile.rules.is_empty() {
+                                        let idx = self.selected_rule_idx.min(self.profile.rules.len() - 1);
+                                        self.sel_rule_items.select_only(idx);
+                                    }
+                                } else {
+                                    self.nav_zone = NavZone::Sidebar;
+                                }
+                            } else if nav_right || (nav_enter && !in_steps) {
+                                if !in_steps {
+                                    let step_len = self
+                                        .profile
+                                        .rules
+                                        .get(self.selected_rule_idx)
+                                        .map(|r| r.steps.len())
+                                        .unwrap_or(0);
+                                    if step_len > 0 {
+                                        self.focused_list = Some(ListTarget::Steps);
+                                        if self.sel_steps.is_empty() {
+                                            self.sel_steps.select_only(0);
+                                        }
+                                    }
+                                }
+                            } else if nav_esc {
+                                if in_steps && self.sel_steps.len() <= 1 {
+                                    self.focused_list = Some(ListTarget::RuleList);
+                                } else if !in_steps {
+                                    self.nav_zone = NavZone::Sidebar;
+                                }
+                            }
+                        } else if nav_left {
+                            if self.tab == SurfaceTab::Macro || self.tab == SurfaceTab::Settings {
+                                self.nav_zone = NavZone::Sidebar;
+                            } else {
+                                self.nav_zone = NavZone::TopBar;
+                            }
+                        } else if nav_enter {
+                            if self.tab == SurfaceTab::Macro
+                                && self.macro_sub == MacroSubTab::List
+                                && !self.profile.rules.is_empty()
+                            {
+                                let idx = self.sel_macros.cursor.unwrap_or(self.selected_rule_idx).min(self.profile.rules.len() - 1);
+                                self.selected_rule_idx = idx;
+                                self.sel_rule_items.select_only(idx);
+                                self.macro_sub = MacroSubTab::Editor;
+                                self.focused_list = Some(ListTarget::Steps);
+                            }
+                        } else if nav_esc {
+                            if self.tab == SurfaceTab::Settings {
+                                self.tab = SurfaceTab::Macro;
+                                self.nav_zone = NavZone::Sidebar;
+                            } else if self.tab == SurfaceTab::Macro && self.macro_sub != MacroSubTab::List {
+                                self.nav_zone = NavZone::Sidebar;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2619,24 +2767,30 @@ impl eframe::App for YumeKeyApp {
                         (SurfaceTab::Notes, t.nav_notes),
                     ] {
                         let active = self.tab == id;
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new(label).size(13.5).color(
-                                    if active {
-                                        pal.accent_fg()
-                                    } else {
-                                        pal.text_muted
-                                    },
-                                ))
-                                .fill(if active { pal.accent } else { Color32::TRANSPARENT })
-                                .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(6.0))
-                                .min_size(Vec2::new(82.0, 26.0)),
-                            )
-                            .clicked()
-                        {
+                        let resp = ui.add(
+                            egui::Button::new(RichText::new(label).size(13.5).color(
+                                if active {
+                                    pal.accent_fg()
+                                } else {
+                                    pal.text_muted
+                                },
+                            ))
+                            .fill(if active { pal.accent } else { Color32::TRANSPARENT })
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(82.0, 26.0)),
+                        );
+                        if active && self.nav_zone == NavZone::TopBar {
+                            ui.painter().rect_stroke(
+                                resp.rect.expand(2.0),
+                                Rounding::same(7.0),
+                                Stroke::new(1.5_f32, pal.text_main),
+                            );
+                        }
+                        if resp.clicked() {
                             self.tab = id;
                             self.ctx_menu = None;
+                            self.nav_zone = NavZone::Content;
                         }
                     }
 
@@ -2728,27 +2882,33 @@ impl eframe::App for YumeKeyApp {
                         (MacroSubTab::Guard, t.nav_system_guard),
                     ] {
                         let sel = self.macro_sub == sub;
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new(lbl).size(13.0).color(if sel {
-                                    pal.accent_fg()
-                                } else {
-                                    pal.text_muted
-                                }))
-                                .fill(if sel {
-                                    pal.accent
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(6.0))
-                                .min_size(Vec2::new(btn_w, 30.0)),
-                            )
-                            .clicked()
-                        {
+                        let resp = ui.add(
+                            egui::Button::new(RichText::new(lbl).size(13.0).color(if sel {
+                                pal.accent_fg()
+                            } else {
+                                pal.text_muted
+                            }))
+                            .fill(if sel {
+                                pal.accent
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(btn_w, 30.0)),
+                        );
+                        if sel && self.nav_zone == NavZone::Sidebar {
+                            ui.painter().rect_stroke(
+                                resp.rect.expand(2.0),
+                                Rounding::same(7.0),
+                                Stroke::new(1.5_f32, pal.text_main),
+                            );
+                        }
+                        if resp.clicked() {
                             self.macro_sub = sub;
                             self.ctx_menu = None;
                             self.focused_list = None;
+                            self.nav_zone = NavZone::Content;
                         }
                         ui.add_space(4.0);
                     }
@@ -2905,7 +3065,7 @@ impl eframe::App for YumeKeyApp {
                                         .stroke(Stroke::NONE)
                                         .small(),
                                 )
-                                .on_hover_text(t.tip_typing_pause);
+                                .on_hint_hover(self.settings.show_hints, t.tip_typing_pause);
                             if cfg_btn.clicked() {
                                 if self.show_typing_popup {
                                     self.show_typing_popup = false;
@@ -2951,26 +3111,32 @@ impl eframe::App for YumeKeyApp {
                         (SettingsSubTab::Guide, t.set_tab_guide),
                     ] {
                         let sel = self.settings_sub == sub;
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new(lbl).size(12.5).color(if sel {
-                                    pal.accent_fg()
-                                } else {
-                                    pal.text_muted
-                                }))
-                                .fill(if sel {
-                                    pal.accent
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(6.0))
-                                .min_size(Vec2::new(sbtn_w, 30.0)),
-                            )
-                            .clicked()
-                        {
+                        let resp = ui.add(
+                            egui::Button::new(RichText::new(lbl).size(12.5).color(if sel {
+                                pal.accent_fg()
+                            } else {
+                                pal.text_muted
+                            }))
+                            .fill(if sel {
+                                pal.accent
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(sbtn_w, 30.0)),
+                        );
+                        if sel && self.nav_zone == NavZone::Sidebar {
+                            ui.painter().rect_stroke(
+                                resp.rect.expand(2.0),
+                                Rounding::same(7.0),
+                                Stroke::new(1.5_f32, pal.text_main),
+                            );
+                        }
+                        if resp.clicked() {
                             self.settings_sub = sub;
                             self.ctx_menu = None;
+                            self.nav_zone = NavZone::Content;
                         }
                         ui.add_space(4.0);
                     }
@@ -5289,7 +5455,7 @@ impl YumeKeyApp {
                                     !self.new_profile_undo.is_empty(),
                                     egui::Button::new("↩").small(),
                                 )
-                                .on_hover_text(t.modal_undo_tip)
+                                .on_hint_hover(self.settings.show_hints, t.modal_undo_tip)
                                 .clicked()
                             {
                                 if let Some((n, e, ex, m)) = self.new_profile_undo.pop() {
@@ -5333,14 +5499,14 @@ impl YumeKeyApp {
                                     Some((cr.primary.ccursor.index, cr.secondary.ccursor.index));
                             }
                             let drag_w = crosshair_button(ui, 22.0, pal.accent, pal.accent_fg())
-                                .on_hover_text(t.modal_regex_pick_tip);
+                                .on_hint_hover(self.settings.show_hints, t.modal_regex_pick_tip);
                             if drag_w.is_pointer_button_down_on() {
                                 self.start_drag(DragMode::TargetWindow);
                             }
                             let popup_id = ui.make_persistent_id("new_prof_regex_win_popup");
                             let popup_open = ui.memory(|m| m.is_popup_open(popup_id));
                             let win_btn = window_picker_button(ui, 22.0, &pal, popup_open)
-                                .on_hover_text(t.modal_running_windows_tip);
+                                .on_hint_hover(self.settings.show_hints, t.modal_running_windows_tip);
                             if win_btn.clicked() {
                                 if !popup_open {
                                     self.running_exes_cache = engine::list_running_window_exes();
@@ -5428,7 +5594,7 @@ impl YumeKeyApp {
                                         .min_size(Vec2::new(22.0, 22.0))
                                         .rounding(Rounding::same(5.0)),
                                 )
-                                .on_hover_text(t.modal_btn_add_enter_tip);
+                                .on_hint_hover(self.settings.show_hints, t.modal_btn_add_enter_tip);
                             if enter_pressed || enter_btn.clicked() {
                                 if enter_pressed {
                                     ctx.input_mut(|i| {
@@ -5512,12 +5678,12 @@ impl YumeKeyApp {
                                 }
                             })
                             .response
-                            .on_hover_text(t.crosshair_mode_hint);
+                            .on_hint_hover(self.settings.show_hints, t.crosshair_mode_hint);
 
                             let popup_id = ui.make_persistent_id("new_prof_running_popup");
                             let popup_open = ui.memory(|m| m.is_popup_open(popup_id));
                             let win_btn = window_picker_button(ui, 22.0, &pal, popup_open)
-                                .on_hover_text(t.modal_running_windows_tip);
+                                .on_hint_hover(self.settings.show_hints, t.modal_running_windows_tip);
                             if win_btn.clicked() {
                                 if !popup_open {
                                     self.running_exes_cache = engine::list_running_window_exes();
@@ -5968,7 +6134,7 @@ impl YumeKeyApp {
                                     !self.rename_profile_undo.is_empty(),
                                     egui::Button::new("↩").small(),
                                 )
-                                .on_hover_text(t.modal_undo_tip)
+                                .on_hint_hover(self.settings.show_hints, t.modal_undo_tip)
                                 .clicked()
                             {
                                 if let Some((n, e, sc, m)) = self.rename_profile_undo.pop() {
@@ -6027,14 +6193,14 @@ impl YumeKeyApp {
                                 scope_changed = true;
                             }
                             let drag_w = crosshair_button(ui, 22.0, pal.accent, pal.accent_fg())
-                                .on_hover_text(t.modal_regex_pick_tip);
+                                .on_hint_hover(self.settings.show_hints, t.modal_regex_pick_tip);
                             if drag_w.is_pointer_button_down_on() {
                                 self.start_drag(DragMode::TargetWindow);
                             }
                             let popup_id = ui.make_persistent_id("rename_prof_regex_win_popup");
                             let popup_open = ui.memory(|m| m.is_popup_open(popup_id));
                             let win_btn = window_picker_button(ui, 22.0, &pal, popup_open)
-                                .on_hover_text(t.modal_running_windows_tip);
+                                .on_hint_hover(self.settings.show_hints, t.modal_running_windows_tip);
                             if win_btn.clicked() {
                                 if !popup_open {
                                     self.running_exes_cache = engine::list_running_window_exes();
@@ -6128,7 +6294,7 @@ impl YumeKeyApp {
                                         .min_size(Vec2::new(22.0, 22.0))
                                         .rounding(Rounding::same(5.0)),
                                 )
-                                .on_hover_text(t.modal_btn_add_enter_tip);
+                                .on_hint_hover(self.settings.show_hints, t.modal_btn_add_enter_tip);
                             if enter_pressed || enter_btn.clicked() {
                                 if enter_pressed {
                                     ctx.input_mut(|i| {
@@ -6204,12 +6370,12 @@ impl YumeKeyApp {
                                 }
                             })
                             .response
-                            .on_hover_text(t.crosshair_mode_hint);
+                            .on_hint_hover(self.settings.show_hints, t.crosshair_mode_hint);
 
                             let popup_id = ui.make_persistent_id("rename_prof_running_popup");
                             let popup_open = ui.memory(|m| m.is_popup_open(popup_id));
                             let win_btn = window_picker_button(ui, 22.0, &pal, popup_open)
-                                .on_hover_text(t.modal_running_windows_tip);
+                                .on_hint_hover(self.settings.show_hints, t.modal_running_windows_tip);
                             if win_btn.clicked() {
                                 if !popup_open {
                                     self.running_exes_cache = engine::list_running_window_exes();
