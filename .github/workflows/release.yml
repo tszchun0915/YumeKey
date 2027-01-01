@@ -21,6 +21,18 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
+      - name: Sync Cargo.toml version with Git tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tagVer = "${{ github.ref_name }}".TrimStart('v')
+          if ($tagVer -match '^\d+\.\d+\.\d+') {
+            $content = Get-Content Cargo.toml -Raw
+            $updated = [regex]::Replace($content, '(?m)^version\s*=\s*"[^"]+"', "version = `"$tagVer`"", 1)
+            Set-Content Cargo.toml -Value $updated -NoNewline
+            Write-Host "Synced Cargo.toml version to $tagVer"
+          }
+
       - name: Run unit tests
         run: cargo test --target x86_64-pc-windows-msvc
 
