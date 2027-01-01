@@ -3694,7 +3694,7 @@ impl YumeKeyApp {
                         .fill(pal.bg_row)
                         .rounding(egui::Rounding::same(6.0))
                         .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-                        .stroke(Stroke::new(0.75, pal.soft_border()))
+                        .stroke(Stroke::new(0.75_f32, pal.soft_border()))
                         .show(ui, |ui| {
                             ui.label(RichText::new(t.guard_priority_note).size(11.5).color(pal.text_muted));
                         });
