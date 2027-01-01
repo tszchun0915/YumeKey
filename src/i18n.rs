@@ -425,6 +425,9 @@ pub struct Strings {
     pub guard_default_notice: &'static str,
     pub guard_btn_reset_default: &'static str,
     pub guard_reset_toast: &'static str,
+    pub set_debug_log: &'static str,
+    pub btn_open_debug_log: &'static str,
+    pub btn_clear_debug_log: &'static str,
     pub clicker_enable_func: &'static str,
 }
 
@@ -859,6 +862,9 @@ static ZH_TW: Strings = Strings {
     guard_default_notice: "💡 一般情況下無需修改此頁設定，保持預設即可穩定使用。",
     guard_btn_reset_default: "↺ 回到預設",
     guard_reset_toast: "已將系統放行設定還原為預設值",
+    set_debug_log: "啟用詳細按鍵除錯日誌（預設關閉）",
+    btn_open_debug_log: "📄 開啟日誌",
+    btn_clear_debug_log: "🗑 清空",
     clicker_enable_func: "啟用連點功能",
 };
 
@@ -1283,6 +1289,9 @@ static ZH_CN: Strings = Strings {
     guard_default_notice: "💡 一般情况下无需修改此页设置，保持默认即可稳定使用。",
     guard_btn_reset_default: "↺ 恢复默认",
     guard_reset_toast: "已将系统放行设置还原为默认值",
+    set_debug_log: "启用详细按键调试日志（默认关闭）",
+    btn_open_debug_log: "📄 打开日志",
+    btn_clear_debug_log: "🗑 清空",
     clicker_enable_func: "启用连点功能",
 };
 
@@ -1707,6 +1716,9 @@ static EN: Strings = Strings {
     guard_default_notice: "💡 Normally no changes are needed here — keeping the defaults works best.",
     guard_btn_reset_default: "↺ Reset to Defaults",
     guard_reset_toast: "System Guard reset to defaults",
+    set_debug_log: "Enable Detailed Key Debug Log (Off by default)",
+    btn_open_debug_log: "📄 Open Log",
+    btn_clear_debug_log: "🗑 Clear",
     clicker_enable_func: "Enable Clicker",
 };
 
@@ -2131,6 +2143,9 @@ static KO: Strings = Strings {
     guard_default_notice: "💡 일반적인 경우 이 페이지의 설정을 변경할 필요 없이 기본값으로 안정적으로 사용할 수 있습니다.",
     guard_btn_reset_default: "↺ 기본값으로 복원",
     guard_reset_toast: "시스템 허용 설정이 기본값으로 복원되었습니다",
+    set_debug_log: "상세 키 디버그 로그 활성화 (기본 꺼짐)",
+    btn_open_debug_log: "📄 로그 열기",
+    btn_clear_debug_log: "🗑 지우기",
     clicker_enable_func: "오토클리커 사용",
 };
 
@@ -2555,5 +2570,8 @@ static TH: Strings = Strings {
     guard_default_notice: "💡 โดยทั่วไปไม่จำเป็นต้องปรับแก้หน้านี้ ใช้ค่าเริ่มต้นก็ทำงานได้อย่างเสถียรแล้ว",
     guard_btn_reset_default: "↺ คืนค่าเริ่มต้น",
     guard_reset_toast: "รีเซ็ตการตั้งค่าอนุญาตระบบเป็นค่าเริ่มต้นแล้ว",
+    set_debug_log: "เปิดบันทึกดีบักปุ่มแบบละเอียด (ปิดเป็นค่าเริ่มต้น)",
+    btn_open_debug_log: "📄 เปิดบันทึก",
+    btn_clear_debug_log: "🗑 ล้าง",
     clicker_enable_func: "เปิดใช้งานคลิกอัตโนมัติ",
 };

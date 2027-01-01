@@ -415,6 +415,7 @@ impl YumeKeyApp {
             settings.record_mouse_click,
             settings.record_mouse_pos,
         );
+        engine::set_debug_log_enabled(settings.debug_log_enabled);
         TrayController::start();
         crate::osd::start();
         crate::osd::set_theme(

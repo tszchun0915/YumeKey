@@ -257,6 +257,110 @@ fn wake_macro_loop() {
         pair.1.notify_one();
     }
 }
+
+static DEBUG_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
+static DEBUG_LOG_START: OnceLock<Instant> = OnceLock::new();
+static DEBUG_LOG_TX: OnceLock<std::sync::mpsc::Sender<String>> = OnceLock::new();
+
+fn ensure_debug_log_writer() -> &'static std::sync::mpsc::Sender<String> {
+    DEBUG_LOG_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let _ = thread::Builder::new()
+            .name("yumekey-dlog".into())
+            .spawn(move || {
+                use std::io::Write;
+                let path = crate::config::debug_log_path();
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                while let Ok(first) = rx.recv() {
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                    {
+                        let _ = writeln!(f, "{}", first);
+                        let mut count = 1usize;
+                        while count < 128 {
+                            match rx.try_recv() {
+                                Ok(line) => {
+                                    let _ = writeln!(f, "{}", line);
+                                    count += 1;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let _ = f.flush();
+                    }
+                }
+            });
+        tx
+    })
+}
+
+#[inline]
+fn dlog(f: impl FnOnce() -> String) {
+    if !DEBUG_LOG_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(tx) = DEBUG_LOG_TX.get() {
+        let t0 = DEBUG_LOG_START.get_or_init(Instant::now);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let _ = tx.send(format!("[{:10.2}ms] {}", ms, f()));
+    }
+}
+
+fn fmt_vk_set(set: &HashSet<u32>) -> String {
+    let mut v: Vec<String> = set
+        .iter()
+        .map(|&vk| format!("{}(0x{:02X})", KeyCode::from_vk(vk).display(), vk))
+        .collect();
+    v.sort();
+    format!("[{}]", v.join(", "))
+}
+
+pub fn set_debug_log_enabled(enabled: bool) {
+    if enabled {
+        let tx = ensure_debug_log_writer();
+        let t0 = DEBUG_LOG_START.get_or_init(Instant::now);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        DEBUG_LOG_ENABLED.store(true, Ordering::Relaxed);
+        let _ = tx.send(format!(
+            "[{:10.2}ms] === YumeKey Debug Log ENABLED (v{}) ===",
+            ms, CURRENT_VERSION
+        ));
+    } else {
+        if DEBUG_LOG_ENABLED.swap(false, Ordering::Relaxed) {
+            if let Some(tx) = DEBUG_LOG_TX.get() {
+                let t0 = DEBUG_LOG_START.get_or_init(Instant::now);
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let _ = tx.send(format!(
+                    "[{:10.2}ms] === YumeKey Debug Log DISABLED ===",
+                    ms
+                ));
+            }
+        }
+    }
+}
+
+pub fn clear_debug_log() {
+    let path = crate::config::debug_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, "");
+}
+
+pub fn open_debug_log() {
+    let path = crate::config::debug_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if !path.exists() {
+        let _ = std::fs::write(&path, "");
+    }
+    open_url_in_browser(&path.to_string_lossy());
+}
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static TOTAL_ACTIONS: AtomicU64 = AtomicU64::new(0);
 static KB_HOOK_OK: AtomicBool = AtomicBool::new(false);
@@ -2645,6 +2749,14 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         let is_up = wparam as u32 == WM_KEYUP || wparam as u32 == WM_SYSKEYUP;
 
         if kbd.dwExtraInfo == INJECTED_MAGIC {
+            dlog(|| format!(
+                "INJ_HOOK  {:<8} (0x{:02X}) {} flags=0x{:02X} scan=0x{:02X}",
+                KeyCode::from_vk(kbd.vkCode).display(),
+                kbd.vkCode,
+                if is_down { "DOWN" } else if is_up { "UP  " } else { "OTH " },
+                kbd.flags,
+                kbd.scanCode
+            ));
             if kbd.vkCode == VK_LMENU as u32 || kbd.vkCode == VK_MENU as u32 {
                 INJ_LALT_DOWN.store(is_down, Ordering::Relaxed);
             } else if kbd.vkCode == VK_RMENU as u32 {
@@ -2717,6 +2829,16 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 } else if is_up {
                     s.physical_down.remove(&vk);
                 }
+                dlog(|| format!(
+                    "PHYS_HOOK {:<8} (0x{:02X}) {} was_down={} flags=0x{:02X} scan=0x{:02X} phys_down={}",
+                    KeyCode::from_vk(vk).display(),
+                    vk,
+                    if is_down { "DOWN" } else if is_up { "UP  " } else { "OTH " },
+                    was_down,
+                    kbd.flags,
+                    kbd.scanCode,
+                    fmt_vk_set(&s.physical_down)
+                ));
 
                 if is_vk_win(kbd.vkCode) {
                     if is_down && !was_down {
@@ -3476,6 +3598,11 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
             // Keep Hold/Toggle repetitions inside a single persistent worker thread instead of
             // spawning/destroying OS threads on every 1ms cycle.
             thread::spawn(move || {
+                let macro_t0 = Instant::now();
+                dlog(|| format!(
+                    "MACRO_START id={} mode={:?} steps={}",
+                    rule_id, trigger_mode, steps.len()
+                ));
                 let mut aborted = false;
                 loop {
                     let iter_start = Instant::now();
@@ -3527,6 +3654,12 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
                         thread::sleep(Duration::from_millis(1));
                     }
                 }
+                dlog(|| format!(
+                    "MACRO_END   id={} aborted={} elapsed={:.2}ms",
+                    rule_id,
+                    aborted,
+                    macro_t0.elapsed().as_secs_f64() * 1000.0
+                ));
                 reconcile_keys_after_macro(&steps, &bindings, use_scancode, &st, aborted);
                 if let Ok(mut set) = rr.lock() {
                     set.remove(&rule_id);
@@ -3732,7 +3865,28 @@ fn reconcile_keys_after_macro(
             return;
         };
 
+        dlog(|| {
+            let fms: Vec<String> = final_macro_state
+                .iter()
+                .map(|(k, ld)| {
+                    format!(
+                        "{}(left_down={},async={})",
+                        k.display(),
+                        ld,
+                        is_async_down(k.to_vk())
+                    )
+                })
+                .collect();
+            format!(
+                "RECONCILE   aborted={} break_gap={} phys_snap={} macro_keys=[{}]",
+                aborted,
+                needs_break_gap,
+                fmt_vk_set(&phys_snapshot),
+                fms.join(", ")
+            )
+        });
         let mut batch: Vec<INPUT> = Vec::with_capacity(final_macro_state.len());
+        let mut batch_desc: Vec<String> = Vec::new();
         for (key, left_down) in final_macro_state {
             if BYPASS_ALT_TAB_SWITCH.load(Ordering::Relaxed)
                 && matches!(key, KeyCode::Alt | KeyCode::LAlt | KeyCode::RAlt | KeyCode::Tab)
@@ -3748,15 +3902,22 @@ fn reconcile_keys_after_macro(
                 } else {
                     // Restore all physically held keys (e.g. 前 + 左/右) together in one atomic SendInput batch!
                     let vk = key.to_vk() as u16;
+                    if DEBUG_LOG_ENABLED.load(Ordering::Relaxed) {
+                        batch_desc.push(format!("RESTORE_DOWN:{}", key.display()));
+                    }
                     batch.push(make_kbd_input(vk, true, use_scancode, key.is_extended(), INJECTED_MAGIC));
                 }
             } else if !phys_held && (left_down || aborted) {
                 // User is NOT holding this key -> make sure it is cleanly released (especially if aborted mid-combo)!
                 let vk = key.to_vk() as u16;
+                if DEBUG_LOG_ENABLED.load(Ordering::Relaxed) {
+                    batch_desc.push(format!("RELEASE_UP:{}", key.display()));
+                }
                 batch.push(make_kbd_input(vk, false, use_scancode, key.is_extended(), INJECTED_MAGIC));
             }
         }
         if !batch.is_empty() {
+            dlog(|| format!("RECONCILE_SEND [{}]", batch_desc.join(", ")));
             unsafe {
                 SendInput(
                     batch.len() as u32,
@@ -4348,6 +4509,14 @@ fn send_key(key: KeyCode, down: bool, use_scancode: bool) {
     } else if key == KeyCode::RAlt {
         INJ_RALT_DOWN.store(down, Ordering::Relaxed);
     }
+    dlog(|| format!(
+        "SEND_KEY  {:<8} (0x{:02X}) {} ext={} sc={}",
+        key.display(),
+        key.to_vk(),
+        if down { "DOWN" } else { "UP  " },
+        key.is_extended(),
+        use_scancode
+    ));
     unsafe {
         let vk = key.to_vk() as u16;
         let input = make_kbd_input(vk, down, use_scancode, key.is_extended(), INJECTED_MAGIC);

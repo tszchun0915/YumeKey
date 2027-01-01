@@ -931,6 +931,9 @@ pub struct AppSettings {
     /// Show the advanced "System Guard" tab in the top navigation bar (hidden by default)
     #[serde(default)]
     pub show_guard_tab: bool,
+    /// Enable detailed microsecond-level input/macro debug logging to YumeKey_Date/debug_input.log (off by default)
+    #[serde(default)]
+    pub debug_log_enabled: bool,
     /// Subtle glowing animation on newly added items (#7)
     #[serde(default = "default_true")]
     pub highlight_new_item: bool,
@@ -1007,6 +1010,7 @@ impl Default for AppSettings {
             text_scale: 1.0,
             show_hints: true,
             show_guard_tab: false,
+            debug_log_enabled: false,
             highlight_new_item: true,
             default_delay_mode: DefaultDelayMode::Fixed(0),
             last_input_delay_ms: 0,
@@ -1064,6 +1068,10 @@ pub fn clickers_dir() -> PathBuf {
 
 pub fn notes_assets_dir() -> PathBuf {
     app_data_dir().join("notes_assets")
+}
+
+pub fn debug_log_path() -> PathBuf {
+    app_data_dir().join("debug_input.log")
 }
 
 pub fn settings_path() -> PathBuf {
