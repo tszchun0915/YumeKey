@@ -713,14 +713,17 @@ impl YumeKeyApp {
 
                     if let Some(rm) = remove_idx {
                         self.push_undo_snapshot();
-                        self.profile.profile_notes.images.remove(rm);
-                        changed = true;
+                        let removed = self.profile.profile_notes.images.remove(rm);
+                        self.note_textures.remove(&removed.path);
+                        self.note_save_dirty_at = None;
+                        self.sync_and_save();
+                        changed = false;
                     }
                 });
         });
 
         if changed {
-            self.sync_and_save();
+            self.note_save_dirty_at = Some(std::time::Instant::now());
         }
     }
 }

@@ -47,6 +47,21 @@ impl YumeKeyApp {
                     .checkbox(&mut self.settings.record_mouse_pos, t.set_rec_mouse_pos)
                     .changed();
             });
+            if self.settings.record_mouse_pos {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    let detailed = self.settings.record_mouse_detailed;
+                    if ui.selectable_label(!detailed, t.set_rec_mouse_simple).clicked() && detailed {
+                        self.settings.record_mouse_detailed = false;
+                        rec_changed = true;
+                    }
+                    if ui.selectable_label(detailed, t.set_rec_mouse_detailed).clicked() && !detailed {
+                        self.settings.record_mouse_detailed = true;
+                        rec_changed = true;
+                    }
+                });
+            }
         }
         if rec_changed {
             config::save_settings(&self.settings);
@@ -55,6 +70,7 @@ impl YumeKeyApp {
                 self.settings.record_keyboard,
                 self.settings.record_mouse_click,
                 self.settings.record_mouse_pos,
+                self.settings.record_mouse_detailed,
             );
         }
         ui.add_space(4.0);
