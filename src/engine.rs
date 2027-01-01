@@ -35,6 +35,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const INJECTED_MAGIC: usize = 0x594B_4559;
 const INJECTED_SAFE_TAB_MAGIC: usize = INJECTED_MAGIC + 1;
+const INJECTED_RESTORE_MAGIC: usize = 0x5955_4D45_5245_5354;
 
 pub struct EngineState {
     pub profile: MacroProfile,
@@ -260,6 +261,7 @@ fn wake_macro_loop() {
 
 static DEBUG_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 static DEBUG_LOG_START: OnceLock<Instant> = OnceLock::new();
+static DEBUG_LOG_LAST_US: AtomicU64 = AtomicU64::new(0);
 static DEBUG_LOG_TX: OnceLock<std::sync::mpsc::Sender<String>> = OnceLock::new();
 
 fn ensure_debug_log_writer() -> &'static std::sync::mpsc::Sender<String> {
@@ -305,9 +307,29 @@ fn dlog(f: impl FnOnce() -> String) {
     }
     if let Some(tx) = DEBUG_LOG_TX.get() {
         let t0 = DEBUG_LOG_START.get_or_init(Instant::now);
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let _ = tx.send(format!("[{:10.2}ms] {}", ms, f()));
+        let now_us = t0.elapsed().as_micros() as u64;
+        let prev_us = DEBUG_LOG_LAST_US.swap(now_us, Ordering::Relaxed);
+        let delta_ms = if prev_us == 0 || now_us < prev_us {
+            0.0
+        } else {
+            (now_us - prev_us) as f64 / 1000.0
+        };
+        let ms = now_us as f64 / 1000.0;
+        let _ = tx.send(format!("[{:10.2}ms | Δ+{:7.2}ms] {}", ms, delta_ms, f()));
     }
+}
+
+fn fmt_os_arrow_state() -> String {
+    format!(
+        "OS(U={} D={} L={} R={} LCtrl={} LShift={} LAlt={})",
+        if is_async_down(VK_UP as u32) { 1 } else { 0 },
+        if is_async_down(VK_DOWN as u32) { 1 } else { 0 },
+        if is_async_down(VK_LEFT as u32) { 1 } else { 0 },
+        if is_async_down(VK_RIGHT as u32) { 1 } else { 0 },
+        if is_async_down(VK_LCONTROL as u32) { 1 } else { 0 },
+        if is_async_down(VK_LSHIFT as u32) { 1 } else { 0 },
+        if is_async_down(VK_LMENU as u32) { 1 } else { 0 },
+    )
 }
 
 fn fmt_vk_set(set: &HashSet<u32>) -> String {
@@ -2744,18 +2766,50 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         if kbd.dwExtraInfo == INJECTED_SAFE_TAB_MAGIC {
             return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
         }
+        if kbd.dwExtraInfo == INJECTED_RESTORE_MAGIC {
+            let is_down = wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN;
+            if is_down {
+                let key = KeyCode::from_vk(kbd.vkCode);
+                let still_phys_held = GLOBAL_STATE
+                    .get()
+                    .and_then(|st| st.lock().ok())
+                    .map(|s| s.physical_down.iter().any(|&pvk| key.matches_vk(pvk)))
+                    .unwrap_or(false);
+                if !still_phys_held {
+                    dlog(|| format!(
+                        "INJ_RESTORE_BLOCKED {:<8} (0x{:02X}) DOWN (already physically released!) | {}",
+                        key.display(),
+                        kbd.vkCode,
+                        fmt_os_arrow_state()
+                    ));
+                    return 1;
+                }
+            }
+            dlog(|| format!(
+                "INJ_RESTORE_PASS    {:<8} (0x{:02X}) {} hw_t={} | {}",
+                KeyCode::from_vk(kbd.vkCode).display(),
+                kbd.vkCode,
+                if is_down { "DOWN" } else { "UP  " },
+                kbd.time,
+                fmt_os_arrow_state()
+            ));
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
 
         let is_down = wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN;
         let is_up = wparam as u32 == WM_KEYUP || wparam as u32 == WM_SYSKEYUP;
 
         if kbd.dwExtraInfo == INJECTED_MAGIC {
             dlog(|| format!(
-                "INJ_HOOK  {:<8} (0x{:02X}) {} flags=0x{:02X} scan=0x{:02X}",
+                "INJ_HOOK  {:<8} (0x{:02X}) {} hw_t={} flags=0x{:02X} scan=0x{:02X} os_vk={} | {}",
                 KeyCode::from_vk(kbd.vkCode).display(),
                 kbd.vkCode,
                 if is_down { "DOWN" } else if is_up { "UP  " } else { "OTH " },
+                kbd.time,
                 kbd.flags,
-                kbd.scanCode
+                kbd.scanCode,
+                if is_async_down(kbd.vkCode) { 1 } else { 0 },
+                fmt_os_arrow_state()
             ));
             if kbd.vkCode == VK_LMENU as u32 || kbd.vkCode == VK_MENU as u32 {
                 INJ_LALT_DOWN.store(is_down, Ordering::Relaxed);
@@ -2830,14 +2884,16 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     s.physical_down.remove(&vk);
                 }
                 dlog(|| format!(
-                    "PHYS_HOOK {:<8} (0x{:02X}) {} was_down={} flags=0x{:02X} scan=0x{:02X} phys_down={}",
+                    "PHYS_HOOK {:<8} (0x{:02X}) {} {} hw_t={} flags=0x{:02X} os_vk={} | PHYS={} | {}",
                     KeyCode::from_vk(vk).display(),
                     vk,
                     if is_down { "DOWN" } else if is_up { "UP  " } else { "OTH " },
-                    was_down,
+                    if is_down && was_down { "RPT" } else { "NEW" },
+                    kbd.time,
                     kbd.flags,
-                    kbd.scanCode,
-                    fmt_vk_set(&s.physical_down)
+                    if is_async_down(vk) { 1 } else { 0 },
+                    fmt_vk_set(&s.physical_down),
+                    fmt_os_arrow_state()
                 ));
 
                 if is_vk_win(kbd.vkCode) {
@@ -3878,10 +3934,11 @@ fn reconcile_keys_after_macro(
                 })
                 .collect();
             format!(
-                "RECONCILE   aborted={} break_gap={} phys_snap={} macro_keys=[{}]",
+                "RECONCILE   aborted={} break_gap={} | PHYS={} | {} | macro_keys=[{}]",
                 aborted,
                 needs_break_gap,
                 fmt_vk_set(&phys_snapshot),
+                fmt_os_arrow_state(),
                 fms.join(", ")
             )
         });
@@ -3905,7 +3962,7 @@ fn reconcile_keys_after_macro(
                     if DEBUG_LOG_ENABLED.load(Ordering::Relaxed) {
                         batch_desc.push(format!("RESTORE_DOWN:{}", key.display()));
                     }
-                    batch.push(make_kbd_input(vk, true, use_scancode, key.is_extended(), INJECTED_MAGIC));
+                    batch.push(make_kbd_input(vk, true, use_scancode, key.is_extended(), INJECTED_RESTORE_MAGIC));
                 }
             } else if !phys_held && (left_down || aborted) {
                 // User is NOT holding this key -> make sure it is cleanly released (especially if aborted mid-combo)!
@@ -4021,7 +4078,24 @@ fn execute_steps(
                             }
                         }
                         PressMode::Up => {
-                            send_combo_edge(&binding.combo, false, use_scancode);
+                            let need_up = if !binding.combo.key.is_mouse()
+                                && !binding.combo.ctrl
+                                && !binding.combo.shift
+                                && !binding.combo.alt
+                            {
+                                let vk = binding.combo.key.to_vk();
+                                is_async_down(vk)
+                                    || state_arc
+                                        .lock()
+                                        .ok()
+                                        .map(|s| s.physical_down.iter().any(|&pvk| binding.combo.key.matches_vk(pvk)))
+                                        .unwrap_or(true)
+                            } else {
+                                true
+                            };
+                            if need_up {
+                                send_combo_edge(&binding.combo, false, use_scancode);
+                            }
                             if *release_ms > 0 {
                                 thread::sleep(Duration::from_millis(*release_ms));
                             }
@@ -4087,7 +4161,24 @@ fn execute_steps(
                             }
                         }
                         PressMode::Up => {
-                            send_combo_edge(combo, false, use_scancode);
+                            let need_up = if !combo.key.is_mouse()
+                                && !combo.ctrl
+                                && !combo.shift
+                                && !combo.alt
+                            {
+                                let vk = combo.key.to_vk();
+                                is_async_down(vk)
+                                    || state_arc
+                                        .lock()
+                                        .ok()
+                                        .map(|s| s.physical_down.iter().any(|&pvk| combo.key.matches_vk(pvk)))
+                                        .unwrap_or(true)
+                            } else {
+                                true
+                            };
+                            if need_up {
+                                send_combo_edge(combo, false, use_scancode);
+                            }
                             if *release_ms > 0 {
                                 thread::sleep(Duration::from_millis(*release_ms));
                             }
