@@ -654,6 +654,21 @@ impl YumeKeyApp {
                         }
                         config::save_settings(&self.settings);
                     }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut self.settings.debug_log_enabled, t.set_debug_log)
+                            .changed()
+                        {
+                            engine::set_debug_log_enabled(self.settings.debug_log_enabled);
+                            config::save_settings(&self.settings);
+                        }
+                        if ui.small_button(t.btn_open_debug_log).clicked() {
+                            engine::open_debug_log();
+                        }
+                        if ui.small_button(t.btn_clear_debug_log).clicked() {
+                            engine::clear_debug_log();
+                        }
+                    });
                 });
             }
 
