@@ -70,6 +70,7 @@ pub struct EngineState {
     pub capture_main_vk: Option<u32>,
     pub capture_last_mod_vk: Option<u32>,
     pub capture_swallow_until_up: HashSet<u32>,
+    pub capture_finished_at: Option<Instant>,
     pub captured_combo: Option<KeyCombo>,
     // Operation Recorder (#1, #7, #15: optional feature toggle)
     pub recorder_enabled: bool,
@@ -132,6 +133,7 @@ impl EngineState {
             capture_main_vk: None,
             capture_last_mod_vk: None,
             capture_swallow_until_up: HashSet::new(),
+            capture_finished_at: None,
             captured_combo: None,
             recorder_enabled: false,
             recording: false,
@@ -170,6 +172,8 @@ impl EngineState {
         self.typing_active = false;
         self.win_down = false;
         self.win_used_as_combo = false;
+        self.capture_swallow_until_up.clear();
+        self.capture_finished_at = None;
         self.bypass_until_mod_up = keep_alt_bypass;
         INJ_LALT_DOWN.store(false, Ordering::Relaxed);
         INJ_RALT_DOWN.store(false, Ordering::Relaxed);
@@ -420,6 +424,7 @@ impl MacroEngine {
         if let Ok(mut s) = self.state.lock() {
             s.reset_capture_buffers();
             s.capture_swallow_until_up.clear();
+            s.capture_finished_at = None;
             s.capturing_key = true;
             s.capture_started_at = Some(Instant::now());
             s.captured_combo = None;
@@ -442,6 +447,8 @@ impl MacroEngine {
     pub fn cancel_capture(&self) {
         if let Ok(mut s) = self.state.lock() {
             s.capturing_key = false;
+            s.capture_swallow_until_up.clear();
+            s.capture_finished_at = None;
             s.reset_capture_buffers();
             s.captured_combo = None;
         }
@@ -2171,6 +2178,7 @@ fn process_capture_event(s: &mut EngineState, vk: u32, is_down: bool) {
             };
             s.captured_combo = Some(combo);
             s.capturing_key = false;
+            s.capture_finished_at = Some(Instant::now());
             s.reset_capture_buffers();
         }
     } else {
@@ -2655,12 +2663,21 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     }
                     return 1;
                 }
-                // Swallow matching UP (and key-repeat DOWN) of any key captured moments ago (critical for LWin/RWin/Alt!)
-                if s.capture_swallow_until_up.contains(&vk) {
-                    if is_up {
-                        s.capture_swallow_until_up.remove(&vk);
+                // Auto-expire post-capture swallow guard after 2s so a missed UP (e.g. UAC) can never stick
+                if !s.capture_swallow_until_up.is_empty() {
+                    let expired = s
+                        .capture_finished_at
+                        .map(|t| t.elapsed() >= Duration::from_secs(2))
+                        .unwrap_or(false);
+                    if expired {
+                        s.capture_swallow_until_up.clear();
+                        s.capture_finished_at = None;
+                    } else if s.capture_swallow_until_up.contains(&vk) {
+                        if is_up {
+                            s.capture_swallow_until_up.remove(&vk);
+                        }
+                        return 1;
                     }
-                    return 1;
                 }
 
                 let was_down = s.physical_down.contains(&vk);

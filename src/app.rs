@@ -2042,7 +2042,7 @@ impl eframe::App for YumeKeyApp {
             || self.show_regex_help_modal
             || self.confirm_delete_macros.is_some()
             || self.step_comment_target.is_some();
-        if !any_modal && self.capture_target.is_none() && !ctx.wants_keyboard_input() {
+        if !any_modal && self.capture_target.is_none() && !ctx.wants_keyboard_input() && !ctx.memory(|m| m.any_popup_open()) {
             let (tab_next, tab_prev, nav_left, nav_right, nav_enter, nav_esc) = ctx.input(|i| {
                 (
                     i.key_pressed(egui::Key::Tab) && !i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.alt,
