@@ -152,19 +152,26 @@ impl EngineState {
     }
 
     fn reset_runtime_keys(&mut self) {
+        let keep_lalt = PHYS_LALT_DOWN.load(Ordering::Relaxed);
+        let keep_ralt = PHYS_RALT_DOWN.load(Ordering::Relaxed);
+        let keep_alt_bypass =
+            BYPASS_ALT_TAB_SWITCH.load(Ordering::Relaxed) && (keep_lalt || keep_ralt);
         self.physical_down.clear();
+        if keep_lalt {
+            self.physical_down.insert(VK_LMENU as u32);
+        }
+        if keep_ralt {
+            self.physical_down.insert(VK_RMENU as u32);
+        }
         self.toggle_active.clear();
         self.once_queue.clear();
         self.typing_active = false;
         self.win_down = false;
         self.win_used_as_combo = false;
-        self.bypass_until_mod_up = false;
-        let alt_still_held = is_async_down(VK_LMENU as u32) || is_async_down(VK_RMENU as u32);
-        PHYS_LALT_DOWN.store(is_async_down(VK_LMENU as u32), Ordering::Relaxed);
-        PHYS_RALT_DOWN.store(is_async_down(VK_RMENU as u32), Ordering::Relaxed);
+        self.bypass_until_mod_up = keep_alt_bypass;
         INJ_LALT_DOWN.store(false, Ordering::Relaxed);
         INJ_RALT_DOWN.store(false, Ordering::Relaxed);
-        if !alt_still_held {
+        if !keep_alt_bypass {
             BYPASS_ALT_TAB_SWITCH.store(false, Ordering::Relaxed);
             INJECTED_SWITCH_LALT.store(false, Ordering::Relaxed);
         }
@@ -2661,9 +2668,11 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     }
                 }
 
-                // Release BYPASS_ALT_TAB_SWITCH & bypass_until_mod_up immediately when physical Alt is up,
-                // and guarantee any injected switch LAlt is released so Alt & macros NEVER get stuck!
-                if is_up && !has_alt(&s.physical_down) {
+                // Release BYPASS_ALT_TAB_SWITCH & bypass_until_mod_up immediately when physical Alt
+                // itself is released (never on Tab UP!), so Hold Alt + Tab/Tab/Tab keeps switching!
+                let is_alt_vk =
+                    vk == VK_LMENU as u32 || vk == VK_RMENU as u32 || vk == VK_MENU as u32;
+                if is_up && is_alt_vk && !has_alt(&s.physical_down) {
                     if INJECTED_SWITCH_LALT.swap(false, Ordering::Relaxed) {
                         release_switch_lalt = true;
                     }
@@ -3082,31 +3091,32 @@ fn run_window_watcher_loop(state_arc: Arc<Mutex<EngineState>>) {
             }
             s.target_matched = matched;
 
-            // Safety net: if Alt is no longer physically held (e.g. LAlt UP was missed during
-            // fullscreen game Alt+Tab), unconditionally clear BYPASS_ALT_TAB_SWITCH and release
-            // any lingering INJECTED_SWITCH_LALT so macros and Alt+Tab lock NEVER stay stuck!
-            let alt_async_now =
-                is_async_down(VK_LMENU as u32) || is_async_down(VK_RMENU as u32);
-            if !alt_async_now {
-                s.physical_down.remove(&(VK_LMENU as u32));
-                s.physical_down.remove(&(VK_RMENU as u32));
-                s.physical_down.remove(&(VK_MENU as u32));
-                PHYS_LALT_DOWN.store(false, Ordering::Relaxed);
-                PHYS_RALT_DOWN.store(false, Ordering::Relaxed);
-                if BYPASS_ALT_TAB_SWITCH.swap(false, Ordering::SeqCst) {
+            // Safety net: ONLY when BYPASS_ALT_TAB_SWITCH is active (macros paused, so no 1ms Alt
+            // macro is sending synthetic Alt UP), check if Windows reports Alt is no longer down
+            // (e.g. LAlt UP missed during fullscreen/UAC transition) and clear bypass cleanly.
+            if BYPASS_ALT_TAB_SWITCH.load(Ordering::Acquire) {
+                let alt_async_now =
+                    is_async_down(VK_LMENU as u32) || is_async_down(VK_RMENU as u32);
+                if !alt_async_now {
+                    s.physical_down.remove(&(VK_LMENU as u32));
+                    s.physical_down.remove(&(VK_RMENU as u32));
+                    s.physical_down.remove(&(VK_MENU as u32));
+                    PHYS_LALT_DOWN.store(false, Ordering::Relaxed);
+                    PHYS_RALT_DOWN.store(false, Ordering::Relaxed);
+                    BYPASS_ALT_TAB_SWITCH.store(false, Ordering::SeqCst);
                     s.bypass_until_mod_up = false;
-                }
-                if INJECTED_SWITCH_LALT.swap(false, Ordering::Relaxed) {
+                    if INJECTED_SWITCH_LALT.swap(false, Ordering::Relaxed) {
+                        need_release_switch_lalt = true;
+                    }
+                } else if INJECTED_SWITCH_LALT.load(Ordering::Relaxed)
+                    && !PHYS_LALT_DOWN.load(Ordering::Relaxed)
+                    && !PHYS_RALT_DOWN.load(Ordering::Relaxed)
+                {
+                    INJECTED_SWITCH_LALT.store(false, Ordering::Relaxed);
+                    BYPASS_ALT_TAB_SWITCH.store(false, Ordering::SeqCst);
+                    s.bypass_until_mod_up = false;
                     need_release_switch_lalt = true;
                 }
-            } else if INJECTED_SWITCH_LALT.load(Ordering::Relaxed)
-                && !PHYS_LALT_DOWN.load(Ordering::Relaxed)
-                && !PHYS_RALT_DOWN.load(Ordering::Relaxed)
-            {
-                INJECTED_SWITCH_LALT.store(false, Ordering::Relaxed);
-                BYPASS_ALT_TAB_SWITCH.store(false, Ordering::SeqCst);
-                s.bypass_until_mod_up = false;
-                need_release_switch_lalt = true;
             }
 
             GUARD_ALT_TAB_LOCK.store(s.is_alt_tab_lock_active(), Ordering::Relaxed);
