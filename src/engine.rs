@@ -2055,6 +2055,24 @@ fn regex_matches_cached(pattern: &str, text: &str) -> bool {
     false
 }
 
+/// Returns true only when a profile has a non-Global scope with at least one non-empty filter.
+/// Prevents empty local profiles from matching desktop/random windows during Auto switching.
+pub fn scope_has_filter(scope: &ScopeMode) -> bool {
+    match scope {
+        ScopeMode::Global => false,
+        ScopeMode::Process {
+            process_name,
+            window_title,
+            extra_processes,
+            ..
+        } => {
+            !process_name.trim().is_empty()
+                || !window_title.trim().is_empty()
+                || extra_processes.iter().any(|e| !e.trim().is_empty())
+        }
+    }
+}
+
 pub fn scope_matches(scope: &ScopeMode, proc_name: &str, title: &str) -> bool {
     match scope {
         ScopeMode::Global => true,
