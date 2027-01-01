@@ -4,7 +4,13 @@ on:
   push:
     tags:
       - "v*"
+  release:
+    types: [published]
   workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -22,10 +28,11 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Sync Cargo.toml version with Git tag
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release'
         shell: pwsh
         run: |
-          $tagVer = "${{ github.ref_name }}".TrimStart('v')
+          $rawTag = if ("${{ github.event_name }}" -eq "release") { "${{ github.event.release.tag_name }}" } else { "${{ github.ref_name }}" }
+          $tagVer = $rawTag.TrimStart('v')
           if ($tagVer -match '^\d+\.\d+\.\d+') {
             $content = Get-Content Cargo.toml -Raw
             $updated = [regex]::Replace($content, '(?m)^version\s*=\s*"[^"]+"', "version = `"$tagVer`"", 1)
@@ -50,9 +57,11 @@ jobs:
           Compress-Archive -Path release_stage/* -DestinationPath release_out/YumeKey.zip -Force
 
       - name: Upload GitHub Release assets
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'release'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.event_name == 'release' && github.event.release.tag_name || github.ref_name }}
+          fail_on_unmatched_files: true
           files: |
             release_out/YumeKey.exe
             release_out/YumeKey.zip
