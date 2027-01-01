@@ -1379,7 +1379,18 @@ impl YumeKeyApp {
             self.update_check_manual = false;
             match res {
                 Ok(Some(info)) => {
-                    if self.settings.auto_update_silent && !self.update_downloading {
+                    // Prevent infinite silent-update restart loops if a release tag mismatches binary version
+                    let recently_updated = !manual
+                        && std::fs::metadata(config::app_data_dir().join("update.log"))
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.elapsed().ok())
+                            .map(|d| d < std::time::Duration::from_secs(60))
+                            .unwrap_or(false);
+                    if self.settings.auto_update_silent
+                        && !self.update_downloading
+                        && !recently_updated
+                    {
                         self.available_update = Some(info.clone());
                         self.start_update_download(info.version, info.exe_url);
                     } else {

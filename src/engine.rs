@@ -2332,8 +2332,8 @@ fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, 
         return true;
     }
 
-    // Operation Recorder (#1: exact Down edge)
-    if s.recording {
+    // Operation Recorder (#1: exact Down edge; mouse clicks are recorded in mouse_proc)
+    if s.recording && !KeyCode::from_vk(vk).is_mouse() {
         record_key_edge(s, vk, true);
     }
 
@@ -2409,29 +2409,32 @@ fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, 
     // Typing state is driven solely by real-time Windows IME / Caret detection (`caret_typing`),
     // so macros automatically pause while typing and immediately resume after finishing typing.
 
-    // Rule triggers (Toggle & Once)
+    // Rule triggers (Toggle & Once) - zero heap allocation when no rule matches
     if s.master_enabled
         && !s.paused
         && !s.macros_paused_by_typing()
         && !s.bypass_until_mod_up
         && s.target_matched
     {
-        let rules = s.active_rules_and_bindings().0.to_vec();
-        for rule in rules {
-            if !rule.enabled {
-                continue;
+        let mut matched_triggers: Vec<(String, TriggerMode)> = Vec::new();
+        for rule in s.active_rules_and_bindings().0 {
+            if rule.enabled
+                && !matches!(rule.trigger_mode, TriggerMode::Hold)
+                && rule.trigger.matches(vk, ctrl, shift, alt)
+            {
+                matched_triggers.push((rule.id.clone(), rule.trigger_mode));
             }
-            if rule.trigger.matches(vk, ctrl, shift, alt) {
-                match rule.trigger_mode {
-                    TriggerMode::Toggle => {
-                        let entry = s.toggle_active.entry(rule.id.clone()).or_insert(false);
-                        *entry = !*entry;
-                    }
-                    TriggerMode::Once => {
-                        s.once_queue.push(rule.id.clone());
-                    }
-                    TriggerMode::Hold => {}
+        }
+        for (rule_id, mode) in matched_triggers {
+            match mode {
+                TriggerMode::Toggle => {
+                    let entry = s.toggle_active.entry(rule_id).or_insert(false);
+                    *entry = !*entry;
                 }
+                TriggerMode::Once => {
+                    s.once_queue.push(rule_id);
+                }
+                TriggerMode::Hold => {}
             }
         }
     }
@@ -2987,30 +2990,14 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                         }
                     }
 
-                    if is_down
-                        && !was_down
-                        && s.master_enabled
-                        && !s.paused
-                        && !s.macros_paused_by_typing()
-                        && s.target_matched
-                    {
-                        let rules = s.active_rules_and_bindings().0.to_vec();
-                        for rule in rules {
-                            if !rule.enabled {
-                                continue;
-                            }
-                            if rule.trigger.key.to_vk() == vk {
-                                match rule.trigger_mode {
-                                    TriggerMode::Toggle => {
-                                        let entry = s.toggle_active.entry(rule.id.clone()).or_insert(false);
-                                        *entry = !*entry;
-                                    }
-                                    TriggerMode::Once => {
-                                        s.once_queue.push(rule.id.clone());
-                                    }
-                                    TriggerMode::Hold => {}
-                                }
-                            }
+                    if is_down && !was_down {
+                        let ctrl = has_ctrl(&s.physical_down);
+                        let shift = has_shift(&s.physical_down);
+                        let phys_alt = has_alt(&s.physical_down);
+                        let handled_hotkey = handle_key_press_edge(&mut s, vk, ctrl, shift, phys_alt);
+                        // Never swallow Left Click so UI/game clicking can never get locked out
+                        if handled_hotkey && vk != VK_LBUTTON as u32 {
+                            return 1;
                         }
                     }
                 }
@@ -3282,9 +3269,13 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
             // Keep Hold/Toggle repetitions inside a single persistent worker thread instead of
             // spawning/destroying OS threads on every 1ms cycle.
             thread::spawn(move || {
+                let mut aborted = false;
                 loop {
                     let iter_start = Instant::now();
-                    execute_steps(&steps, &bindings, use_scancode, &st);
+                    if !execute_steps(&steps, &bindings, use_scancode, &st) {
+                        aborted = true;
+                        break;
+                    }
                     let still_active = if matches!(trigger_mode, TriggerMode::Once) {
                         false
                     } else if let Ok(s) = st.lock() {
@@ -3329,7 +3320,7 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
                         thread::sleep(Duration::from_millis(1));
                     }
                 }
-                reconcile_keys_after_macro(&steps, &bindings, use_scancode, &st);
+                reconcile_keys_after_macro(&steps, &bindings, use_scancode, &st, aborted);
                 if let Ok(mut set) = rr.lock() {
                     set.remove(&rule_id);
                 }
@@ -3399,7 +3390,11 @@ fn run_clicker_loop(state_arc: Arc<Mutex<EngineState>>) {
 
 fn should_continue_loop(state_arc: &Arc<Mutex<EngineState>>) -> bool {
     if let Ok(s) = state_arc.lock() {
-        s.master_enabled && !s.paused && !s.macros_paused_by_typing() && !s.bypass_until_mod_up
+        s.master_enabled
+            && !s.paused
+            && !s.macros_paused_by_typing()
+            && !s.bypass_until_mod_up
+            && s.target_matched
     } else {
         false
     }
@@ -3437,6 +3432,7 @@ fn reconcile_keys_after_macro(
     bindings: &[KeyBinding],
     use_scancode: bool,
     state_arc: &Arc<Mutex<EngineState>>,
+    aborted: bool,
 ) {
     let mut final_macro_state: HashMap<KeyCode, bool> = HashMap::new();
     for st in steps {
@@ -3501,11 +3497,11 @@ fn reconcile_keys_after_macro(
         let phys_held = phys_snapshot.iter().any(|&pvk| key.matches_vk(pvk))
             || (matches!(key, KeyCode::Alt | KeyCode::LAlt | KeyCode::RAlt)
                 && is_async_down(key.to_vk()));
-        if phys_held && !left_down {
+        if phys_held && !left_down && !aborted {
             // User is still physically holding this key -> hand control back immediately!
             send_key(key, true, use_scancode);
-        } else if !phys_held && left_down {
-            // User is NOT holding this key -> make sure it is cleanly released!
+        } else if !phys_held && (left_down || aborted) {
+            // User is NOT holding this key -> make sure it is cleanly released (especially if aborted mid-combo)!
             send_key(key, false, use_scancode);
         }
     }
@@ -3516,9 +3512,12 @@ fn execute_steps(
     bindings: &[KeyBinding],
     use_scancode: bool,
     state_arc: &Arc<Mutex<EngineState>>,
-) {
+) -> bool {
     let mut i = 0;
     while i < steps.len() {
+        if !should_continue_loop(state_arc) {
+            return false;
+        }
         if !steps[i].enabled {
             i += 1;
             continue;
@@ -3846,6 +3845,7 @@ fn execute_steps(
         }
         i += 1;
     }
+    true
 }
 
 fn send_combo_edge(combo: &KeyCombo, down: bool, use_scancode: bool) {
