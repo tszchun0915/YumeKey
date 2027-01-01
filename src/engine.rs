@@ -2449,7 +2449,16 @@ fn run_key_poller_loop(state_arc: Arc<Mutex<EngineState>>) {
     }
     scan_vks.extend([0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE]);
 
+    let mut last_hook_events = KB_HOOK_EVENTS.load(Ordering::Relaxed);
+    let mut last_hook_seen = Instant::now();
+
     loop {
+        let cur_hook_events = KB_HOOK_EVENTS.load(Ordering::Relaxed);
+        if cur_hook_events != last_hook_events {
+            last_hook_events = cur_hook_events;
+            last_hook_seen = Instant::now();
+        }
+
         let mut cur_down: HashSet<u32> = HashSet::new();
         for &vk in &scan_vks {
             if is_async_down(vk) {
@@ -2481,20 +2490,17 @@ fn run_key_poller_loop(state_arc: Arc<Mutex<EngineState>>) {
                     }
                 }
 
-                let hook_alive_recently = s
-                    .last_kb_hook_at
-                    .map(|t| t.elapsed() < Duration::from_millis(250))
-                    .unwrap_or(false);
+                let hook_alive_recently = last_hook_seen.elapsed() < Duration::from_millis(500)
+                    || s.last_kb_hook_at
+                        .map(|t| t.elapsed() < Duration::from_millis(500))
+                        .unwrap_or(false);
 
-                // Self-heal: if keyboard keys are physically pressed while WH_KEYBOARD_LL has been
-                // silent for >3s (e.g. game anti-cheat or restart timeout dropped the hook), request reinstall.
+                // Self-heal: ONLY request reinstall if WH_KEYBOARD_LL received ZERO events (including
+                // injected events) for >3s while keys are changing, and throttle so it never spams!
                 let has_kb_press = pressed.iter().any(|&vk| vk > 0x06);
-                if has_kb_press
-                    && s.last_kb_hook_at
-                        .map(|t| t.elapsed() > Duration::from_secs(1))
-                        .unwrap_or(true)
-                {
+                if has_kb_press && last_hook_seen.elapsed() > Duration::from_secs(3) {
                     HOOK_NEEDS_REINSTALL.store(true, Ordering::Relaxed);
+                    last_hook_seen = Instant::now();
                 }
 
                 if !hook_alive_recently {
@@ -2525,8 +2531,8 @@ unsafe fn run_hook_loop() {
     let mut ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), std::ptr::null_mut(), 0);
     KB_HOOK_OK.store(!kb_hook.is_null(), Ordering::Relaxed);
 
-    // Periodic 500ms watchdog timer so dropped hooks recover almost instantly after fullscreen Alt+Tab
-    let timer_id = SetTimer(std::ptr::null_mut(), 0, 500, None);
+    // Periodic 2s watchdog timer so genuinely dropped hooks can be cleanly reinstalled without lag
+    let timer_id = SetTimer(std::ptr::null_mut(), 0, 2000, None);
 
     let mut msg: MSG = std::mem::zeroed();
     while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -2559,6 +2565,8 @@ unsafe fn run_hook_loop() {
 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam != 0 {
+        // Count every callback (including injected events) as proof that WH_KEYBOARD_LL is alive!
+        KB_HOOK_EVENTS.fetch_add(1, Ordering::Relaxed);
         let kbd = &*(lparam as *const KBDLLHOOKSTRUCT);
         if kbd.dwExtraInfo == INJECTED_SAFE_TAB_MAGIC {
             return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
@@ -2590,8 +2598,6 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         } else if kbd.vkCode == VK_RMENU as u32 {
             PHYS_RALT_DOWN.store(is_down, Ordering::Relaxed);
         }
-
-        KB_HOOK_EVENTS.fetch_add(1, Ordering::Relaxed);
 
         // Preserve exact Left/Right VK codes (LCtrl/RCtrl/LAlt/RAlt/LShift/RShift/LWin/RWin/Apps #10)
         let vk = kbd.vkCode;
@@ -3150,7 +3156,6 @@ fn run_window_watcher_loop(state_arc: Arc<Mutex<EngineState>>) {
 }
 
 fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
-    let mut last_fire: HashMap<String, Instant> = HashMap::new();
     let running_rules: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
     loop {
@@ -3158,11 +3163,12 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
             String,
             KeyCombo,
             TriggerMode,
+            crate::config::DelayMode,
             Vec<MacroStep>,
             Vec<KeyBinding>,
             bool,
         )> = Vec::new();
-        let mut min_wait_ms: u64 = 5;
+        let mut any_active = false;
 
         if let Ok(mut s) = state_arc.lock() {
             let bypassed = s.bypass_until_mod_up;
@@ -3175,23 +3181,11 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
             {
                 // Hardware ScanCode is always enabled (#9)
                 let use_scancode = true;
-                let (rules_slice, bindings_slice) = s.active_rules_and_bindings();
-                let rules_owned: Vec<crate::config::MacroRule> = rules_slice.to_vec();
-                let bindings = bindings_slice.to_vec();
-
-                let once_ids: Vec<String> = s.once_queue.drain(..).collect();
-                for id in once_ids {
-                    if let Some(rule) = rules_owned.iter().find(|r| r.id == id && r.enabled) {
-                        actions_to_run.push((
-                            rule.id.clone(),
-                            rule.trigger.clone(),
-                            rule.trigger_mode,
-                            rule.steps.clone(),
-                            bindings.clone(),
-                            use_scancode,
-                        ));
-                    }
-                }
+                let once_ids: Vec<String> = if s.once_queue.is_empty() {
+                    Vec::new()
+                } else {
+                    s.once_queue.drain(..).collect()
+                };
 
                 let hook_alive_recently = !s.physical_down.is_empty()
                     || s.last_kb_hook_at
@@ -3203,8 +3197,23 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
                     &s.polled_down
                 };
 
-                let now = Instant::now();
-                for rule in &rules_owned {
+                let (rules_slice, bindings_slice) = s.active_rules_and_bindings();
+
+                for id in once_ids {
+                    if let Some(rule) = rules_slice.iter().find(|r| r.id == id && r.enabled) {
+                        actions_to_run.push((
+                            rule.id.clone(),
+                            rule.trigger.clone(),
+                            rule.trigger_mode,
+                            rule.interval,
+                            rule.steps.clone(),
+                            bindings_slice.to_vec(),
+                            use_scancode,
+                        ));
+                    }
+                }
+
+                for rule in rules_slice {
                     if !rule.enabled {
                         continue;
                     }
@@ -3217,8 +3226,7 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
                     };
 
                     if should_fire {
-                        let interval_ms = rule.interval.sample_ms();
-                        min_wait_ms = min_wait_ms.min(interval_ms);
+                        any_active = true;
                         let already_running = running_rules
                             .lock()
                             .map(|r| r.contains(&rule.id))
@@ -3226,29 +3234,23 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
                         if already_running {
                             continue;
                         }
-                        let ready = match last_fire.get(&rule.id) {
-                            Some(prev) => {
-                                now.duration_since(*prev) >= Duration::from_millis(interval_ms)
-                            }
-                            None => true,
-                        };
-                        if ready {
-                            last_fire.insert(rule.id.clone(), now);
-                            actions_to_run.push((
-                                rule.id.clone(),
-                                rule.trigger.clone(),
-                                rule.trigger_mode,
-                                rule.steps.clone(),
-                                bindings.clone(),
-                                use_scancode,
-                            ));
-                        }
+                        actions_to_run.push((
+                            rule.id.clone(),
+                            rule.trigger.clone(),
+                            rule.trigger_mode,
+                            rule.interval,
+                            rule.steps.clone(),
+                            bindings_slice.to_vec(),
+                            use_scancode,
+                        ));
                     }
                 }
             }
         }
 
-        for (rule_id, trigger, trigger_mode, steps, bindings, use_scancode) in actions_to_run {
+        for (rule_id, trigger, trigger_mode, rule_interval, steps, bindings, use_scancode) in
+            actions_to_run
+        {
             if let Ok(mut rr) = running_rules.lock() {
                 if !rr.insert(rule_id.clone()) {
                     continue;
@@ -3256,48 +3258,62 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
             }
             let st = state_arc.clone();
             let rr = running_rules.clone();
+            // Keep Hold/Toggle repetitions inside a single persistent worker thread instead of
+            // spawning/destroying OS threads on every 1ms cycle.
             thread::spawn(move || {
-                execute_steps(&steps, &bindings, use_scancode, &st);
-                let finished = if let Ok(s) = st.lock() {
-                    if !s.master_enabled || s.paused || s.macros_paused_by_typing() || !s.target_matched {
-                        true
-                    } else {
-                        match trigger_mode {
-                            TriggerMode::Once => true,
-                            TriggerMode::Toggle => {
-                                !s.toggle_active.get(&rule_id).copied().unwrap_or(false)
-                            }
-                            TriggerMode::Hold => {
-                                let hook_alive_recently = !s.physical_down.is_empty()
-                                    || s.last_kb_hook_at
-                                        .map(|t| t.elapsed() < Duration::from_millis(1500))
-                                        .unwrap_or(false);
-                                let active_down = if hook_alive_recently {
-                                    &s.physical_down
-                                } else {
-                                    &s.polled_down
-                                };
-                                !combo_is_held_in_set(&trigger, active_down)
+                loop {
+                    execute_steps(&steps, &bindings, use_scancode, &st);
+                    let still_active = if matches!(trigger_mode, TriggerMode::Once) {
+                        false
+                    } else if let Ok(s) = st.lock() {
+                        if !s.master_enabled
+                            || s.paused
+                            || s.macros_paused_by_typing()
+                            || s.bypass_until_mod_up
+                            || !s.target_matched
+                        {
+                            false
+                        } else {
+                            match trigger_mode {
+                                TriggerMode::Once => false,
+                                TriggerMode::Toggle => {
+                                    s.toggle_active.get(&rule_id).copied().unwrap_or(false)
+                                }
+                                TriggerMode::Hold => {
+                                    let hook_alive_recently = !s.physical_down.is_empty()
+                                        || s.last_kb_hook_at
+                                            .map(|t| t.elapsed() < Duration::from_millis(1500))
+                                            .unwrap_or(false);
+                                    let active_down = if hook_alive_recently {
+                                        &s.physical_down
+                                    } else {
+                                        &s.polled_down
+                                    };
+                                    combo_is_held_in_set(&trigger, active_down)
+                                }
                             }
                         }
+                    } else {
+                        false
+                    };
+                    if !still_active {
+                        break;
                     }
-                } else {
-                    true
-                };
-                if finished {
-                    reconcile_keys_after_macro(&steps, &bindings, use_scancode, &st);
+                    let wait_ms = rule_interval.sample_ms();
+                    if wait_ms > 0 {
+                        thread::sleep(Duration::from_millis(wait_ms));
+                    } else {
+                        thread::yield_now();
+                    }
                 }
+                reconcile_keys_after_macro(&steps, &bindings, use_scancode, &st);
                 if let Ok(mut set) = rr.lock() {
                     set.remove(&rule_id);
                 }
             });
         }
 
-        if min_wait_ms <= 1 {
-            thread::yield_now();
-        } else {
-            thread::sleep(Duration::from_millis(1));
-        }
+        thread::sleep(Duration::from_millis(if any_active { 2 } else { 4 }));
     }
 }
 
