@@ -421,6 +421,10 @@ pub struct Strings {
     pub guard_allow_ctrl_shift_esc: &'static str,
     pub guard_allow_ctrl_shift_esc_desc: &'static str,
     pub guard_priority_note: &'static str,
+    pub set_show_guard_tab: &'static str,
+    pub guard_default_notice: &'static str,
+    pub guard_btn_reset_default: &'static str,
+    pub guard_reset_toast: &'static str,
     pub clicker_enable_func: &'static str,
 }
 
@@ -851,6 +855,10 @@ static ZH_TW: Strings = Strings {
     guard_allow_ctrl_shift_esc: "放行 Ctrl+Shift+Esc（工作管理員）",
     guard_allow_ctrl_shift_esc_desc: "預設勾選：即使 Ctrl/Shift 設有高頻巨集仍可隨時開啟工作管理員。",
     guard_priority_note: "優先順序：🚨 緊急關閉 ＞ 設定檔切換快捷鍵 ＆ 已勾選的系統放行 ＞ 巨集觸發鍵（預設攔截原鍵）。",
+    set_show_guard_tab: "顯示「系統放行」頂部分頁（進階）",
+    guard_default_notice: "💡 一般情況下無需修改此頁設定，保持預設即可穩定使用。",
+    guard_btn_reset_default: "↺ 回到預設",
+    guard_reset_toast: "已將系統放行設定還原為預設值",
     clicker_enable_func: "啟用連點功能",
 };
 
@@ -1271,6 +1279,10 @@ static ZH_CN: Strings = Strings {
     guard_allow_ctrl_shift_esc: "放行 Ctrl+Shift+Esc（任务管理器）",
     guard_allow_ctrl_shift_esc_desc: "默认勾选：即使 Ctrl/Shift 设有高频宏仍可随时打开任务管理器。",
     guard_priority_note: "优先级：🚨 紧急关闭 ＞ 配置切换快捷键 ＆ 已勾选的系统放行 ＞ 宏触发键（默认拦截原键）。",
+    set_show_guard_tab: "显示「系统放行」顶部分页（高级）",
+    guard_default_notice: "💡 一般情况下无需修改此页设置，保持默认即可稳定使用。",
+    guard_btn_reset_default: "↺ 恢复默认",
+    guard_reset_toast: "已将系统放行设置还原为默认值",
     clicker_enable_func: "启用连点功能",
 };
 
@@ -1691,6 +1703,10 @@ static EN: Strings = Strings {
     guard_allow_ctrl_shift_esc: "Allow Ctrl+Shift+Esc (Task Manager)",
     guard_allow_ctrl_shift_esc_desc: "Checked by default: opens Task Manager reliably even when Ctrl/Shift run high-frequency macros.",
     guard_priority_note: "Priority: 🚨 Panic Kill > Profile Hotkeys & Allowed System Shortcuts > Macro Triggers (blocked by default).",
+    set_show_guard_tab: "Show \"System Guard\" top tab (Advanced)",
+    guard_default_notice: "💡 Normally no changes are needed here — keeping the defaults works best.",
+    guard_btn_reset_default: "↺ Reset to Defaults",
+    guard_reset_toast: "System Guard reset to defaults",
     clicker_enable_func: "Enable Clicker",
 };
 
@@ -2111,6 +2127,10 @@ static KO: Strings = Strings {
     guard_allow_ctrl_shift_esc: "Ctrl+Shift+Esc 허용 (작업 관리자)",
     guard_allow_ctrl_shift_esc_desc: "기본 체크: Ctrl/Shift 매크로 중에도 언제든 작업 관리자를 열 수 있습니다.",
     guard_priority_note: "우선순위: 🚨 긴급 중지 > 프로필 전환 단축키 & 허용된 시스템 단축키 > 매크로 트리거(기본 차단).",
+    set_show_guard_tab: "상단 \"시스템 허용\" 탭 표시 (고급)",
+    guard_default_notice: "💡 일반적인 경우 이 페이지의 설정을 변경할 필요 없이 기본값으로 안정적으로 사용할 수 있습니다.",
+    guard_btn_reset_default: "↺ 기본값으로 복원",
+    guard_reset_toast: "시스템 허용 설정이 기본값으로 복원되었습니다",
     clicker_enable_func: "오토클리커 사용",
 };
 
@@ -2531,5 +2551,9 @@ static TH: Strings = Strings {
     guard_allow_ctrl_shift_esc: "อนุญาต Ctrl+Shift+Esc (Task Manager)",
     guard_allow_ctrl_shift_esc_desc: "ติ๊กเป็นค่าเริ่มต้น: เปิด Task Manager ได้เสมอแม้ Ctrl/Shift มีมาโครความถี่สูง",
     guard_priority_note: "ลำดับความสำคัญ: 🚨 หยุดฉุกเฉิน > ปุ่มสลับโปรไฟล์ & ปุ่มลัดระบบที่อนุญาต > ปุ่มทริกเกอร์มาโคร (บล็อกเป็นค่าเริ่มต้น)",
+    set_show_guard_tab: "แสดงแท็บ \"อนุญาตระบบ\" ด้านบน (ขั้นสูง)",
+    guard_default_notice: "💡 โดยทั่วไปไม่จำเป็นต้องปรับแก้หน้านี้ ใช้ค่าเริ่มต้นก็ทำงานได้อย่างเสถียรแล้ว",
+    guard_btn_reset_default: "↺ คืนค่าเริ่มต้น",
+    guard_reset_toast: "รีเซ็ตการตั้งค่าอนุญาตระบบเป็นค่าเริ่มต้นแล้ว",
     clicker_enable_func: "เปิดใช้งานคลิกอัตโนมัติ",
 };

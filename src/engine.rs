@@ -7,7 +7,7 @@ use crate::keys::{KeyCode, KeyCombo};
 use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -248,6 +248,15 @@ impl EngineState {
 }
 
 static GLOBAL_STATE: OnceLock<Arc<Mutex<EngineState>>> = OnceLock::new();
+static MACRO_WAKE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+
+fn wake_macro_loop() {
+    let pair = MACRO_WAKE.get_or_init(|| (Mutex::new(false), Condvar::new()));
+    if let Ok(mut woken) = pair.0.lock() {
+        *woken = true;
+        pair.1.notify_one();
+    }
+}
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static TOTAL_ACTIONS: AtomicU64 = AtomicU64::new(0);
 static KB_HOOK_OK: AtomicBool = AtomicBool::new(false);
@@ -2462,6 +2471,7 @@ fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, 
                 matched_triggers.push((rule.id.clone(), rule.trigger_mode));
             }
         }
+        let woke = !matched_triggers.is_empty();
         for (rule_id, mode) in matched_triggers {
             match mode {
                 TriggerMode::Toggle => {
@@ -2473,6 +2483,9 @@ fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, 
                 }
                 TriggerMode::Hold => {}
             }
+        }
+        if woke {
+            wake_macro_loop();
         }
     }
 
@@ -2698,6 +2711,9 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 let was_down = s.physical_down.contains(&vk);
                 if is_down {
                     s.physical_down.insert(vk);
+                    if !was_down && s.master_enabled && !s.paused && s.target_matched {
+                        wake_macro_loop();
+                    }
                 } else if is_up {
                     s.physical_down.remove(&vk);
                 }
@@ -3518,7 +3534,17 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
             });
         }
 
-        thread::sleep(Duration::from_millis(if any_active { 2 } else { 4 }));
+        let pair = MACRO_WAKE.get_or_init(|| (Mutex::new(false), Condvar::new()));
+        if let Ok(mut woken) = pair.0.lock() {
+            if !*woken {
+                let wait_dur = Duration::from_millis(if any_active { 2 } else { 4 });
+                if let Ok((mut g, _)) = pair.1.wait_timeout(woken, wait_dur) {
+                    *g = false;
+                }
+            } else {
+                *woken = false;
+            }
+        }
     }
 }
 
@@ -3684,10 +3710,10 @@ fn reconcile_keys_after_macro(
         return;
     }
 
-    // If the macro ended with a 0ms release (e.g. Break Dash `煞跳`), give a crisp 6ms release window
-    // so the game registers the break, then take a FRESH physical snapshot right before restoring!
+    // If the macro ended with a 0ms release (e.g. Break Dash `煞跳`), give a minimal 1ms release window
+    // so the game registers the break, then immediately sync back to the live physical keyboard state!
     if needs_break_gap && !aborted {
-        thread::sleep(Duration::from_millis(6));
+        thread::sleep(Duration::from_millis(1));
     }
 
     // Acquire SEND_INPUT_LOCK first, then take an up-to-the-microsecond physical snapshot

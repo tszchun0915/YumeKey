@@ -26,6 +26,7 @@ pub(super) enum SurfaceTab {
     Macro,
     Clicker,
     Notes,
+    Guard,
     Settings,
 }
 
@@ -34,7 +35,6 @@ pub(super) enum MacroSubTab {
     List,
     Keybinds,
     Editor,
-    Guard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2090,7 +2090,6 @@ impl eframe::App for YumeKeyApp {
                             MacroSubTab::List,
                             MacroSubTab::Keybinds,
                             MacroSubTab::Editor,
-                            MacroSubTab::Guard,
                         ];
                         let cur = subs.iter().position(|s| *s == self.macro_sub).unwrap_or(0) as isize;
                         let nxt = (cur + dir).rem_euclid(subs.len() as isize) as usize;
@@ -2116,7 +2115,10 @@ impl eframe::App for YumeKeyApp {
                 match self.nav_zone {
                     NavZone::TopBar => {
                         if nav_left || nav_right {
-                            let top_tabs = [SurfaceTab::Macro, SurfaceTab::Clicker, SurfaceTab::Notes];
+                            let mut top_tabs = vec![SurfaceTab::Macro, SurfaceTab::Clicker, SurfaceTab::Notes];
+                            if self.settings.show_guard_tab {
+                                top_tabs.push(SurfaceTab::Guard);
+                            }
                             if let Some(cur) = top_tabs.iter().position(|t| *t == self.tab) {
                                 let dir: isize = if nav_right { 1 } else { -1 };
                                 let nxt = (cur as isize + dir).rem_euclid(top_tabs.len() as isize) as usize;
@@ -2139,7 +2141,6 @@ impl eframe::App for YumeKeyApp {
                                         MacroSubTab::List,
                                         MacroSubTab::Keybinds,
                                         MacroSubTab::Editor,
-                                        MacroSubTab::Guard,
                                     ];
                                     let cur = subs.iter().position(|s| *s == self.macro_sub).unwrap_or(0) as isize;
                                     if nav_up && cur == 0 {
@@ -2184,7 +2185,6 @@ impl eframe::App for YumeKeyApp {
                                             self.sel_rule_items.select_only(idx);
                                         }
                                     }
-                                    MacroSubTab::Guard => {}
                                 }
                             }
                         } else if nav_esc {
@@ -2761,11 +2761,18 @@ impl eframe::App for YumeKeyApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    for (id, label) in [
+                    if !self.settings.show_guard_tab && self.tab == SurfaceTab::Guard {
+                        self.tab = SurfaceTab::Macro;
+                    }
+                    let mut top_tabs = vec![
                         (SurfaceTab::Macro, t.nav_macro),
                         (SurfaceTab::Clicker, t.nav_clicker),
                         (SurfaceTab::Notes, t.nav_notes),
-                    ] {
+                    ];
+                    if self.settings.show_guard_tab {
+                        top_tabs.push((SurfaceTab::Guard, t.nav_system_guard));
+                    }
+                    for (id, label) in top_tabs {
                         let active = self.tab == id;
                         let resp = ui.add(
                             egui::Button::new(RichText::new(label).size(13.5).color(
@@ -2879,7 +2886,6 @@ impl eframe::App for YumeKeyApp {
                         (MacroSubTab::List, t.nav_macro),
                         (MacroSubTab::Keybinds, t.nav_keybinds),
                         (MacroSubTab::Editor, t.nav_editor),
-                        (MacroSubTab::Guard, t.nav_system_guard),
                     ] {
                         let sel = self.macro_sub == sub;
                         let resp = ui.add(
@@ -3155,10 +3161,10 @@ impl eframe::App for YumeKeyApp {
                     MacroSubTab::List => self.ui_macro_simple(ui),
                     MacroSubTab::Keybinds => self.ui_keybinds(ui),
                     MacroSubTab::Editor => self.ui_editor_razer(ui, recording),
-                    MacroSubTab::Guard => self.ui_system_guard(ui),
                 },
                 SurfaceTab::Clicker => self.ui_clicker(ui, clicker_on),
                 SurfaceTab::Notes => self.ui_notes(ui, ctx),
+                SurfaceTab::Guard => self.ui_system_guard(ui),
                 SurfaceTab::Settings => {
                     ui.multiply_opacity(settings_anim.clamp(0.15, 1.0));
                     let slide = (1.0 - settings_anim) * 16.0;
@@ -3779,18 +3785,56 @@ impl YumeKeyApp {
         let t = self.t();
         let pal = self.pal;
         let mut changed = false;
+        let mut did_reset = false;
 
         egui::ScrollArea::vertical()
             .id_salt("system_guard_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 pal.card().show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+                    let mut reset_guard = false;
+                    ui.horizontal(|ui| {
                         ui.label(RichText::new(t.guard_page_title).size(15.0).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(t.guard_btn_reset_default)
+                                            .size(12.0)
+                                            .color(pal.text_main),
+                                    )
+                                    .fill(pal.bg_row)
+                                    .stroke(Stroke::new(0.75_f32, pal.soft_border()))
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(Vec2::new(84.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                reset_guard = true;
+                            }
+                        });
                     });
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
+                    egui::Frame::none()
+                        .fill(pal.bg_row)
+                        .rounding(egui::Rounding::same(6.0))
+                        .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                        .stroke(Stroke::new(0.75_f32, pal.accent.linear_multiply(0.45)))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(t.guard_default_notice)
+                                    .size(12.0)
+                                    .color(pal.text_main),
+                            );
+                        });
+                    ui.add_space(6.0);
                     ui.label(RichText::new(t.guard_page_desc).size(12.0).color(pal.text_muted));
                     ui.add_space(10.0);
+                    if reset_guard {
+                        self.profile.game_guard = crate::config::GameGuardConfig::default();
+                        changed = true;
+                        did_reset = true;
+                    }
 
                     let g = &mut self.profile.game_guard;
 
@@ -3869,6 +3913,9 @@ impl YumeKeyApp {
 
         if changed {
             self.sync_and_save();
+            if did_reset {
+                self.toast(t.guard_reset_toast);
+            }
         }
     }
 

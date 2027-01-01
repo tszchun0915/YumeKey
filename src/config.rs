@@ -928,6 +928,9 @@ pub struct AppSettings {
     pub text_scale: f32,
     #[serde(default)]
     pub show_hints: bool,
+    /// Show the advanced "System Guard" tab in the top navigation bar (hidden by default)
+    #[serde(default)]
+    pub show_guard_tab: bool,
     /// Subtle glowing animation on newly added items (#7)
     #[serde(default = "default_true")]
     pub highlight_new_item: bool,
@@ -1003,6 +1006,7 @@ impl Default for AppSettings {
             ui_zoom: 1.10,
             text_scale: 1.0,
             show_hints: true,
+            show_guard_tab: false,
             highlight_new_item: true,
             default_delay_mode: DefaultDelayMode::Fixed(0),
             last_input_delay_ms: 0,
