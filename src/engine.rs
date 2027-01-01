@@ -37,6 +37,35 @@ const INJECTED_MAGIC: usize = 0x594B_4559;
 const INJECTED_SAFE_TAB_MAGIC: usize = INJECTED_MAGIC + 1;
 const INJECTED_RESTORE_MAGIC: usize = 0x5955_4D45_5245_5354;
 
+const ZERO_ATOMIC_U64: AtomicU64 = AtomicU64::new(0);
+static ENGINE_MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+/// Monotonic milliseconds since engine start (+1 so 0 always means "unset").
+#[inline]
+fn engine_mono_ms() -> u64 {
+    ENGINE_MONO_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1
+}
+/// Per-VK timestamp of the last `send_key(..., down=false)` actually transmitted by a macro.
+static LAST_MACRO_UP_MS: [AtomicU64; 256] = [ZERO_ATOMIC_U64; 256];
+/// Per-VK timestamp of the last `INJ_RESTORE_PASS` DOWN passed through `keyboard_proc`.
+static LAST_RESTORE_PASS_MS: [AtomicU64; 256] = [ZERO_ATOMIC_U64; 256];
+/// Per-VK deadline (engine_mono_ms) during which `yumekey-healer` watches for a downstream-inverted
+/// stuck key (`!phys_held && is_async_down(vk)`) and immediately releases it.
+static HEAL_UP_DEADLINE_MS: [AtomicU64; 256] = [ZERO_ATOMIC_U64; 256];
+static HEAL_WAKE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+static LAST_RESTORE_USE_SCANCODE: AtomicBool = AtomicBool::new(true);
+
+fn wake_heal_loop() {
+    let pair = HEAL_WAKE.get_or_init(|| (Mutex::new(false), Condvar::new()));
+    if let Ok(mut woken) = pair.0.lock() {
+        *woken = true;
+        pair.1.notify_one();
+    }
+}
+
 pub struct EngineState {
     pub profile: MacroProfile,
     pub clicker: AutoClickerConfig,
@@ -467,6 +496,14 @@ impl MacroEngine {
                 .name("yumekey-clicker".into())
                 .spawn(move || {
                     run_clicker_loop(state_click);
+                })
+                .ok();
+
+            let state_heal = state.clone();
+            thread::Builder::new()
+                .name("yumekey-healer".into())
+                .spawn(move || {
+                    run_heal_stuck_keys_loop(state_heal);
                 })
                 .ok();
         }
@@ -2785,7 +2822,11 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     return 1;
                 }
             }
-            dlog(|| format!(
+            if is_down {
+                LAST_RESTORE_PASS_MS[(kbd.vkCode as usize) & 0xFF]
+                    .store(engine_mono_ms(), Ordering::Release);
+            }
+                        dlog(|| format!(
                 "INJ_RESTORE_PASS    {:<8} (0x{:02X}) {} hw_t={} | {}",
                 KeyCode::from_vk(kbd.vkCode).display(),
                 kbd.vkCode,
@@ -2875,13 +2916,31 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 }
 
                 let was_down = s.physical_down.contains(&vk);
+                let vk_idx = (vk as usize) & 0xFF;
                 if is_down {
                     s.physical_down.insert(vk);
+                    HEAL_UP_DEADLINE_MS[vk_idx].store(0, Ordering::Release);
                     if !was_down && s.master_enabled && !s.paused && s.target_matched {
                         wake_macro_loop();
                     }
                 } else if is_up {
                     s.physical_down.remove(&vk);
+                    let last_restore = LAST_RESTORE_PASS_MS[vk_idx].load(Ordering::Acquire);
+                    if last_restore > 0 {
+                        let now = engine_mono_ms();
+                        let delta = now.saturating_sub(last_restore);
+                        if delta <= 80 {
+                            HEAL_UP_DEADLINE_MS[vk_idx].store(now + 80, Ordering::Release);
+                            wake_heal_loop();
+                            dlog(|| format!(
+                                "HEAL_ARMED          {:<8} (0x{:02X}) UP raced RESTORE_DOWN (+{}ms, os_vk={})",
+                                KeyCode::from_vk(vk).display(),
+                                vk,
+                                delta,
+                                if is_async_down(vk) { 1 } else { 0 }
+                            ));
+                        }
+                    }
                 }
                 dlog(|| format!(
                     "PHYS_HOOK {:<8} (0x{:02X}) {} {} hw_t={} flags=0x{:02X} os_vk={} | PHYS={} | {}",
@@ -3655,6 +3714,7 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
             // spawning/destroying OS threads on every 1ms cycle.
             thread::spawn(move || {
                 let macro_t0 = Instant::now();
+                let macro_start_mono = engine_mono_ms();
                 dlog(|| format!(
                     "MACRO_START id={} mode={:?} steps={}",
                     rule_id, trigger_mode, steps.len()
@@ -3716,7 +3776,7 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
                     aborted,
                     macro_t0.elapsed().as_secs_f64() * 1000.0
                 ));
-                reconcile_keys_after_macro(&steps, &bindings, use_scancode, &st, aborted);
+                reconcile_keys_after_macro(&steps, &bindings, use_scancode, &st, aborted, macro_start_mono);
                 if let Ok(mut set) = rr.lock() {
                     set.remove(&rule_id);
                 }
@@ -3839,6 +3899,7 @@ fn reconcile_keys_after_macro(
     use_scancode: bool,
     state_arc: &Arc<Mutex<EngineState>>,
     aborted: bool,
+    macro_start_mono: u64,
 ) {
     let mut final_macro_state: HashMap<KeyCode, bool> = HashMap::new();
     let mut needs_break_gap = false;
@@ -3944,6 +4005,7 @@ fn reconcile_keys_after_macro(
         });
         let mut batch: Vec<INPUT> = Vec::with_capacity(final_macro_state.len());
         let mut batch_desc: Vec<String> = Vec::new();
+        let mut restored_keys: Vec<KeyCode> = Vec::new();
         for (key, left_down) in final_macro_state {
             if BYPASS_ALT_TAB_SWITCH.load(Ordering::Relaxed)
                 && matches!(key, KeyCode::Alt | KeyCode::LAlt | KeyCode::RAlt | KeyCode::Tab)
@@ -3954,6 +4016,13 @@ fn reconcile_keys_after_macro(
                 || (matches!(key, KeyCode::Alt | KeyCode::LAlt | KeyCode::RAlt)
                     && is_async_down(key.to_vk()));
             if phys_held && !left_down && !aborted {
+                // Only restore keys that this macro run ACTUALLY sent UP (skip untouched keys so
+                // a brand-new physical press right after MACRO_END never gets a duplicate RESTORE_DOWN).
+                let vk_idx = (key.to_vk() as usize) & 0xFF;
+                let was_sent_up = LAST_MACRO_UP_MS[vk_idx].load(Ordering::Acquire) >= macro_start_mono;
+                if !was_sent_up {
+                    continue;
+                }
                 if key == KeyCode::Tab && GUARD_ALT_TAB_LOCK.load(Ordering::Relaxed) {
                     need_safe_tab = true;
                 } else {
@@ -3962,6 +4031,7 @@ fn reconcile_keys_after_macro(
                     if DEBUG_LOG_ENABLED.load(Ordering::Relaxed) {
                         batch_desc.push(format!("RESTORE_DOWN:{}", key.display()));
                     }
+                    restored_keys.push(key);
                     batch.push(make_kbd_input(vk, true, use_scancode, key.is_extended(), INJECTED_RESTORE_MAGIC));
                 }
             } else if !phys_held && (left_down || aborted) {
@@ -3974,6 +4044,7 @@ fn reconcile_keys_after_macro(
             }
         }
         if !batch.is_empty() {
+            LAST_RESTORE_USE_SCANCODE.store(use_scancode, Ordering::Relaxed);
             dlog(|| format!("RECONCILE_SEND [{}]", batch_desc.join(", ")));
             unsafe {
                 SendInput(
@@ -3982,10 +4053,157 @@ fn reconcile_keys_after_macro(
                     std::mem::size_of::<INPUT>() as i32,
                 );
             }
+            // Immediate post-SendInput audit: if the user physically released a restored key
+            // WHILE a downstream game hook stalled CallNextHookEx, Windows can invert the order
+            // (PHYS UP commits first, RESTORE_DOWN commits second -> stuck OS=1). Catch and heal
+            // immediately here, or arm yumekey-healer if RESTORE_DOWN hasn't committed yet.
+            if !restored_keys.is_empty() {
+                let now = engine_mono_ms();
+                let mut heal_batch: Vec<INPUT> = Vec::new();
+                let mut heal_desc: Vec<String> = Vec::new();
+                let mut need_wake = false;
+                if let Ok(s) = state_arc.lock() {
+                    let hook_alive = KB_HOOK_EVENTS.load(Ordering::Relaxed) > 0;
+                    let live_phys = if hook_alive { &s.physical_down } else { &s.polled_down };
+                    for &key in &restored_keys {
+                        let vk = key.to_vk();
+                        let still_phys = live_phys.iter().any(|&pvk| key.matches_vk(pvk));
+                        if !still_phys {
+                            let vk_idx = (vk as usize) & 0xFF;
+                            if is_async_down(vk) {
+                                heal_batch.push(make_kbd_input(
+                                    vk as u16,
+                                    false,
+                                    use_scancode,
+                                    key.is_extended(),
+                                    INJECTED_MAGIC,
+                                ));
+                                if DEBUG_LOG_ENABLED.load(Ordering::Relaxed) {
+                                    heal_desc.push(key.display().to_string());
+                                }
+                                HEAL_UP_DEADLINE_MS[vk_idx].store(0, Ordering::Release);
+                            } else {
+                                HEAL_UP_DEADLINE_MS[vk_idx].store(now + 80, Ordering::Release);
+                                need_wake = true;
+                            }
+                        }
+                    }
+                }
+                if !heal_batch.is_empty() {
+                    dlog(|| format!(
+                        "RECONCILE_HEAL_UP   [{}] (phys=0 os=1 right after SendInput!) | {}",
+                        heal_desc.join(", "),
+                        fmt_os_arrow_state()
+                    ));
+                    unsafe {
+                        SendInput(
+                            heal_batch.len() as u32,
+                            heal_batch.as_ptr(),
+                            std::mem::size_of::<INPUT>() as i32,
+                        );
+                    }
+                }
+                if need_wake {
+                    wake_heal_loop();
+                }
+            }
         }
     }
     if need_safe_tab {
         send_safe_tab_down(use_scancode);
+    }
+}
+
+/// Zero-overhead background healer: sleeps indefinitely on `HEAL_WAKE` until `keyboard_proc`
+/// or `reconcile_keys_after_macro` arms a key whose physical `UP` raced an in-flight
+/// `INJ_RESTORE_PASS` `DOWN`. Polls every 2ms for at most 80ms; the instant Windows flips
+/// `is_async_down(vk)` to `true` while the key is NOT physically held, it fires a single
+/// compensating `KEYUP` and disarms.
+fn run_heal_stuck_keys_loop(state_arc: Arc<Mutex<EngineState>>) {
+    loop {
+        let pair = HEAL_WAKE.get_or_init(|| (Mutex::new(false), Condvar::new()));
+        if let Ok(mut woken) = pair.0.lock() {
+            while !*woken {
+                woken = match pair.1.wait(woken) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+            *woken = false;
+        }
+
+        loop {
+            let now = engine_mono_ms();
+            let mut any_armed = false;
+            let mut to_heal: Vec<u32> = Vec::new();
+
+            for vk in 1u32..256u32 {
+                let idx = vk as usize;
+                let deadline = HEAL_UP_DEADLINE_MS[idx].load(Ordering::Acquire);
+                if deadline == 0 {
+                    continue;
+                }
+                if now > deadline {
+                    HEAL_UP_DEADLINE_MS[idx].store(0, Ordering::Release);
+                    continue;
+                }
+                any_armed = true;
+                if is_async_down(vk) {
+                    to_heal.push(vk);
+                }
+            }
+
+            if !to_heal.is_empty() {
+                let _guard = SEND_INPUT_LOCK.lock().ok();
+                let use_scancode = LAST_RESTORE_USE_SCANCODE.load(Ordering::Relaxed);
+                let mut batch: Vec<INPUT> = Vec::new();
+                let mut healed_desc: Vec<String> = Vec::new();
+                if let Ok(s) = state_arc.lock() {
+                    let hook_alive = KB_HOOK_EVENTS.load(Ordering::Relaxed) > 0;
+                    let live_phys = if hook_alive { &s.physical_down } else { &s.polled_down };
+                    for &vk in &to_heal {
+                        let key = KeyCode::from_vk(vk);
+                        let still_phys = live_phys.iter().any(|&pvk| key.matches_vk(pvk));
+                        if still_phys {
+                            HEAL_UP_DEADLINE_MS[vk as usize].store(0, Ordering::Release);
+                            continue;
+                        }
+                        if is_async_down(vk) {
+                            batch.push(make_kbd_input(
+                                vk as u16,
+                                false,
+                                use_scancode,
+                                key.is_extended(),
+                                INJECTED_MAGIC,
+                            ));
+                            if DEBUG_LOG_ENABLED.load(Ordering::Relaxed) {
+                                healed_desc.push(format!("{}(0x{:02X})", key.display(), vk));
+                            }
+                            HEAL_UP_DEADLINE_MS[vk as usize].store(0, Ordering::Release);
+                        }
+                    }
+                }
+                if !batch.is_empty() {
+                    dlog(|| format!(
+                        "HEAL_STUCK_UP       [{}] (phys=0 os=1 after restore!) | {}",
+                        healed_desc.join(", "),
+                        fmt_os_arrow_state()
+                    ));
+                    unsafe {
+                        SendInput(
+                            batch.len() as u32,
+                            batch.as_ptr(),
+                            std::mem::size_of::<INPUT>() as i32,
+                        );
+                    }
+                }
+            }
+
+            if !any_armed {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
     }
 }
 
@@ -4608,6 +4826,9 @@ fn send_key(key: KeyCode, down: bool, use_scancode: bool) {
         key.is_extended(),
         use_scancode
     ));
+    if !down {
+        LAST_MACRO_UP_MS[(key.to_vk() as usize) & 0xFF].store(engine_mono_ms(), Ordering::Release);
+    }
     unsafe {
         let vk = key.to_vk() as u16;
         let input = make_kbd_input(vk, down, use_scancode, key.is_extended(), INJECTED_MAGIC);
