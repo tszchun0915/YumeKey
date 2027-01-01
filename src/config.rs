@@ -720,10 +720,10 @@ fn default_one() -> u32 {
 impl Default for GameGuardConfig {
     fn default() -> Self {
         Self {
-            win_key: GuardMode::Default,
+            win_key: GuardMode::Block,
             allow_win_combos: true,
-            alt_tab: GuardMode::Default,
-            alt_esc: GuardMode::Default,
+            alt_tab: GuardMode::Block,
+            alt_esc: GuardMode::Allow,
             allow_alt_f4: true,
             allow_ctrl_shift_esc: true,
             use_scancode: true,

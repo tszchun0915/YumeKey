@@ -3632,7 +3632,7 @@ fn reconcile_keys_after_macro(
                         final_macro_state.insert(k, matches!(press_mode, PressMode::Down));
                     }
                 }
-                needs_break_gap = matches!(press_mode, PressMode::Up) && *release_ms < 16;
+                needs_break_gap = matches!(press_mode, PressMode::Up) && *release_ms == 0;
             }
             MacroAction::KeyTap {
                 combo,
@@ -3644,7 +3644,7 @@ fn reconcile_keys_after_macro(
                 if !k.is_mouse() {
                     final_macro_state.insert(k, matches!(press_mode, PressMode::Down));
                 }
-                needs_break_gap = matches!(press_mode, PressMode::Up) && *release_ms < 16;
+                needs_break_gap = matches!(press_mode, PressMode::Up) && *release_ms == 0;
             }
             MacroAction::KeyDown { combo } => {
                 if !combo.key.is_mouse() {
@@ -3659,7 +3659,7 @@ fn reconcile_keys_after_macro(
                 needs_break_gap = true;
             }
             MacroAction::Delay { ms, .. } => {
-                if *ms >= 16 {
+                if *ms > 0 {
                     needs_break_gap = false;
                 }
             }
@@ -3670,6 +3670,12 @@ fn reconcile_keys_after_macro(
     }
     if final_macro_state.is_empty() {
         return;
+    }
+
+    // If the macro ended with a 0ms release (e.g. Break Dash `煞跳`), give a crisp 6ms release window
+    // so the game registers the break, then take a FRESH physical snapshot right before restoring!
+    if needs_break_gap && !aborted {
+        thread::sleep(Duration::from_millis(6));
     }
 
     let phys_snapshot: HashSet<u32> = if let Ok(s) = state_arc.lock() {
@@ -3683,7 +3689,7 @@ fn reconcile_keys_after_macro(
         return;
     };
 
-    let mut slept_break_gap = false;
+    let mut batch: Vec<INPUT> = Vec::with_capacity(final_macro_state.len());
     for (key, left_down) in final_macro_state {
         if BYPASS_ALT_TAB_SWITCH.load(Ordering::Relaxed)
             && matches!(key, KeyCode::Alt | KeyCode::LAlt | KeyCode::RAlt | KeyCode::Tab)
@@ -3694,16 +3700,27 @@ fn reconcile_keys_after_macro(
             || (matches!(key, KeyCode::Alt | KeyCode::LAlt | KeyCode::RAlt)
                 && is_async_down(key.to_vk()));
         if phys_held && !left_down && !aborted {
-            // If macro just released this key with <16ms wait (e.g. Break Dash `煞跳`),
-            // guarantee a 1-frame (16ms) release window before seamlessly handing control back!
-            if needs_break_gap && !slept_break_gap {
-                thread::sleep(Duration::from_millis(16));
-                slept_break_gap = true;
+            if key == KeyCode::Tab && GUARD_ALT_TAB_LOCK.load(Ordering::Relaxed) {
+                send_safe_tab_down(use_scancode);
+            } else {
+                // Restore all physically held keys (e.g. 前 + 左/右) together in one atomic SendInput batch!
+                let vk = key.to_vk() as u16;
+                batch.push(make_kbd_input(vk, true, use_scancode, key.is_extended(), INJECTED_MAGIC));
             }
-            send_key(key, true, use_scancode);
         } else if !phys_held && (left_down || aborted) {
             // User is NOT holding this key -> make sure it is cleanly released (especially if aborted mid-combo)!
-            send_key(key, false, use_scancode);
+            let vk = key.to_vk() as u16;
+            batch.push(make_kbd_input(vk, false, use_scancode, key.is_extended(), INJECTED_MAGIC));
+        }
+    }
+    if !batch.is_empty() {
+        let _guard = SEND_INPUT_LOCK.lock().ok();
+        unsafe {
+            SendInput(
+                batch.len() as u32,
+                batch.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
         }
     }
 }
