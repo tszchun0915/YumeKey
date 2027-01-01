@@ -645,6 +645,15 @@ impl YumeKeyApp {
                     {
                         config::save_settings(&self.settings);
                     }
+                    if ui
+                        .checkbox(&mut self.settings.show_guard_tab, t.set_show_guard_tab)
+                        .changed()
+                    {
+                        if !self.settings.show_guard_tab && self.tab == super::SurfaceTab::Guard {
+                            self.tab = super::SurfaceTab::Macro;
+                        }
+                        config::save_settings(&self.settings);
+                    }
                 });
             }
 
