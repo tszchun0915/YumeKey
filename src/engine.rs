@@ -424,6 +424,7 @@ static INJ_RALT_DOWN: AtomicBool = AtomicBool::new(false);
 static TYPING_GUARD_ENABLED: AtomicBool = AtomicBool::new(true);
 static INJECTED_SWITCH_LALT: AtomicBool = AtomicBool::new(false);
 static BYPASS_ALT_TAB_SWITCH: AtomicBool = AtomicBool::new(false);
+static BYPASS_ALT_TAB_SINCE_MS: AtomicU64 = AtomicU64::new(0);
 static SEND_INPUT_LOCK: Mutex<()> = Mutex::new(());
 static KB_HOOK_EVENTS: AtomicU64 = AtomicU64::new(0);
 static HOOK_NEEDS_REINSTALL: AtomicBool = AtomicBool::new(false);
@@ -3067,11 +3068,24 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                             swallow_event = true;
                         }
                         // Tab UP passes through natively so physical Tab DOWN/UP are cleanly paired!
-                    } else if !alt_tab_locked && vk == VK_TAB as u32 && phys_alt {
+                    } else if !alt_tab_locked
+                        && vk == VK_TAB as u32
+                        && (phys_alt || alt_flag || BYPASS_ALT_TAB_SWITCH.load(Ordering::Relaxed))
+                    {
                         // When Lock Alt+Tab is OFF, pressing Alt+Tab immediately bypasses all macros
                         // until physical Alt is released, so Alt(0~1ms) macros never drop Alt during switching!
                         s.bypass_until_mod_up = true;
-                        BYPASS_ALT_TAB_SWITCH.store(true, Ordering::SeqCst);
+                        if !BYPASS_ALT_TAB_SWITCH.swap(true, Ordering::SeqCst) {
+                            BYPASS_ALT_TAB_SINCE_MS.store(engine_mono_ms(), Ordering::Release);
+                            dlog(|| format!(
+                                "ALT_TAB_BYPASS ON  (phys_alt={} alt_flag={}) | {}",
+                                phys_alt,
+                                alt_flag,
+                                fmt_os_arrow_state()
+                            ));
+                        } else {
+                            BYPASS_ALT_TAB_SINCE_MS.store(engine_mono_ms(), Ordering::Release);
+                        }
                         if is_down {
                             reinject_alt_tab_switch = true;
                         } else {
@@ -3092,6 +3106,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     {
                         if g.allow_alt_f4 {
                             s.bypass_until_mod_up = true;
+                            BYPASS_ALT_TAB_SINCE_MS.store(engine_mono_ms(), Ordering::Release);
                             BYPASS_ALT_TAB_SWITCH.store(true, Ordering::SeqCst);
                             if is_down {
                                 reinject_alt_f4 = true;
@@ -3195,52 +3210,72 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         }
 
         if release_switch_lalt {
-            let _guard = SEND_INPUT_LOCK.lock().ok();
-            let up = make_kbd_input(VK_LMENU, false, true, false, INJECTED_SAFE_TAB_MAGIC);
-            SendInput(1, &up, std::mem::size_of::<INPUT>() as i32);
+            std::thread::spawn(|| {
+                let _guard = SEND_INPUT_LOCK.lock().ok();
+                let up = make_kbd_input(VK_LMENU, false, true, false, INJECTED_SAFE_TAB_MAGIC);
+                unsafe {
+                    SendInput(1, &up, std::mem::size_of::<INPUT>() as i32);
+                }
+            });
         }
 
         if reinject_alt_tab_switch {
-            // Wait for any in-flight macro SendInput to finish; because BYPASS_ALT_TAB_SWITCH is now
-            // true (checked inside SEND_INPUT_LOCK), no macro can lift Alt after this barrier!
-            let _guard = SEND_INPUT_LOCK.lock().ok();
+            // Fast check WITHOUT locking SEND_INPUT_LOCK or calling SendInput inside WH_KEYBOARD_LL:
+            // calling SendInput([LAlt DOWN, Tab DOWN]) synchronously inside a low-level hook triggers
+            // Windows's ~300ms LowLevelHooksTimeout re-entrancy stall during Alt+Tab Task Switcher activation!
             let alt_still_down =
                 alt_flag && (is_async_down(VK_LMENU as u32) || is_async_down(VK_RMENU as u32));
             if !alt_still_down {
                 INJECTED_SWITCH_LALT.store(true, Ordering::Relaxed);
-                let batch = [
-                    make_kbd_input(VK_LMENU, true, true, false, INJECTED_SAFE_TAB_MAGIC),
-                    make_kbd_input(VK_TAB, true, true, false, INJECTED_SAFE_TAB_MAGIC),
-                ];
-                SendInput(
-                    batch.len() as u32,
-                    batch.as_ptr(),
-                    std::mem::size_of::<INPUT>() as i32,
-                );
+                BYPASS_ALT_TAB_SINCE_MS.store(engine_mono_ms(), Ordering::Release);
+                dlog(|| format!("ALT_TAB_REINJECT async [LAlt DOWN + Tab DOWN] | {}", fmt_os_arrow_state()));
+                std::thread::spawn(|| {
+                    let _guard = SEND_INPUT_LOCK.lock().ok();
+                    if !BYPASS_ALT_TAB_SWITCH.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let batch = [
+                        make_kbd_input(VK_LMENU, true, true, false, INJECTED_SAFE_TAB_MAGIC),
+                        make_kbd_input(VK_TAB, true, true, false, INJECTED_SAFE_TAB_MAGIC),
+                    ];
+                    unsafe {
+                        SendInput(
+                            batch.len() as u32,
+                            batch.as_ptr(),
+                            std::mem::size_of::<INPUT>() as i32,
+                        );
+                    }
+                });
                 return 1;
             }
-            drop(_guard);
             return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
         }
 
         if reinject_alt_f4 {
-            let _guard = SEND_INPUT_LOCK.lock().ok();
             let alt_still_down =
                 alt_flag && (is_async_down(VK_LMENU as u32) || is_async_down(VK_RMENU as u32));
             if !alt_still_down {
                 INJECTED_SWITCH_LALT.store(true, Ordering::Relaxed);
-                let batch = [
-                    make_kbd_input(VK_LMENU, true, true, false, INJECTED_SAFE_TAB_MAGIC),
-                    make_kbd_input(VK_F4, true, true, false, INJECTED_SAFE_TAB_MAGIC),
-                ];
-                SendInput(
-                    batch.len() as u32,
-                    batch.as_ptr(),
-                    std::mem::size_of::<INPUT>() as i32,
-                );
+                BYPASS_ALT_TAB_SINCE_MS.store(engine_mono_ms(), Ordering::Release);
+                std::thread::spawn(|| {
+                    let _guard = SEND_INPUT_LOCK.lock().ok();
+                    if !BYPASS_ALT_TAB_SWITCH.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let batch = [
+                        make_kbd_input(VK_LMENU, true, true, false, INJECTED_SAFE_TAB_MAGIC),
+                        make_kbd_input(VK_F4, true, true, false, INJECTED_SAFE_TAB_MAGIC),
+                    ];
+                    unsafe {
+                        SendInput(
+                            batch.len() as u32,
+                            batch.as_ptr(),
+                            std::mem::size_of::<INPUT>() as i32,
+                        );
+                    }
+                });
                 return 1;
             }
-            drop(_guard);
             return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
         }
 
@@ -3455,6 +3490,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 /// Keeping this off `run_macro_loop` guarantees zero Win32 query stalls during macro execution!
 fn run_window_watcher_loop(state_arc: Arc<Mutex<EngineState>>) {
     let mut prev_matched = true;
+    let mut bypass_alt_up_streak: u8 = 0;
     loop {
         let (proc_name, title) = get_foreground_info();
         let caret_now = if TYPING_GUARD_ENABLED.load(Ordering::Relaxed) {
@@ -3536,29 +3572,47 @@ fn run_window_watcher_loop(state_arc: Arc<Mutex<EngineState>>) {
             // Safety net: ONLY when BYPASS_ALT_TAB_SWITCH is active (macros paused, so no 1ms Alt
             // macro is sending synthetic Alt UP), check if Windows reports Alt is no longer down
             // (e.g. LAlt UP missed during fullscreen/UAC transition) and clear bypass cleanly.
+            // Require >= 400ms since bypass activation AND 3 consecutive 100ms polls (~300ms) so
+            // transient OS(LAlt=0) glitches during async reinject or Tab UP NEVER prematurely wipe
+            // physical LAlt or wake up Tab/Alt macros mid-Alt+Tab!
             if BYPASS_ALT_TAB_SWITCH.load(Ordering::Acquire) {
+                let since_ms = BYPASS_ALT_TAB_SINCE_MS.load(Ordering::Acquire);
+                let elapsed_ms = engine_mono_ms().saturating_sub(since_ms);
                 let alt_async_now =
                     is_async_down(VK_LMENU as u32) || is_async_down(VK_RMENU as u32);
-                if !alt_async_now {
-                    s.physical_down.remove(&(VK_LMENU as u32));
-                    s.physical_down.remove(&(VK_RMENU as u32));
-                    s.physical_down.remove(&(VK_MENU as u32));
-                    PHYS_LALT_DOWN.store(false, Ordering::Relaxed);
-                    PHYS_RALT_DOWN.store(false, Ordering::Relaxed);
-                    BYPASS_ALT_TAB_SWITCH.store(false, Ordering::SeqCst);
-                    s.bypass_until_mod_up = false;
-                    if INJECTED_SWITCH_LALT.swap(false, Ordering::Relaxed) {
+                if elapsed_ms < 400 {
+                    bypass_alt_up_streak = 0;
+                } else if !alt_async_now {
+                    bypass_alt_up_streak = bypass_alt_up_streak.saturating_add(1);
+                    if bypass_alt_up_streak >= 3 {
+                        bypass_alt_up_streak = 0;
+                        dlog(|| "ALT_TAB_BYPASS OFF (safety net: 3x !alt_async_now)".into());
+                        s.physical_down.remove(&(VK_LMENU as u32));
+                        s.physical_down.remove(&(VK_RMENU as u32));
+                        s.physical_down.remove(&(VK_MENU as u32));
+                        PHYS_LALT_DOWN.store(false, Ordering::Relaxed);
+                        PHYS_RALT_DOWN.store(false, Ordering::Relaxed);
+                        BYPASS_ALT_TAB_SWITCH.store(false, Ordering::SeqCst);
+                        s.bypass_until_mod_up = false;
+                        if INJECTED_SWITCH_LALT.swap(false, Ordering::Relaxed) {
+                            need_release_switch_lalt = true;
+                        }
+                    }
+                } else {
+                    bypass_alt_up_streak = 0;
+                    if INJECTED_SWITCH_LALT.load(Ordering::Relaxed)
+                        && !PHYS_LALT_DOWN.load(Ordering::Relaxed)
+                        && !PHYS_RALT_DOWN.load(Ordering::Relaxed)
+                    {
+                        dlog(|| "ALT_TAB_BYPASS OFF (physical Alt released)".into());
+                        INJECTED_SWITCH_LALT.store(false, Ordering::Relaxed);
+                        BYPASS_ALT_TAB_SWITCH.store(false, Ordering::SeqCst);
+                        s.bypass_until_mod_up = false;
                         need_release_switch_lalt = true;
                     }
-                } else if INJECTED_SWITCH_LALT.load(Ordering::Relaxed)
-                    && !PHYS_LALT_DOWN.load(Ordering::Relaxed)
-                    && !PHYS_RALT_DOWN.load(Ordering::Relaxed)
-                {
-                    INJECTED_SWITCH_LALT.store(false, Ordering::Relaxed);
-                    BYPASS_ALT_TAB_SWITCH.store(false, Ordering::SeqCst);
-                    s.bypass_until_mod_up = false;
-                    need_release_switch_lalt = true;
                 }
+            } else {
+                bypass_alt_up_streak = 0;
             }
 
             GUARD_ALT_TAB_LOCK.store(s.is_alt_tab_lock_active(), Ordering::Relaxed);
@@ -4012,9 +4066,7 @@ fn reconcile_keys_after_macro(
             {
                 continue;
             }
-            let phys_held = phys_snapshot.iter().any(|&pvk| key.matches_vk(pvk))
-                || (matches!(key, KeyCode::Alt | KeyCode::LAlt | KeyCode::RAlt)
-                    && is_async_down(key.to_vk()));
+            let phys_held = phys_snapshot.iter().any(|&pvk| key.matches_vk(pvk));
             if phys_held && !left_down && !aborted {
                 // Only restore keys that this macro run ACTUALLY sent UP (skip untouched keys so
                 // a brand-new physical press right after MACRO_END never gets a duplicate RESTORE_DOWN).
