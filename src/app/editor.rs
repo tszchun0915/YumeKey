@@ -101,6 +101,7 @@ impl YumeKeyApp {
                                     self.selected_rule_idx = ins;
                                     self.sel_rule_items.select_only(ins);
                                     self.focused_list = Some(ListTarget::RuleList);
+                                        self.nav_zone = super::NavZone::Content;
                                     self.inspected_step_idx = None;
                                     self.sel_steps.clear();
                                     self.preview_playing = false;
@@ -1074,6 +1075,7 @@ impl YumeKeyApp {
                             self.sel_steps.select_only(ins);
                             self.inspected_step_idx = Some(ins);
                             self.focused_list = Some(ListTarget::Steps);
+                                                                self.nav_zone = super::NavZone::Content;
                             self.trigger_item_highlight(ListTarget::Steps, ins);
                             changed = true;
                         }
@@ -1081,6 +1083,7 @@ impl YumeKeyApp {
                             self.sel_steps.select_only(si);
                             self.inspected_step_idx = Some(si);
                             self.focused_list = Some(ListTarget::Steps);
+                                                                self.nav_zone = super::NavZone::Content;
                             self.trigger_item_highlight(ListTarget::Steps, si);
                         }
 
@@ -1257,6 +1260,13 @@ impl YumeKeyApp {
                                                             child_hit = true;
                                                         }
 
+                                                        if ui.checkbox(&mut r.steps[sidx].enabled, "").clicked() {
+                                                            changed = true;
+                                                            child_hit = true;
+                                                        }
+                                                        if !r.steps[sidx].enabled {
+                                                            ui.multiply_opacity(0.45);
+                                                        }
                                                         ui.label(
                                                             RichText::new(format!("{:02}", sidx + 1))
                                                                 .size(11.0)
