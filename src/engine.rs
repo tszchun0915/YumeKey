@@ -2634,7 +2634,8 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 
                 let ctrl = has_ctrl(&s.physical_down);
                 let shift = has_shift(&s.physical_down);
-                let alt = any_alt_down_now(alt_flag) || has_alt(&s.physical_down);
+                let phys_alt = has_alt(&s.physical_down);
+                let alt = any_alt_down_now(alt_flag) || phys_alt;
 
                 // Fixed Emergency Panic Hotkeys (ALWAYS active, even if locked/typing/looping!):
                 // Ctrl + Alt + Shift + Q -> Force-quit YumeKey immediately
@@ -2699,7 +2700,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                         // so Windows NEVER sees Alt+Tab yet DirectInput games receive real Tab & Alt!
                         if is_down {
                             if !was_down {
-                                let _ = handle_key_press_edge(&mut s, vk, ctrl, shift, alt);
+                                let _ = handle_key_press_edge(&mut s, vk, ctrl, shift, phys_alt);
                                 let tab_has_macro = s.master_enabled
                                     && !s.paused
                                     && !s.macros_paused_by_typing()
@@ -2718,7 +2719,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                             swallow_event = true;
                         }
                         // Tab UP passes through natively so physical Tab DOWN/UP are cleanly paired!
-                    } else if !alt_tab_locked && vk == VK_TAB as u32 && alt {
+                    } else if !alt_tab_locked && vk == VK_TAB as u32 && phys_alt {
                         // When Lock Alt+Tab is OFF, pressing Alt+Tab immediately bypasses all macros
                         // until physical Alt is released, so Alt(0~1ms) macros never drop Alt during switching!
                         s.bypass_until_mod_up = true;
@@ -2774,7 +2775,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                                     .any(|r| r.enabled && r.trigger.key.matches_vk(vk))));
 
                     if is_down && !was_down {
-                        if handle_key_press_edge(&mut s, vk, ctrl, shift, alt) || swallow_special {
+                        if handle_key_press_edge(&mut s, vk, ctrl, shift, phys_alt) || swallow_special {
                             return 1;
                         }
                     } else if is_up && s.recording {
