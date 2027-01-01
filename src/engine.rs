@@ -332,6 +332,7 @@ impl MacroEngine {
             s.typing_override_profile = None;
             s.toggle_active.clear();
             s.once_queue.clear();
+            GUARD_ALT_TAB_LOCK.store(s.is_alt_tab_lock_active(), Ordering::Relaxed);
         }
     }
 
@@ -2490,7 +2491,7 @@ fn run_key_poller_loop(state_arc: Arc<Mutex<EngineState>>) {
                 let has_kb_press = pressed.iter().any(|&vk| vk > 0x06);
                 if has_kb_press
                     && s.last_kb_hook_at
-                        .map(|t| t.elapsed() > Duration::from_secs(3))
+                        .map(|t| t.elapsed() > Duration::from_secs(1))
                         .unwrap_or(true)
                 {
                     HOOK_NEEDS_REINSTALL.store(true, Ordering::Relaxed);
@@ -2524,8 +2525,8 @@ unsafe fn run_hook_loop() {
     let mut ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), std::ptr::null_mut(), 0);
     KB_HOOK_OK.store(!kb_hook.is_null(), Ordering::Relaxed);
 
-    // Periodic 2s watchdog timer so dropped hooks can be cleanly reinstalled without restarting YumeKey
-    let timer_id = SetTimer(std::ptr::null_mut(), 0, 2000, None);
+    // Periodic 500ms watchdog timer so dropped hooks recover almost instantly after fullscreen Alt+Tab
+    let timer_id = SetTimer(std::ptr::null_mut(), 0, 500, None);
 
     let mut msg: MSG = std::mem::zeroed();
     while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -2654,15 +2655,15 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     }
                 }
 
-                // Release bypass_until_mod_up immediately when physical Alt & Ctrl are released,
-                // and guarantee any injected switch LAlt is released so Alt NEVER gets stuck!
+                // Release BYPASS_ALT_TAB_SWITCH & bypass_until_mod_up immediately when physical Alt is up,
+                // and guarantee any injected switch LAlt is released so Alt & macros NEVER get stuck!
                 if is_up && !has_alt(&s.physical_down) {
                     if INJECTED_SWITCH_LALT.swap(false, Ordering::Relaxed) {
                         release_switch_lalt = true;
                     }
+                    BYPASS_ALT_TAB_SWITCH.store(false, Ordering::SeqCst);
                     if s.bypass_until_mod_up && !ctrl {
                         s.bypass_until_mod_up = false;
-                        BYPASS_ALT_TAB_SWITCH.store(false, Ordering::Relaxed);
                     }
                 }
 
@@ -3005,6 +3006,7 @@ fn run_window_watcher_loop(state_arc: Arc<Mutex<EngineState>>) {
             false
         };
 
+        let mut need_release_switch_lalt = false;
         if let Ok(mut s) = state_arc.lock() {
             TYPING_GUARD_ENABLED.store(s.profile.typing_guard_enabled, Ordering::Relaxed);
             s.active_window_proc = proc_name;
@@ -3073,10 +3075,35 @@ fn run_window_watcher_loop(state_arc: Arc<Mutex<EngineState>>) {
                 prev_matched = matched;
             }
             s.target_matched = matched;
-            GUARD_ALT_TAB_LOCK.store(
-                s.is_guard_active() && s.profile.game_guard.alt_tab == GuardMode::Block,
-                Ordering::Relaxed,
-            );
+
+            // Safety net: if Alt is no longer physically held (e.g. LAlt UP was missed during
+            // fullscreen game Alt+Tab), unconditionally clear BYPASS_ALT_TAB_SWITCH and release
+            // any lingering INJECTED_SWITCH_LALT so macros and Alt+Tab lock NEVER stay stuck!
+            let alt_async_now =
+                is_async_down(VK_LMENU as u32) || is_async_down(VK_RMENU as u32);
+            if !alt_async_now {
+                s.physical_down.remove(&(VK_LMENU as u32));
+                s.physical_down.remove(&(VK_RMENU as u32));
+                s.physical_down.remove(&(VK_MENU as u32));
+                PHYS_LALT_DOWN.store(false, Ordering::Relaxed);
+                PHYS_RALT_DOWN.store(false, Ordering::Relaxed);
+                if BYPASS_ALT_TAB_SWITCH.swap(false, Ordering::SeqCst) {
+                    s.bypass_until_mod_up = false;
+                }
+                if INJECTED_SWITCH_LALT.swap(false, Ordering::Relaxed) {
+                    need_release_switch_lalt = true;
+                }
+            } else if INJECTED_SWITCH_LALT.load(Ordering::Relaxed)
+                && !PHYS_LALT_DOWN.load(Ordering::Relaxed)
+                && !PHYS_RALT_DOWN.load(Ordering::Relaxed)
+            {
+                INJECTED_SWITCH_LALT.store(false, Ordering::Relaxed);
+                BYPASS_ALT_TAB_SWITCH.store(false, Ordering::SeqCst);
+                s.bypass_until_mod_up = false;
+                need_release_switch_lalt = true;
+            }
+
+            GUARD_ALT_TAB_LOCK.store(s.is_alt_tab_lock_active(), Ordering::Relaxed);
 
             // Anti-infinite-loop single-level Typing Profile Overlay management:
             // Only loads when typing starts on a matched target; ALWAYS clears when typing ends or focus leaves!
@@ -3107,6 +3134,14 @@ fn run_window_watcher_loop(state_arc: Arc<Mutex<EngineState>>) {
                 s.typing_override_profile = None;
                 s.toggle_active.clear();
                 s.once_queue.clear();
+            }
+        }
+
+        if need_release_switch_lalt {
+            let _guard = SEND_INPUT_LOCK.lock().ok();
+            unsafe {
+                let up = make_kbd_input(VK_LMENU, false, true, false, INJECTED_SAFE_TAB_MAGIC);
+                SendInput(1, &up, std::mem::size_of::<INPUT>() as i32);
             }
         }
 
