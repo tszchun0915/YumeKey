@@ -2661,7 +2661,7 @@ impl eframe::App for YumeKeyApp {
                             .add(
                                 egui::Button::new(
                                     RichText::new(format!("⚙ {}", t.nav_settings))
-                                        .size(12.5)
+                                        .size(12.0)
                                         .color(pal.text_main),
                                 )
                                 .fill(pal.bg_row)
@@ -2678,7 +2678,7 @@ impl eframe::App for YumeKeyApp {
                         ui.add_space(6.0);
 
                         // Direct shortcut to Global Profile Shortcuts right above Settings (#1, #16)
-                        // Full-width button matching Settings with inline ⓘ inside the frame beside the text.
+                        // Full-width button matching Settings with centered text + inline ⓘ inside the frame.
                         let (btn_rect, btn_resp) =
                             ui.allocate_exact_size(Vec2::new(b_w, 28.0), egui::Sense::click());
                         let is_hovered =
@@ -2696,7 +2696,21 @@ impl eframe::App for YumeKeyApp {
                         ui.painter()
                             .rect(btn_rect, Rounding::same(6.0), btn_fill, btn_stroke);
 
-                        let inner_rect = btn_rect.shrink2(Vec2::new(8.0, 0.0));
+                        let text_w = ui.fonts(|f| {
+                            f.layout_no_wrap(
+                                t.btn_profile_shortcuts.to_string(),
+                                egui::FontId::proportional(12.0),
+                                pal.text_main,
+                            )
+                            .size()
+                            .x
+                        });
+                        let content_w = text_w + 5.0 + 15.0;
+                        let left_pad = ((btn_rect.width() - content_w) * 0.5).max(6.0);
+                        let inner_rect = egui::Rect::from_min_max(
+                            egui::pos2(btn_rect.left() + left_pad, btn_rect.top()),
+                            egui::pos2(btn_rect.right() - 4.0, btn_rect.bottom()),
+                        );
                         ui.allocate_new_ui(
                             egui::UiBuilder::new()
                                 .max_rect(inner_rect)
@@ -2709,6 +2723,7 @@ impl eframe::App for YumeKeyApp {
                                             .size(12.0)
                                             .color(pal.text_main),
                                     )
+                                    .truncate()
                                     .selectable(false),
                                 );
                                 self.hint_icon(ui, t.tip_profile_shortcuts);
@@ -5417,10 +5432,12 @@ impl YumeKeyApp {
                             .rounding(Rounding::same(6.0))
                             .inner_margin(egui::Margin::symmetric(6.0, 4.0))
                             .show(ui, |ui| {
-                                ui.set_min_width(386.0);
+                                let box_w = ui.available_width().max(386.0);
+                                ui.set_min_width(box_w);
                                 ui.set_min_height(22.0);
                                 if self.new_profile_extra_exes.is_empty() {
-                                    ui.with_layout(
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(box_w, 22.0),
                                         egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
                                             ui.label(
@@ -6078,10 +6095,12 @@ impl YumeKeyApp {
                             .rounding(Rounding::same(6.0))
                             .inner_margin(egui::Margin::symmetric(6.0, 4.0))
                             .show(ui, |ui| {
-                                ui.set_min_width(386.0);
+                                let box_w = ui.available_width().max(386.0);
+                                ui.set_min_width(box_w);
                                 ui.set_min_height(22.0);
                                 if selected_exes.is_empty() {
-                                    ui.with_layout(
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(box_w, 22.0),
                                         egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
                                             ui.label(

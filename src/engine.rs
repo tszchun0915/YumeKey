@@ -2348,6 +2348,7 @@ fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, 
                         s.paused = false;
                         s.reset_runtime_keys();
                     }
+                    GUARD_ALT_TAB_LOCK.store(s.is_alt_tab_lock_active(), Ordering::Relaxed);
                     s.physical_down.remove(&vk);
                     s.last_event = if s.master_enabled { "已開啟".into() } else { "已關閉".into() };
                     if s.master_enabled {
@@ -2362,6 +2363,7 @@ fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, 
                 if s.profile.enable_hotkey.matches(vk, ctrl, shift, alt) {
                     s.master_enabled = true;
                     s.paused = false;
+                    GUARD_ALT_TAB_LOCK.store(s.is_alt_tab_lock_active(), Ordering::Relaxed);
                     s.physical_down.remove(&vk);
                     s.last_event = "已開啟".into();
                     crate::osd::show("巨集已開啟", (72, 214, 152));
@@ -2370,6 +2372,7 @@ fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, 
                     s.master_enabled = false;
                     s.paused = false;
                     s.reset_runtime_keys();
+                    GUARD_ALT_TAB_LOCK.store(s.is_alt_tab_lock_active(), Ordering::Relaxed);
                     s.physical_down.remove(&vk);
                     s.last_event = "已關閉".into();
                     crate::osd::show("巨集已關閉", (235, 96, 112));
@@ -2381,6 +2384,7 @@ fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, 
 
     if s.profile.pause_hotkey_enabled && s.profile.pause_hotkey.matches(vk, ctrl, shift, alt) {
         s.paused = !s.paused;
+        GUARD_ALT_TAB_LOCK.store(s.is_alt_tab_lock_active(), Ordering::Relaxed);
         s.physical_down.remove(&vk);
         s.last_event = if s.paused { "已暫停".into() } else { "已恢復".into() };
         if s.paused {
@@ -2406,7 +2410,12 @@ fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, 
     // so macros automatically pause while typing and immediately resume after finishing typing.
 
     // Rule triggers (Toggle & Once)
-    if s.master_enabled && !s.paused && !s.macros_paused_by_typing() && s.target_matched {
+    if s.master_enabled
+        && !s.paused
+        && !s.macros_paused_by_typing()
+        && !s.bypass_until_mod_up
+        && s.target_matched
+    {
         let rules = s.active_rules_and_bindings().0.to_vec();
         for rule in rules {
             if !rule.enabled {
@@ -2778,17 +2787,19 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     let swallow_special = s.master_enabled
                         && !s.paused
                         && !s.macros_paused_by_typing()
+                        && !s.bypass_until_mod_up
                         && s.target_matched
-                        && ((vk == VK_CAPITAL as u32
-                            && s.profile
-                                .rules
-                                .iter()
-                                .any(|r| r.enabled && r.trigger.key == KeyCode::CapsLock))
-                            || (is_vk_win(vk)
-                                && s.profile
-                                    .rules
+                        && {
+                            let active_rules = s.active_rules_and_bindings().0;
+                            (vk == VK_CAPITAL as u32
+                                && active_rules
                                     .iter()
-                                    .any(|r| r.enabled && r.trigger.key.matches_vk(vk))));
+                                    .any(|r| r.enabled && r.trigger.key == KeyCode::CapsLock))
+                                || (is_vk_win(vk)
+                                    && active_rules
+                                        .iter()
+                                        .any(|r| r.enabled && r.trigger.key.matches_vk(vk)))
+                        };
 
                     if is_down && !was_down {
                         if handle_key_press_edge(&mut s, vk, ctrl, shift, phys_alt) || swallow_special {
@@ -3272,6 +3283,7 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
             // spawning/destroying OS threads on every 1ms cycle.
             thread::spawn(move || {
                 loop {
+                    let iter_start = Instant::now();
                     execute_steps(&steps, &bindings, use_scancode, &st);
                     let still_active = if matches!(trigger_mode, TriggerMode::Once) {
                         false
@@ -3312,8 +3324,9 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
                     let wait_ms = rule_interval.sample_ms();
                     if wait_ms > 0 {
                         thread::sleep(Duration::from_millis(wait_ms));
-                    } else {
-                        thread::yield_now();
+                    } else if iter_start.elapsed() < Duration::from_millis(1) {
+                        // Safety 1ms pacing floor for 0ms macros so they never spin at 100% CPU or starve hooks
+                        thread::sleep(Duration::from_millis(1));
                     }
                 }
                 reconcile_keys_after_macro(&steps, &bindings, use_scancode, &st);
@@ -3377,11 +3390,7 @@ fn run_clicker_loop(state_arc: Arc<Mutex<EngineState>>) {
                 s.clicker_count += 1;
             }
 
-            if delay_ms <= 1 {
-                thread::yield_now();
-            } else {
-                thread::sleep(Duration::from_millis(delay_ms));
-            }
+            thread::sleep(Duration::from_millis(delay_ms.max(1)));
         } else {
             thread::sleep(Duration::from_millis(12));
         }
@@ -3532,7 +3541,11 @@ fn execute_steps(
                         while start.elapsed() < Duration::from_millis(*value)
                             && should_continue_loop(state_arc)
                         {
+                            let iter_t = Instant::now();
                             execute_steps(body, bindings, use_scancode, state_arc);
+                            if iter_t.elapsed() < Duration::from_millis(1) {
+                                thread::sleep(Duration::from_millis(1));
+                            }
                         }
                     }
                 }
@@ -3571,6 +3584,8 @@ fn execute_steps(
                                     send_combo_tap(&binding.combo, *hold_ms, use_scancode);
                                     if *release_ms > 0 {
                                         thread::sleep(Duration::from_millis(*release_ms));
+                                    } else if *hold_ms == 0 {
+                                        thread::sleep(Duration::from_millis(1));
                                     }
                                 }
                             }
@@ -3635,6 +3650,8 @@ fn execute_steps(
                                     send_combo_tap(combo, *hold_ms, use_scancode);
                                     if *release_ms > 0 {
                                         thread::sleep(Duration::from_millis(*release_ms));
+                                    } else if *hold_ms == 0 {
+                                        thread::sleep(Duration::from_millis(1));
                                     }
                                 }
                             }
