@@ -294,6 +294,7 @@ pub struct YumeKeyApp {
     pub(super) scroll_to_item: Option<(ListTarget, usize)>,
     // Notes state (#5, #12)
     pub(super) note_textures: HashMap<String, egui::TextureHandle>,
+    pub(super) note_save_dirty_at: Option<Instant>,
     pub(super) note_last_cursor: Option<(usize, usize)>,
     pub(super) note_view_mode: u8,
     // Custom Theme Creator state
@@ -414,6 +415,7 @@ impl YumeKeyApp {
             settings.record_keyboard,
             settings.record_mouse_click,
             settings.record_mouse_pos,
+            settings.record_mouse_detailed,
         );
         engine::set_debug_log_enabled(settings.debug_log_enabled);
         TrayController::start();
@@ -527,6 +529,7 @@ impl YumeKeyApp {
             flash_item: None,
             scroll_to_item: None,
             note_textures: HashMap::new(),
+            note_save_dirty_at: None,
             note_last_cursor: None,
             note_view_mode: 2,
             show_custom_theme_creator: false,
@@ -2011,6 +2014,14 @@ impl eframe::App for YumeKeyApp {
         }
 
         handle_frameless_resize(ctx);
+
+        // Flush debounced note edits after 300ms of inactivity so typing long notes stays silky smooth
+        if let Some(dirty_at) = self.note_save_dirty_at {
+            if dirty_at.elapsed() >= Duration::from_millis(300) {
+                self.note_save_dirty_at = None;
+                self.sync_and_save();
+            }
+        }
 
         // Global Undo / Redo shortcuts (Ctrl+Z, Ctrl+Y / Ctrl+Shift+Z)
         if !ctx.wants_keyboard_input() && self.capture_target.is_none() {
@@ -4127,6 +4138,7 @@ impl YumeKeyApp {
                                 ui.label(
                                     RichText::new(format!("{:02}.", idx + 1)).color(pal.text_muted),
                                 );
+                                let old_bind_name = self.profile.key_bindings[idx].name.clone();
                                 let te = ui.add(
                                     egui::TextEdit::singleline(
                                         &mut self.profile.key_bindings[idx].name,
@@ -4136,7 +4148,21 @@ impl YumeKeyApp {
                                 if te.hovered() || te.has_focus() {
                                     child_hit = true;
                                 }
-                                changed |= te.changed();
+                                if te.changed() {
+                                    let new_bind_name = self.profile.key_bindings[idx].name.clone();
+                                    if !old_bind_name.is_empty() && new_bind_name != old_bind_name {
+                                        for rule in &mut self.profile.rules {
+                                            for st in &mut rule.steps {
+                                                if let MacroAction::NamedTap { ref mut action_name, .. } = st.action {
+                                                    if *action_name == old_bind_name {
+                                                        *action_name = new_bind_name.clone();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    changed = true;
+                                }
 
                                 ui.label(RichText::new("→").color(pal.text_muted));
 

@@ -108,7 +108,11 @@ pub struct EngineState {
     pub record_keyboard: bool,
     pub record_mouse_click: bool,
     pub record_mouse_pos: bool,
+    pub record_mouse_detailed: bool,
     pub record_last_time: Option<Instant>,
+    pub record_last_move_at: Option<Instant>,
+    pub record_last_move_pos: Option<(i32, i32)>,
+    pub swallowed_mouse_down: HashSet<u32>,
     pub record_started_at: Option<Instant>,
     pub record_down_keys: HashSet<u32>,
     pub record_last_edge_at: HashMap<(u32, bool), Instant>,
@@ -170,7 +174,11 @@ impl EngineState {
             record_keyboard: true,
             record_mouse_click: false,
             record_mouse_pos: false,
+            record_mouse_detailed: false,
             record_last_time: None,
+            record_last_move_at: None,
+            record_last_move_pos: None,
+            swallowed_mouse_down: HashSet::new(),
             record_started_at: None,
             record_down_keys: HashSet::new(),
             record_last_edge_at: HashMap::new(),
@@ -203,6 +211,7 @@ impl EngineState {
         self.win_down = false;
         self.win_used_as_combo = false;
         self.capture_swallow_until_up.clear();
+        self.swallowed_mouse_down.clear();
         self.capture_finished_at = None;
         self.bypass_until_mod_up = keep_alt_bypass;
         INJ_LALT_DOWN.store(false, Ordering::Relaxed);
@@ -425,6 +434,7 @@ static TYPING_GUARD_ENABLED: AtomicBool = AtomicBool::new(true);
 static INJECTED_SWITCH_LALT: AtomicBool = AtomicBool::new(false);
 static BYPASS_ALT_TAB_SWITCH: AtomicBool = AtomicBool::new(false);
 static BYPASS_ALT_TAB_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+static RECORD_MOUSE_DETAILED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SEND_INPUT_LOCK: Mutex<()> = Mutex::new(());
 static KB_HOOK_EVENTS: AtomicU64 = AtomicU64::new(0);
 static HOOK_NEEDS_REINSTALL: AtomicBool = AtomicBool::new(false);
@@ -618,16 +628,30 @@ impl MacroEngine {
         }
     }
 
-    pub fn update_record_options(&self, enabled: bool, kb: bool, ms_click: bool, ms_pos: bool) {
+    pub fn update_record_options(
+        &self,
+        enabled: bool,
+        kb: bool,
+        ms_click: bool,
+        ms_pos: bool,
+        ms_detailed: bool,
+    ) {
         if let Ok(mut s) = self.state.lock() {
             s.recorder_enabled = enabled;
             if !enabled {
                 s.recording = false;
                 s.record_last_time = None;
+                s.record_last_move_at = None;
+                s.record_last_move_pos = None;
             }
             s.record_keyboard = kb;
             s.record_mouse_click = ms_click;
             s.record_mouse_pos = ms_pos;
+            s.record_mouse_detailed = ms_detailed;
+            RECORD_MOUSE_DETAILED_ACTIVE.store(
+                s.recording && s.record_mouse_pos && s.record_mouse_detailed,
+                Ordering::Relaxed,
+            );
         }
     }
 
@@ -656,7 +680,10 @@ impl MacroEngine {
         if let Ok(mut s) = self.state.lock() {
             if s.recording {
                 s.recording = false;
+                RECORD_MOUSE_DETAILED_ACTIVE.store(false, Ordering::Relaxed);
                 s.record_last_time = None;
+                s.record_last_move_at = None;
+                s.record_last_move_pos = None;
                 s.record_started_at = None;
                 s.record_down_keys.clear();
                 crate::osd::show("停止錄影", (72, 214, 152));
@@ -670,9 +697,15 @@ impl MacroEngine {
                 s.recording = true;
                 s.record_buffer.clear();
                 s.record_last_time = None;
+                s.record_last_move_at = None;
+                s.record_last_move_pos = None;
                 s.record_started_at = Some(Instant::now());
                 s.record_down_keys.clear();
                 s.record_last_edge_at.clear();
+                RECORD_MOUSE_DETAILED_ACTIVE.store(
+                    s.record_mouse_pos && s.record_mouse_detailed,
+                    Ordering::Relaxed,
+                );
                 s.last_event = "錄製中...".into();
                 crate::osd::show("開始錄影", (235, 96, 112));
             }
@@ -1293,12 +1326,24 @@ fn send_ctrl_v_reliable() {
 /// Types arbitrary Unicode text directly using Win32 `SendInput` (`KEYEVENTF_UNICODE`),
 /// releasing held modifiers first and spacing characters slightly so zero apps drop input.
 pub fn send_unicode_text(text: &str) {
+    send_unicode_text_cancellable(text, None);
+}
+
+fn send_unicode_text_cancellable(text: &str, state_arc: Option<&Arc<Mutex<EngineState>>>) {
     if text.is_empty() {
         return;
     }
     release_active_modifiers_for_text();
     unsafe {
         for ch in text.chars() {
+            if BYPASS_ALT_TAB_SWITCH.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Some(st) = state_arc {
+                if !should_continue_loop(st) {
+                    break;
+                }
+            }
             if ch == '\r' {
                 continue;
             }
@@ -2478,7 +2523,7 @@ fn record_key_edge(s: &mut EngineState, vk: u32, is_down: bool) {
         return;
     }
     if let Some(prev) = s.record_last_edge_at.get(&(vk, is_down)) {
-        if now.duration_since(*prev) < Duration::from_millis(35) {
+        if now.duration_since(*prev) < Duration::from_millis(10) {
             return;
         }
     }
@@ -2515,7 +2560,10 @@ fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, 
     {
         if s.recording {
             s.recording = false;
+            RECORD_MOUSE_DETAILED_ACTIVE.store(false, Ordering::Relaxed);
             s.record_last_time = None;
+            s.record_last_move_at = None;
+            s.record_last_move_pos = None;
             s.record_started_at = None;
             s.record_down_keys.clear();
             crate::osd::show("停止錄影", (72, 214, 152));
@@ -2529,9 +2577,15 @@ fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, 
             s.recording = true;
             s.record_buffer.clear();
             s.record_last_time = None;
+            s.record_last_move_at = None;
+            s.record_last_move_pos = None;
             s.record_started_at = Some(Instant::now());
             s.record_down_keys.clear();
             s.record_last_edge_at.clear();
+            RECORD_MOUSE_DETAILED_ACTIVE.store(
+                s.record_mouse_pos && s.record_mouse_detailed,
+                Ordering::Relaxed,
+            );
             s.last_event = "錄製中...".into();
             crate::osd::show("開始錄影", (235, 96, 112));
         }
@@ -3324,32 +3378,125 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam != 0 {
         let wp = wparam as u32;
-        if wp == WM_MOUSEMOVE {
-            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
-        }
-
         let ms = &*(lparam as *const MSLLHOOKSTRUCT);
         if ms.dwExtraInfo == INJECTED_MAGIC {
             return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
         }
 
-        // Direct Mouse Wheel capture (Vertical Up/Down & Horizontal Left/Right!)
+        if wp == WM_MOUSEMOVE {
+            // Lock-free fast exit: zero overhead when Detailed mouse trajectory recording is OFF!
+            if RECORD_MOUSE_DETAILED_ACTIVE.load(Ordering::Relaxed) {
+                if let Some(state_arc) = GLOBAL_STATE.get() {
+                    if let Ok(mut s) = state_arc.lock() {
+                        if s.recording && s.record_mouse_pos && s.record_mouse_detailed {
+                            let now = Instant::now();
+                            let past_grace = s
+                                .record_started_at
+                                .map(|st| now.duration_since(st) >= Duration::from_millis(120))
+                                .unwrap_or(true);
+                            if past_grace {
+                                let mx = ms.pt.x;
+                                let my = ms.pt.y;
+                                let time_ok = s
+                                    .record_last_move_at
+                                    .map(|t| now.duration_since(t) >= Duration::from_millis(45))
+                                    .unwrap_or(true);
+                                let dist_ok = s
+                                    .record_last_move_pos
+                                    .map(|(lx, ly)| {
+                                        let dx = (mx - lx) as i64;
+                                        let dy = (my - ly) as i64;
+                                        dx * dx + dy * dy >= 18 * 18
+                                    })
+                                    .unwrap_or(true);
+                                if time_ok && dist_ok {
+                                    let seg_ms = s
+                                        .record_last_time
+                                        .map(|prev| now.duration_since(prev).as_millis() as u64)
+                                        .unwrap_or(0)
+                                        .clamp(16, 2000);
+                                    s.record_last_move_at = Some(now);
+                                    s.record_last_move_pos = Some((mx, my));
+                                    s.record_last_time = Some(now);
+                                    let (proc_name, _, cx, cy) = window_and_client_at_point(mx, my);
+                                    s.record_buffer.push(MacroStep::new(MacroAction::MouseMoveAbs {
+                                        x: mx,
+                                        y: my,
+                                        client_x: cx,
+                                        client_y: cy,
+                                        use_window_coord: false,
+                                        smooth_ms: seg_ms,
+                                        delay_ms: 0,
+                                        target_exe: proc_name,
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
+
+        // Direct Mouse Wheel capture, recording, and macro triggering (Vertical Up/Down & Horizontal Left/Right!)
         if wp == WM_MOUSEWHEEL || wp == WM_MOUSEHWHEEL {
-            if let Some(state_arc) = GLOBAL_STATE.get() {
-                if let Ok(mut s) = state_arc.lock() {
-                    if s.capturing_key {
-                        let delta = ((ms.mouseData >> 16) as u16) as i16;
-                        if delta != 0 {
-                            let key = if wp == WM_MOUSEWHEEL {
-                                if delta > 0 { KeyCode::ScrollUp } else { KeyCode::ScrollDown }
-                            } else if delta > 0 {
-                                KeyCode::ScrollRight
-                            } else {
-                                KeyCode::ScrollLeft
-                            };
+            let delta = ((ms.mouseData >> 16) as u16) as i16;
+            if delta != 0 {
+                let key = if wp == WM_MOUSEWHEEL {
+                    if delta > 0 { KeyCode::ScrollUp } else { KeyCode::ScrollDown }
+                } else if delta > 0 {
+                    KeyCode::ScrollRight
+                } else {
+                    KeyCode::ScrollLeft
+                };
+                if let Some(state_arc) = GLOBAL_STATE.get() {
+                    if let Ok(mut s) = state_arc.lock() {
+                        if s.capturing_key {
                             s.captured_combo = Some(KeyCombo::single(key));
                             s.capturing_key = false;
                             s.reset_capture_buffers();
+                            return 1;
+                        }
+                        if s.recording && s.record_mouse_click && wp == WM_MOUSEWHEEL {
+                            let now = Instant::now();
+                            if let Some(prev) = s.record_last_time {
+                                let gap = now.duration_since(prev).as_millis() as u64;
+                                fold_record_gap(&mut s, gap);
+                            }
+                            s.record_last_time = Some(now);
+                            s.record_buffer.push(MacroStep::new(MacroAction::Mouse {
+                                kind: if delta > 0 {
+                                    MouseActionKind::ScrollUp
+                                } else {
+                                    MouseActionKind::ScrollDown
+                                },
+                                press_mode: PressMode::Tap,
+                                count: 1,
+                                wait_ms: 0,
+                            }));
+                        }
+                        let wheel_vk = key.to_vk();
+                        let ctrl = has_ctrl(&s.physical_down);
+                        let shift = has_shift(&s.physical_down);
+                        let phys_alt = has_alt(&s.physical_down);
+                        let swallow_wheel = s.master_enabled
+                            && !s.paused
+                            && !s.macros_paused_by_typing()
+                            && !s.bypass_until_mod_up
+                            && s.target_matched
+                            && {
+                                let active_rules = s.active_rules_and_bindings().0;
+                                active_rules.iter().any(|r| {
+                                    r.enabled
+                                        && !r.passthrough_trigger
+                                        && r.trigger.key.matches_vk(wheel_vk)
+                                        && (!r.trigger.ctrl || ctrl)
+                                        && (!r.trigger.shift || shift)
+                                        && (!r.trigger.alt || phys_alt)
+                                })
+                            };
+                        let handled = handle_key_press_edge(&mut s, wheel_vk, ctrl, shift, phys_alt);
+                        if handled || swallow_wheel {
                             return 1;
                         }
                     }
@@ -3379,10 +3526,8 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         };
 
         if let Some(vk) = vk_opt {
-            KB_HOOK_EVENTS.fetch_add(1, Ordering::Relaxed);
             if let Some(state_arc) = GLOBAL_STATE.get() {
                 if let Ok(mut s) = state_arc.lock() {
-                    s.last_kb_hook_at = Some(Instant::now());
                     let was_down = s.physical_down.contains(&vk);
                     if is_down {
                         s.physical_down.insert(vk);
@@ -3410,7 +3555,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                         }
                     }
 
-                    // Record mouse clicks and/or coordinates when enabled in settings (#7, #13, #29)
+                    // Record mouse clicks (including X1/X2 side buttons) and/or coordinates when enabled
                     if is_down && !was_down && s.recording && (s.record_mouse_click || s.record_mouse_pos) {
                         let kind_opt = match vk {
                             x if x == VK_RBUTTON as u32 => Some(MouseActionKind::Right),
@@ -3418,7 +3563,12 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                             x if x == VK_LBUTTON as u32 => Some(MouseActionKind::Left),
                             _ => None,
                         };
-                        if let Some(kind) = kind_opt {
+                        let xbtn_opt = match vk {
+                            x if x == VK_XBUTTON1 as u32 => Some(KeyCode::MouseX1),
+                            x if x == VK_XBUTTON2 as u32 => Some(KeyCode::MouseX2),
+                            _ => None,
+                        };
+                        if kind_opt.is_some() || xbtn_opt.is_some() {
                             let now = Instant::now();
                             if let Some(prev) = s.record_last_time {
                                 let gap = now.duration_since(prev).as_millis() as u64;
@@ -3427,6 +3577,8 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                             s.record_last_time = Some(now);
                             if s.record_mouse_pos {
                                 let (mx, my) = get_cursor_pos();
+                                s.record_last_move_at = Some(now);
+                                s.record_last_move_pos = Some((mx, my));
                                 let (proc_name, _, cx, cy) = window_and_client_at_point(mx, my);
                                 s.record_buffer.push(MacroStep::new(MacroAction::MouseMoveAbs {
                                     x: mx,
@@ -3440,12 +3592,23 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                                 }));
                             }
                             if s.record_mouse_click {
-                                s.record_buffer.push(MacroStep::new(MacroAction::Mouse {
-                                    kind,
-                                    press_mode: PressMode::Tap,
-                                    count: 1,
-                                    wait_ms: 0,
-                                }));
+                                if let Some(kind) = kind_opt {
+                                    s.record_buffer.push(MacroStep::new(MacroAction::Mouse {
+                                        kind,
+                                        press_mode: PressMode::Tap,
+                                        count: 1,
+                                        wait_ms: 0,
+                                    }));
+                                } else if let Some(xkey) = xbtn_opt {
+                                    s.record_buffer.push(MacroStep::new(MacroAction::KeyTap {
+                                        combo: KeyCombo::single(xkey),
+                                        press_mode: PressMode::Tap,
+                                        repeat_mode: TapRepeatMode::Count,
+                                        count: 1,
+                                        hold_ms: 0,
+                                        release_ms: 0,
+                                    }));
+                                }
                             }
                         }
                     }
@@ -3474,8 +3637,13 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                         let handled_hotkey = handle_key_press_edge(&mut s, vk, ctrl, shift, phys_alt);
                         // Never swallow Left Click so UI/game clicking can never get locked out
                         if (handled_hotkey || swallow_mouse_trigger) && vk != VK_LBUTTON as u32 {
+                            s.swallowed_mouse_down.insert(vk);
                             return 1;
                         }
+                    } else if !is_down && s.swallowed_mouse_down.remove(&vk) {
+                        // Always swallow the matching UP of a swallowed mouse DOWN so releasing a modifier
+                        // early never leaks an orphan RIGHTUP / XBUTTONUP (prevents stray context menus).
+                        return 1;
                     } else if swallow_mouse_trigger {
                         return 1;
                     }
@@ -3854,25 +4022,42 @@ fn run_macro_loop(state_arc: Arc<Mutex<EngineState>>) {
 /// Auto-clicker loop with optional Background Click (`PostMessageW`) & window-relative coords (#10, #11)
 fn run_clicker_loop(state_arc: Arc<Mutex<EngineState>>) {
     let mut point_idx: usize = 0;
+    let mut loops_done: u64 = 0;
 
     loop {
-        let cfg = if let Ok(s) = state_arc.lock() {
+        let (cfg, bypassed) = if let Ok(s) = state_arc.lock() {
             if s.clicker_running {
-                Some(s.clicker.clone())
+                (Some(s.clicker.clone()), s.bypass_until_mod_up || BYPASS_ALT_TAB_SWITCH.load(Ordering::Relaxed))
             } else {
                 point_idx = 0;
-                None
+                loops_done = 0;
+                (None, false)
             }
         } else {
-            None
+            (None, false)
         };
 
         if let Some(c) = cfg {
+            if bypassed {
+                thread::sleep(Duration::from_millis(15));
+                continue;
+            }
+            if c.max_loops > 0 && loops_done >= c.max_loops {
+                if let Ok(mut s) = state_arc.lock() {
+                    s.clicker_running = false;
+                    s.last_event = format!("連點已完成 {} 輪", loops_done);
+                }
+                point_idx = 0;
+                loops_done = 0;
+                continue;
+            }
+
             let active_points: Vec<_> = c.points.iter().filter(|p| p.enabled).cloned().collect();
 
             let delay_ms = if active_points.is_empty() {
                 send_mouse_click(c.button, c.double_click);
                 TOTAL_ACTIONS.fetch_add(1, Ordering::Relaxed);
+                loops_done = loops_done.saturating_add(1);
                 c.default_delay_ms
             } else {
                 let pt = &active_points[point_idx % active_points.len()];
@@ -3893,15 +4078,43 @@ fn run_clicker_loop(state_arc: Arc<Mutex<EngineState>>) {
                     }
                 }
                 TOTAL_ACTIONS.fetch_add(1, Ordering::Relaxed);
-                point_idx = (point_idx + 1) % active_points.len();
+                point_idx += 1;
+                if point_idx >= active_points.len() {
+                    point_idx = 0;
+                    loops_done = loops_done.saturating_add(1);
+                }
                 pt.delay_ms
             };
 
             if let Ok(mut s) = state_arc.lock() {
                 s.clicker_count += 1;
+                if c.max_loops > 0 && loops_done >= c.max_loops {
+                    s.clicker_running = false;
+                    s.last_event = format!("連點已完成 {} 輪", loops_done);
+                    point_idx = 0;
+                    loops_done = 0;
+                    continue;
+                }
             }
 
-            thread::sleep(Duration::from_millis(delay_ms.max(1)));
+            let total_wait = delay_ms.max(1);
+            if total_wait <= 25 {
+                thread::sleep(Duration::from_millis(total_wait));
+            } else {
+                let deadline = Instant::now() + Duration::from_millis(total_wait);
+                while Instant::now() < deadline {
+                    let still_on = state_arc
+                        .lock()
+                        .ok()
+                        .map(|s| s.clicker_running)
+                        .unwrap_or(false);
+                    if !still_on {
+                        break;
+                    }
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    thread::sleep(rem.min(Duration::from_millis(20)));
+                }
+            }
         } else {
             thread::sleep(Duration::from_millis(12));
         }
@@ -3956,7 +4169,24 @@ fn reconcile_keys_after_macro(
     macro_start_mono: u64,
 ) {
     let mut final_macro_state: HashMap<KeyCode, bool> = HashMap::new();
+    let mut final_mouse_state: HashMap<KeyCode, bool> = HashMap::new();
     let mut needs_break_gap = false;
+    let record_combo = |combo: &KeyCombo, left_down: bool, kb_map: &mut HashMap<KeyCode, bool>, ms_map: &mut HashMap<KeyCode, bool>| {
+        if combo.ctrl {
+            kb_map.insert(KeyCode::Ctrl, left_down);
+        }
+        if combo.alt {
+            kb_map.insert(KeyCode::Alt, left_down);
+        }
+        if combo.shift {
+            kb_map.insert(KeyCode::Shift, left_down);
+        }
+        if combo.key.is_mouse() {
+            ms_map.insert(combo.key, left_down);
+        } else {
+            kb_map.insert(combo.key, left_down);
+        }
+    };
     for st in steps {
         if !st.enabled {
             continue;
@@ -3969,10 +4199,7 @@ fn reconcile_keys_after_macro(
                 ..
             } => {
                 if let Some(kb) = bindings.iter().find(|b| b.name == *action_name) {
-                    let k = kb.combo.key;
-                    if !k.is_mouse() {
-                        final_macro_state.insert(k, matches!(press_mode, PressMode::Down));
-                    }
+                    record_combo(&kb.combo, matches!(press_mode, PressMode::Down), &mut final_macro_state, &mut final_mouse_state);
                 }
                 needs_break_gap = matches!(press_mode, PressMode::Up) && *release_ms == 0;
             }
@@ -3982,23 +4209,37 @@ fn reconcile_keys_after_macro(
                 release_ms,
                 ..
             } => {
-                let k = combo.key;
-                if !k.is_mouse() {
-                    final_macro_state.insert(k, matches!(press_mode, PressMode::Down));
-                }
+                record_combo(combo, matches!(press_mode, PressMode::Down), &mut final_macro_state, &mut final_mouse_state);
                 needs_break_gap = matches!(press_mode, PressMode::Up) && *release_ms == 0;
             }
             MacroAction::KeyDown { combo } => {
-                if !combo.key.is_mouse() {
-                    final_macro_state.insert(combo.key, true);
-                }
+                record_combo(combo, true, &mut final_macro_state, &mut final_mouse_state);
                 needs_break_gap = false;
             }
             MacroAction::KeyUp { combo } => {
-                if !combo.key.is_mouse() {
-                    final_macro_state.insert(combo.key, false);
-                }
+                record_combo(combo, false, &mut final_macro_state, &mut final_mouse_state);
                 needs_break_gap = true;
+            }
+            MacroAction::Mouse { kind, press_mode, .. } => {
+                let mk = match kind {
+                    MouseActionKind::Left => Some(KeyCode::MouseLeft),
+                    MouseActionKind::Right => Some(KeyCode::MouseRight),
+                    MouseActionKind::Middle => Some(KeyCode::MouseMiddle),
+                    _ => None,
+                };
+                if let Some(k) = mk {
+                    final_mouse_state.insert(k, matches!(press_mode, PressMode::Down));
+                }
+                needs_break_gap = false;
+            }
+            MacroAction::MouseClick { button, press_mode, .. } => {
+                let k = match button {
+                    MouseButton::Left => KeyCode::MouseLeft,
+                    MouseButton::Right => KeyCode::MouseRight,
+                    MouseButton::Middle => KeyCode::MouseMiddle,
+                };
+                final_mouse_state.insert(k, matches!(press_mode, PressMode::Down));
+                needs_break_gap = false;
             }
             MacroAction::Delay { ms, .. } => {
                 if *ms > 0 {
@@ -4010,7 +4251,7 @@ fn reconcile_keys_after_macro(
             }
         }
     }
-    if final_macro_state.is_empty() {
+    if final_macro_state.is_empty() && final_mouse_state.is_empty() {
         return;
     }
 
@@ -4157,6 +4398,19 @@ fn reconcile_keys_after_macro(
                 }
                 if need_wake {
                     wake_heal_loop();
+                }
+            }
+        }
+        for (mkey, left_down) in final_mouse_state {
+            let phys_held = phys_snapshot.iter().any(|&pvk| mkey.matches_vk(pvk));
+            if !phys_held && (left_down || aborted) {
+                match mkey {
+                    KeyCode::MouseLeft => send_mouse_button(MouseButton::Left, false),
+                    KeyCode::MouseRight => send_mouse_button(MouseButton::Right, false),
+                    KeyCode::MouseMiddle => send_mouse_button(MouseButton::Middle, false),
+                    KeyCode::MouseX1 => send_mouse_xbutton(XBUTTON1 as u32, false),
+                    KeyCode::MouseX2 => send_mouse_xbutton(XBUTTON2 as u32, false),
+                    _ => {}
                 }
             }
         }
@@ -4611,16 +4865,16 @@ fn execute_steps(
                         if clipboard_set_text(text) {
                             thread::sleep(Duration::from_millis(25));
                             send_ctrl_v_reliable();
-                            thread::sleep(Duration::from_millis(60));
+                            thread::sleep(Duration::from_millis(120));
                             if let Some(old) = prev {
                                 clipboard_set_text(&old);
                             }
                         } else {
                             // Fallback to direct Unicode typing if clipboard is locked
-                            send_unicode_text(text);
+                            send_unicode_text_cancellable(text, Some(state_arc));
                         }
                     } else {
-                        send_unicode_text(text);
+                        send_unicode_text_cancellable(text, Some(state_arc));
                     }
                 }
                 if *delay_ms > 0 {
@@ -4889,6 +5143,9 @@ fn send_key(key: KeyCode, down: bool, use_scancode: bool) {
 }
 
 fn send_mouse_button(button: MouseButton, down: bool) {
+    if BYPASS_ALT_TAB_SWITCH.load(Ordering::Relaxed) && down {
+        return;
+    }
     unsafe {
         let flag = match (button, down) {
             (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
@@ -4980,28 +5237,34 @@ fn move_mouse_smooth_abs(
     let cx = mx + px * arc;
     let cy = my + py * arc;
 
-    let steps = (smooth_ms / 8).max(2);
+    let steps = (smooth_ms / 16).clamp(1, 60);
     let start = Instant::now();
+    let total_dur = Duration::from_millis(smooth_ms);
     for s in 1..=steps {
         if !should_continue_loop(state_arc) {
             return;
         }
-        let u = s as f64 / steps as f64;
+        let elapsed_now = start.elapsed();
+        let is_final = s == steps || elapsed_now >= total_dur;
+        let u = if is_final { 1.0 } else { s as f64 / steps as f64 };
         // Smoothstep ease-in-out
         let t = u * u * (3.0 - 2.0 * u);
         let inv = 1.0 - t;
-        let nx = if s == steps {
+        let nx = if is_final {
             target_x
         } else {
             (inv * inv * sx as f64 + 2.0 * inv * t * cx + t * t * target_x as f64).round() as i32
         };
-        let ny = if s == steps {
+        let ny = if is_final {
             target_y
         } else {
             (inv * inv * sy as f64 + 2.0 * inv * t * cy + t * t * target_y as f64).round() as i32
         };
         unsafe {
             SetCursorPos(nx, ny);
+        }
+        if is_final {
+            break;
         }
         let target_elapsed = Duration::from_millis((smooth_ms.saturating_mul(s)) / steps);
         let elapsed = start.elapsed();
@@ -5040,23 +5303,26 @@ fn move_mouse_smooth_rel(
         (fdx * 0.5, fdy * 0.5)
     };
 
-    let steps = (smooth_ms / 8).max(2);
+    let steps = (smooth_ms / 16).clamp(1, 60);
     let start = Instant::now();
+    let total_dur = Duration::from_millis(smooth_ms);
     let mut sent_x = 0i32;
     let mut sent_y = 0i32;
     for s in 1..=steps {
         if !should_continue_loop(state_arc) {
             return;
         }
-        let u = s as f64 / steps as f64;
+        let elapsed_now = start.elapsed();
+        let is_final = s == steps || elapsed_now >= total_dur;
+        let u = if is_final { 1.0 } else { s as f64 / steps as f64 };
         let t = u * u * (3.0 - 2.0 * u);
         let inv = 1.0 - t;
-        let cum_x = if s == steps {
+        let cum_x = if is_final {
             dx
         } else {
             (2.0 * inv * t * cx + t * t * fdx).round() as i32
         };
-        let cum_y = if s == steps {
+        let cum_y = if is_final {
             dy
         } else {
             (2.0 * inv * t * cy + t * t * fdy).round() as i32
@@ -5068,6 +5334,9 @@ fn move_mouse_smooth_rel(
             sent_x = cum_x;
             sent_y = cum_y;
         }
+        if is_final {
+            break;
+        }
         let target_elapsed = Duration::from_millis((smooth_ms.saturating_mul(s)) / steps);
         let elapsed = start.elapsed();
         if target_elapsed > elapsed {
@@ -5077,6 +5346,9 @@ fn move_mouse_smooth_rel(
 }
 
 fn send_mouse_xbutton(xbtn: u32, down: bool) {
+    if BYPASS_ALT_TAB_SWITCH.load(Ordering::Relaxed) && down {
+        return;
+    }
     unsafe {
         let input = INPUT {
             r#type: INPUT_MOUSE,
@@ -5096,6 +5368,9 @@ fn send_mouse_xbutton(xbtn: u32, down: bool) {
 }
 
 fn send_mouse_scroll(delta: i32) {
+    if BYPASS_ALT_TAB_SWITCH.load(Ordering::Relaxed) {
+        return;
+    }
     unsafe {
         let input = INPUT {
             r#type: INPUT_MOUSE,
@@ -5115,6 +5390,9 @@ fn send_mouse_scroll(delta: i32) {
 }
 
 fn send_mouse_hscroll(delta: i32) {
+    if BYPASS_ALT_TAB_SWITCH.load(Ordering::Relaxed) {
+        return;
+    }
     unsafe {
         let input = INPUT {
             r#type: INPUT_MOUSE,

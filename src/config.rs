@@ -964,6 +964,9 @@ pub struct AppSettings {
     pub record_mouse_click: bool,
     #[serde(default)]
     pub record_mouse_pos: bool,
+    /// Mouse coordinate recording mode: false = Simple (click points only), true = Detailed (throttled smooth trajectory, 1:1 timing)
+    #[serde(default)]
+    pub record_mouse_detailed: bool,
     /// Bottom Step Preview Panel settings (keyboard always shown, toggle mouse #1-#4)
     #[serde(default)]
     pub show_step_preview: bool,
@@ -1023,6 +1026,7 @@ impl Default for AppSettings {
             record_keyboard: true,
             record_mouse_click: false,
             record_mouse_pos: false,
+            record_mouse_detailed: false,
             show_step_preview: false,
             show_preview_mouse: true,
             preview_detailed: false,

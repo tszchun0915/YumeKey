@@ -179,6 +179,8 @@ pub struct Strings {
     pub set_rec_kb: &'static str,
     pub set_rec_mouse_click: &'static str,
     pub set_rec_mouse_pos: &'static str,
+    pub set_rec_mouse_simple: &'static str,
+    pub set_rec_mouse_detailed: &'static str,
 
     // 10 Built-in Themes in exact user-specified order
     pub theme_auto: &'static str,
@@ -619,6 +621,8 @@ static ZH_TW: Strings = Strings {
     set_rec_kb: "錄影鍵盤",
     set_rec_mouse_click: "錄影滑鼠點擊",
     set_rec_mouse_pos: "錄影滑鼠座標",
+    set_rec_mouse_simple: "簡易（僅點擊點）",
+    set_rec_mouse_detailed: "詳盡（平滑軌跡）",
 
     theme_auto: "自動",
     theme_pure_black: "純黑",
@@ -1046,6 +1050,8 @@ static ZH_CN: Strings = Strings {
     set_rec_kb: "录制键盘",
     set_rec_mouse_click: "录制鼠标点击",
     set_rec_mouse_pos: "录制鼠标坐标",
+    set_rec_mouse_simple: "简易（仅点击点）",
+    set_rec_mouse_detailed: "详尽（平滑轨迹）",
 
     theme_auto: "自动",
     theme_pure_black: "纯黑",
@@ -1473,6 +1479,8 @@ static EN: Strings = Strings {
     set_rec_kb: "Keyboard",
     set_rec_mouse_click: "Mouse Clicks",
     set_rec_mouse_pos: "Mouse Coords",
+    set_rec_mouse_simple: "Simple (Clicks)",
+    set_rec_mouse_detailed: "Detailed (Path)",
 
     theme_auto: "Auto",
     theme_pure_black: "Pure Black",
@@ -1900,6 +1908,8 @@ static KO: Strings = Strings {
     set_rec_kb: "키보드",
     set_rec_mouse_click: "마우스 클릭",
     set_rec_mouse_pos: "마우스 좌표",
+    set_rec_mouse_simple: "간편 (클릭 위치)",
+    set_rec_mouse_detailed: "상세 (이동 경로)",
 
     theme_auto: "자동",
     theme_pure_black: "순수 블랙",
@@ -2327,6 +2337,8 @@ static TH: Strings = Strings {
     set_rec_kb: "แป้นพิมพ์",
     set_rec_mouse_click: "คลิกเมาส์",
     set_rec_mouse_pos: "พิกัดเมาส์",
+    set_rec_mouse_simple: "อย่างง่าย (จุดคลิก)",
+    set_rec_mouse_detailed: "ละเอียด (เส้นทาง)",
 
     theme_auto: "อัตโนมัติ",
     theme_pure_black: "ดำล้วน",
