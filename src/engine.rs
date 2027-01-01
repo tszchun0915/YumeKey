@@ -42,8 +42,10 @@ pub struct EngineState {
     pub active_profile_file: String,
     pub profile_hotkeys: Vec<ProfileHotkey>,
     pub pending_profile_switch: Option<String>,
+    pub pending_profile_switch_is_auto: bool,
     pub auto_switch_profile: bool,
     pub all_profile_scopes: Vec<(String, ScopeMode)>,
+    pub last_profile_for_proc: HashMap<String, String>,
     /// Single-level runtime typing profile overlay (prevents infinite loops when typing!)
     pub typing_override_profile: Option<(String, MacroProfile)>,
     pub master_enabled: bool,
@@ -103,8 +105,10 @@ impl EngineState {
             active_profile_file: active_file,
             profile_hotkeys,
             pending_profile_switch: None,
+            pending_profile_switch_is_auto: false,
             auto_switch_profile: false,
             all_profile_scopes: Vec::new(),
+            last_profile_for_proc: HashMap::new(),
             typing_override_profile: None,
             master_enabled: true,
             paused: false,
@@ -350,9 +354,11 @@ impl MacroEngine {
         }
     }
 
-    pub fn take_profile_switch(&self) -> Option<String> {
+    pub fn take_profile_switch_with_source(&self) -> Option<(String, bool)> {
         if let Ok(mut s) = self.state.lock() {
-            return s.pending_profile_switch.take();
+            let is_auto = s.pending_profile_switch_is_auto;
+            s.pending_profile_switch_is_auto = false;
+            return s.pending_profile_switch.take().map(|f| (f, is_auto));
         }
         None
     }
@@ -2156,6 +2162,7 @@ fn check_profile_switch_hotkeys(
         matches[0].clone()
     };
     s.pending_profile_switch = Some(next_file.clone());
+    s.pending_profile_switch_is_auto = false;
     s.last_event = format!("切換設定檔 → {}", next_file);
     true
 }
@@ -2960,19 +2967,50 @@ fn run_window_watcher_loop(state_arc: Arc<Mutex<EngineState>>) {
 
             // Auto-detect foreground window & auto-switch profile (ignore YumeKey's own exe!)
             if s.auto_switch_profile && !s.active_window_proc.is_empty() {
+                let proc_l = s.active_window_proc.to_lowercase();
                 let my_exe = std::env::current_exe()
                     .ok()
                     .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
                     .unwrap_or_default();
-                if s.active_window_proc.to_lowercase() != my_exe {
-                    if let Some((file, _)) = s.all_profile_scopes.iter().find(|(_, sc)| {
-                        !matches!(sc, ScopeMode::Global)
-                            && scope_matches(sc, &s.active_window_proc, &s.active_window_title)
-                    }) {
-                        if *file != s.active_profile_file
-                            && s.pending_profile_switch.as_deref() != Some(file.as_str())
-                        {
-                            s.pending_profile_switch = Some(file.clone());
+                if proc_l != my_exe {
+                    let cur_matches = scope_has_filter(&s.profile.scope)
+                        && scope_matches(
+                            &s.profile.scope,
+                            &s.active_window_proc,
+                            &s.active_window_title,
+                        );
+                    if cur_matches {
+                        // Already on a matching branch for this app -> remember it and never yank away!
+                        let cur_file = s.active_profile_file.clone();
+                        s.last_profile_for_proc.insert(proc_l, cur_file);
+                    } else {
+                        let matches: Vec<&String> = s
+                            .all_profile_scopes
+                            .iter()
+                            .filter(|(_, sc)| {
+                                scope_has_filter(sc)
+                                    && scope_matches(
+                                        sc,
+                                        &s.active_window_proc,
+                                        &s.active_window_title,
+                                    )
+                            })
+                            .map(|(f, _)| f)
+                            .collect();
+                        if !matches.is_empty() {
+                            let preferred = s
+                                .last_profile_for_proc
+                                .get(&proc_l)
+                                .and_then(|lf| matches.iter().copied().find(|m| *m == lf))
+                                .unwrap_or(matches[0])
+                                .clone();
+                            if preferred != s.active_profile_file
+                                && s.pending_profile_switch.as_deref() != Some(preferred.as_str())
+                            {
+                                s.last_profile_for_proc.insert(proc_l, preferred.clone());
+                                s.pending_profile_switch = Some(preferred);
+                                s.pending_profile_switch_is_auto = true;
+                            }
                         }
                     }
                 }

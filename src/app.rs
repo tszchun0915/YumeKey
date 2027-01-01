@@ -341,6 +341,9 @@ pub struct YumeKeyApp {
     pub(super) show_alttab_popup: bool,
     alttab_popup_anchor: Pos2,
     modal_focus_cancel: bool,
+    crosshair_multi_mode: bool,
+    new_profile_undo: Vec<(String, String, Vec<String>, u8)>,
+    rename_profile_undo: Vec<(String, String, ScopeMode, u8)>,
     typing_dropdown_open: bool,
     pub(super) rename_rule_modal: Option<(usize, String)>,
     pub(super) guide_flash_section: Option<(&'static str, Instant)>,
@@ -548,6 +551,9 @@ impl YumeKeyApp {
             show_alttab_popup: false,
             alttab_popup_anchor: Pos2::ZERO,
             modal_focus_cancel: false,
+            crosshair_multi_mode: false,
+            new_profile_undo: Vec::new(),
+            rename_profile_undo: Vec::new(),
             typing_dropdown_open: false,
             rename_rule_modal: None,
             guide_flash_section: None,
@@ -1273,25 +1279,15 @@ impl YumeKeyApp {
     fn find_duplicate_profile(
         &self,
         name: &str,
-        exe: &str,
+        _exe: &str,
         exclude_file: Option<&str>,
     ) -> Option<(String, String)> {
         let name_t = name.trim();
-        let exe_t = exe.trim();
         for (f, p) in &self.profiles {
             if exclude_file.map_or(false, |ex| ex == f) {
                 continue;
             }
-            let name_hit = !name_t.is_empty() && p.name.eq_ignore_ascii_case(name_t);
-            let p_exe = match &p.scope {
-                ScopeMode::Process { process_name, .. } if !process_name.is_empty() => {
-                    process_name.as_str()
-                }
-                _ => p.saved_target_exe.as_str(),
-            };
-            let exe_hit =
-                !exe_t.is_empty() && !p_exe.is_empty() && p_exe.eq_ignore_ascii_case(exe_t);
-            if name_hit || exe_hit {
+            if !name_t.is_empty() && p.name.eq_ignore_ascii_case(name_t) {
                 return Some((f.clone(), p.name.clone()));
             }
         }
@@ -1548,8 +1544,12 @@ impl YumeKeyApp {
             }
         }
 
-        if let Some(target_file) = self.engine.take_profile_switch() {
+        if let Some((target_file, is_auto)) = self.engine.take_profile_switch_with_source() {
+            let prev = self.active_file.clone();
             self.switch_profile(&target_file);
+            if is_auto && target_file != prev {
+                crate::osd::show(&format!("Auto → {}", self.profile.name), (168, 128, 255));
+            }
         }
 
         if let Some(rec_steps) = self.engine.take_completed_recording() {
@@ -1684,28 +1684,15 @@ impl YumeKeyApp {
                                     .unwrap_or(&proc_name)
                                     .to_string();
                                 if self.show_new_profile_modal {
-                                    match self.new_profile_scope_mode {
-                                        1 => {
-                                            // Multi-EXE: first drag sets main exe, subsequent drags append into extra list!
-                                            if self.new_profile_exe.trim().is_empty() {
-                                                self.new_profile_exe = proc_name.clone();
-                                            } else if !self
-                                                .new_profile_exe
-                                                .eq_ignore_ascii_case(&proc_name)
-                                                && !self
-                                                    .new_profile_extra_exes
-                                                    .iter()
-                                                    .any(|e| e.eq_ignore_ascii_case(&proc_name))
-                                            {
-                                                self.new_profile_extra_exes.push(proc_name.clone());
-                                            }
-                                            if self.new_profile_name.trim().is_empty() {
-                                                self.new_profile_name = stem.clone();
-                                            }
-                                            self.toast(format!("+ {}", proc_name));
-                                        }
-                                        2 => {
-                                            // Regex: paste/append exe name into regex pattern for easy editing
+                                    self.new_profile_undo.push((
+                                        self.new_profile_name.clone(),
+                                        self.new_profile_exe.clone(),
+                                        self.new_profile_extra_exes.clone(),
+                                        self.new_profile_scope_mode,
+                                    ));
+                                    if self.new_profile_scope_mode == 2 {
+                                        // Regex: replace or append `|exe` depending on crosshair_multi_mode
+                                        if self.crosshair_multi_mode {
                                             let cur = self.new_profile_exe.trim().to_string();
                                             if cur.is_empty() {
                                                 self.new_profile_exe = proc_name.clone();
@@ -1713,88 +1700,122 @@ impl YumeKeyApp {
                                                 self.new_profile_exe =
                                                     format!("{}|{}", cur, proc_name);
                                             }
-                                            if self.new_profile_name.trim().is_empty() {
-                                                self.new_profile_name = stem.clone();
-                                            }
                                             self.toast(format!("Regex + {}", proc_name));
-                                        }
-                                        _ => {
+                                        } else {
                                             self.new_profile_exe = proc_name.clone();
-                                            if self.new_profile_name.trim().is_empty() {
-                                                self.new_profile_name = stem.clone();
-                                            }
-                                            self.toast(format!("→ {}", stem));
+                                            self.toast(format!("Regex → {}", proc_name));
                                         }
+                                        if self.new_profile_name.trim().is_empty() {
+                                            self.new_profile_name = stem.clone();
+                                        }
+                                    } else if self.crosshair_multi_mode {
+                                        // Standard + Multi: first sets main exe, subsequent drags append into extra list
+                                        self.new_profile_scope_mode = 1;
+                                        if self.new_profile_exe.trim().is_empty() {
+                                            self.new_profile_exe = proc_name.clone();
+                                        } else if !self
+                                            .new_profile_exe
+                                            .eq_ignore_ascii_case(&proc_name)
+                                            && !self
+                                                .new_profile_extra_exes
+                                                .iter()
+                                                .any(|e| e.eq_ignore_ascii_case(&proc_name))
+                                        {
+                                            self.new_profile_extra_exes.push(proc_name.clone());
+                                        }
+                                        if self.new_profile_name.trim().is_empty() {
+                                            self.new_profile_name = stem.clone();
+                                        }
+                                        self.toast(format!("+ {}", proc_name));
+                                    } else {
+                                        // Standard + Single: overwrite latest main exe
+                                        self.new_profile_exe = proc_name.clone();
+                                        if self.new_profile_name.trim().is_empty() {
+                                            self.new_profile_name = stem.clone();
+                                        }
+                                        self.toast(format!("→ {}", stem));
                                     }
                                 } else if self.show_rename_modal {
-                                    match self.rename_scope_mode {
-                                        1 => {
-                                            // Multi-EXE: first sets main exe, subsequent drags append into extra_processes!
-                                            let mut extra = match &self.profile.scope {
-                                                ScopeMode::Process {
-                                                    extra_processes, ..
-                                                } => extra_processes.clone(),
-                                                ScopeMode::Global => Vec::new(),
-                                            };
-                                            if self.profile.saved_target_exe.trim().is_empty() {
-                                                self.profile.saved_target_exe = proc_name.clone();
-                                            } else if !self
-                                                .profile
-                                                .saved_target_exe
-                                                .eq_ignore_ascii_case(&proc_name)
-                                                && !extra
-                                                    .iter()
-                                                    .any(|e| e.eq_ignore_ascii_case(&proc_name))
-                                            {
-                                                extra.push(proc_name.clone());
-                                            }
-                                            self.profile.scope = ScopeMode::Process {
-                                                process_name: self.profile.saved_target_exe.clone(),
-                                                window_title: title.clone(),
-                                                extra_processes: extra,
-                                                use_regex: false,
-                                            };
-                                            self.sync_and_save();
-                                            self.toast(format!("+ {}", proc_name));
-                                        }
-                                        2 => {
-                                            // Regex: paste/append exe name into regex pattern
+                                    self.rename_profile_undo.push((
+                                        self.rename_draft.clone(),
+                                        self.profile.saved_target_exe.clone(),
+                                        self.profile.scope.clone(),
+                                        self.rename_scope_mode,
+                                    ));
+                                    if self.rename_scope_mode == 2 {
+                                        // Regex: replace or append `|exe` depending on crosshair_multi_mode
+                                        let next = if self.crosshair_multi_mode {
                                             let cur = self.profile.saved_target_exe.trim().to_string();
-                                            let next = if cur.is_empty() {
+                                            if cur.is_empty() {
                                                 proc_name.clone()
                                             } else {
                                                 format!("{}|{}", cur, proc_name)
-                                            };
-                                            self.profile.saved_target_exe = next.clone();
-                                            self.profile.scope = ScopeMode::Process {
-                                                process_name: next,
-                                                window_title: title.clone(),
-                                                extra_processes: Vec::new(),
-                                                use_regex: true,
-                                            };
-                                            self.sync_and_save();
-                                            self.toast(format!("Regex + {}", proc_name));
-                                        }
-                                        _ => {
+                                            }
+                                        } else {
+                                            proc_name.clone()
+                                        };
+                                        self.profile.saved_target_exe = next.clone();
+                                        self.profile.scope = ScopeMode::Process {
+                                            process_name: next,
+                                            window_title: title.clone(),
+                                            extra_processes: Vec::new(),
+                                            use_regex: true,
+                                        };
+                                        self.sync_and_save();
+                                        self.toast(if self.crosshair_multi_mode {
+                                            format!("Regex + {}", proc_name)
+                                        } else {
+                                            format!("Regex → {}", proc_name)
+                                        });
+                                    } else if self.crosshair_multi_mode {
+                                        // Standard + Multi: append into extra_processes
+                                        self.rename_scope_mode = 1;
+                                        let mut extra = match &self.profile.scope {
+                                            ScopeMode::Process {
+                                                extra_processes, ..
+                                            } => extra_processes.clone(),
+                                            ScopeMode::Global => Vec::new(),
+                                        };
+                                        if self.profile.saved_target_exe.trim().is_empty() {
                                             self.profile.saved_target_exe = proc_name.clone();
-                                            let (prev_extra, prev_re) = match &self.profile.scope {
-                                                ScopeMode::Process {
-                                                    extra_processes,
-                                                    use_regex,
-                                                    ..
-                                                } => (extra_processes.clone(), *use_regex),
-                                                ScopeMode::Global => (Vec::new(), false),
-                                            };
-                                            self.profile.scope = ScopeMode::Process {
-                                                process_name: proc_name.clone(),
-                                                window_title: title.clone(),
-                                                extra_processes: prev_extra,
-                                                use_regex: prev_re,
-                                            };
-                                            self.rename_draft = stem.clone();
-                                            self.sync_and_save();
-                                            self.toast(format!("→ {}", stem));
+                                        } else if !self
+                                            .profile
+                                            .saved_target_exe
+                                            .eq_ignore_ascii_case(&proc_name)
+                                            && !extra
+                                                .iter()
+                                                .any(|e| e.eq_ignore_ascii_case(&proc_name))
+                                        {
+                                            extra.push(proc_name.clone());
                                         }
+                                        self.profile.scope = ScopeMode::Process {
+                                            process_name: self.profile.saved_target_exe.clone(),
+                                            window_title: title.clone(),
+                                            extra_processes: extra,
+                                            use_regex: false,
+                                        };
+                                        self.sync_and_save();
+                                        self.toast(format!("+ {}", proc_name));
+                                    } else {
+                                        // Standard + Single: overwrite latest target exe
+                                        self.profile.saved_target_exe = proc_name.clone();
+                                        let (prev_extra, prev_re) = match &self.profile.scope {
+                                            ScopeMode::Process {
+                                                extra_processes,
+                                                use_regex,
+                                                ..
+                                            } => (extra_processes.clone(), *use_regex),
+                                            ScopeMode::Global => (Vec::new(), false),
+                                        };
+                                        self.profile.scope = ScopeMode::Process {
+                                            process_name: proc_name.clone(),
+                                            window_title: title.clone(),
+                                            extra_processes: prev_extra,
+                                            use_regex: prev_re,
+                                        };
+                                        self.rename_draft = stem.clone();
+                                        self.sync_and_save();
+                                        self.toast(format!("→ {}", stem));
                                     }
                                 } else {
                                     self.profile.saved_target_exe = proc_name.clone();
@@ -2214,6 +2235,7 @@ impl eframe::App for YumeKeyApp {
                         self.new_profile_exe.clear();
                         self.new_profile_extra_exes.clear();
                         self.new_profile_scope_mode = 0;
+                        self.new_profile_undo.clear();
                         self.show_running_exes_picker = false;
                         self.show_new_profile_modal = true;
                     }
@@ -2235,6 +2257,7 @@ impl eframe::App for YumeKeyApp {
                             }
                             _ => 0,
                         };
+                        self.rename_profile_undo.clear();
                         self.show_running_exes_picker = false;
                         self.show_rename_modal = true;
                     }
@@ -4985,13 +5008,39 @@ impl YumeKeyApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.set_min_width(360.0);
-                    // Unified 3-mode selector: 單項 | 多項 | 正則式
+                    ui.set_min_width(370.0);
+                    let ctrl_z = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z));
+                    if ctrl_z {
+                        if let Some((n, e, ex, m)) = self.new_profile_undo.pop() {
+                            self.new_profile_name = n;
+                            self.new_profile_exe = e;
+                            self.new_profile_extra_exes = ex;
+                            self.new_profile_scope_mode = m;
+                        }
+                    }
+
+                    // Simplified 2-mode selector: Standard | Regex + Undo button
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(t.modal_match_mode).size(11.5).color(pal.text_muted));
-                        ui.selectable_value(&mut self.new_profile_scope_mode, 0, t.modal_mode_single);
-                        ui.selectable_value(&mut self.new_profile_scope_mode, 1, t.modal_mode_multi);
-                        ui.selectable_value(&mut self.new_profile_scope_mode, 2, t.modal_mode_regex);
+                        let is_re = self.new_profile_scope_mode == 2;
+                        if ui.selectable_label(!is_re, t.modal_mode_standard).clicked() && is_re {
+                            self.new_profile_undo.push((
+                                self.new_profile_name.clone(),
+                                self.new_profile_exe.clone(),
+                                self.new_profile_extra_exes.clone(),
+                                self.new_profile_scope_mode,
+                            ));
+                            self.new_profile_scope_mode = if self.crosshair_multi_mode { 1 } else { 0 };
+                        }
+                        if ui.selectable_label(is_re, t.modal_mode_regex).clicked() && !is_re {
+                            self.new_profile_undo.push((
+                                self.new_profile_name.clone(),
+                                self.new_profile_exe.clone(),
+                                self.new_profile_extra_exes.clone(),
+                                self.new_profile_scope_mode,
+                            ));
+                            self.new_profile_scope_mode = 2;
+                        }
                         if self.new_profile_scope_mode == 2 {
                             match engine::validate_regex(&self.new_profile_exe) {
                                 Ok(()) => {
@@ -5005,6 +5054,23 @@ impl YumeKeyApp {
                                 self.show_regex_help_modal = true;
                             }
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.new_profile_undo.is_empty(),
+                                    egui::Button::new("↩").small(),
+                                )
+                                .on_hover_text(t.modal_undo_tip)
+                                .clicked()
+                            {
+                                if let Some((n, e, ex, m)) = self.new_profile_undo.pop() {
+                                    self.new_profile_name = n;
+                                    self.new_profile_exe = e;
+                                    self.new_profile_extra_exes = ex;
+                                    self.new_profile_scope_mode = m;
+                                }
+                            }
+                        });
                     });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -5037,8 +5103,28 @@ impl YumeKeyApp {
                         if drag_w.is_pointer_button_down_on() {
                             self.start_drag(DragMode::TargetWindow);
                         }
+                        ui.menu_button("▾", |ui| {
+                            if ui
+                                .selectable_label(!self.crosshair_multi_mode, t.crosshair_mode_single)
+                                .clicked()
+                            {
+                                self.crosshair_multi_mode = false;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .selectable_label(self.crosshair_multi_mode, t.crosshair_mode_multi)
+                                .clicked()
+                            {
+                                self.crosshair_multi_mode = true;
+                                ui.close_menu();
+                            }
+                        })
+                        .response
+                        .on_hover_text(t.crosshair_mode_hint);
                     });
-                    if self.new_profile_scope_mode == 1 {
+                    if self.new_profile_scope_mode != 2
+                        && (self.crosshair_multi_mode || !self.new_profile_extra_exes.is_empty())
+                    {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(t.modal_multi_exe).size(11.5).color(pal.text_muted));
@@ -5050,6 +5136,13 @@ impl YumeKeyApp {
                             if ui.small_button(t.modal_btn_add).clicked() {
                                 let v = self.extra_exe_draft.trim().to_string();
                                 if !v.is_empty() && !self.new_profile_extra_exes.contains(&v) {
+                                    self.new_profile_undo.push((
+                                        self.new_profile_name.clone(),
+                                        self.new_profile_exe.clone(),
+                                        self.new_profile_extra_exes.clone(),
+                                        self.new_profile_scope_mode,
+                                    ));
+                                    self.new_profile_scope_mode = 1;
                                     self.new_profile_extra_exes.push(v);
                                     self.extra_exe_draft.clear();
                                 }
@@ -5074,6 +5167,12 @@ impl YumeKeyApp {
                                 }
                             });
                             if let Some(i) = rm_idx {
+                                self.new_profile_undo.push((
+                                    self.new_profile_name.clone(),
+                                    self.new_profile_exe.clone(),
+                                    self.new_profile_extra_exes.clone(),
+                                    self.new_profile_scope_mode,
+                                ));
                                 self.new_profile_extra_exes.remove(i);
                             }
                         }
@@ -5107,10 +5206,17 @@ impl YumeKeyApp {
                                                     )
                                                     .changed()
                                                 {
+                                                    self.new_profile_undo.push((
+                                                        self.new_profile_name.clone(),
+                                                        self.new_profile_exe.clone(),
+                                                        self.new_profile_extra_exes.clone(),
+                                                        self.new_profile_scope_mode,
+                                                    ));
                                                     if chk && !selected {
                                                         if self.new_profile_exe.is_empty() {
                                                             self.new_profile_exe = exe.clone();
                                                         } else {
+                                                            self.new_profile_scope_mode = 1;
                                                             self.new_profile_extra_exes
                                                                 .push(exe.clone());
                                                         }
@@ -5151,7 +5257,7 @@ impl YumeKeyApp {
                                         .unwrap_or(&exe)
                                         .to_string()
                                 } else {
-                                    format!("Profile {}", self.profiles.len() + 1)
+                                    format!("{} {}", t.default_profile_prefix, self.profiles.len() + 1)
                                 }
                             } else {
                                 self.new_profile_name.trim().to_string()
@@ -5163,7 +5269,7 @@ impl YumeKeyApp {
                                 prof.scope = ScopeMode::Process {
                                     process_name: exe.clone(),
                                     window_title: String::new(),
-                                    extra_processes: if self.new_profile_scope_mode == 1 {
+                                    extra_processes: if self.new_profile_scope_mode != 2 {
                                         self.new_profile_extra_exes.clone()
                                     } else {
                                         Vec::new()
@@ -5302,27 +5408,47 @@ impl YumeKeyApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.set_min_width(360.0);
+                    ui.set_min_width(370.0);
                     let mut scope_changed = false;
 
-                    // Unified 3-mode selector: 單項 | 多項 | 正則式
+                    let ctrl_z = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z));
+                    if ctrl_z {
+                        if let Some((n, e, sc, m)) = self.rename_profile_undo.pop() {
+                            self.rename_draft = n;
+                            self.profile.saved_target_exe = e;
+                            self.profile.scope = sc;
+                            self.rename_scope_mode = m;
+                            scope_changed = true;
+                        }
+                    }
+
+                    // Simplified 2-mode selector: Standard | Regex + Undo button
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(t.modal_match_mode).size(11.5).color(pal.text_muted));
-                        let prev_mode = self.rename_scope_mode;
-                        ui.selectable_value(&mut self.rename_scope_mode, 0, t.modal_mode_single);
-                        ui.selectable_value(&mut self.rename_scope_mode, 1, t.modal_mode_multi);
-                        ui.selectable_value(&mut self.rename_scope_mode, 2, t.modal_mode_regex);
-                        if prev_mode != self.rename_scope_mode {
-                            if let ScopeMode::Process {
-                                extra_processes,
-                                use_regex,
-                                ..
-                            } = &mut self.profile.scope
-                            {
-                                *use_regex = self.rename_scope_mode == 2;
-                                if self.rename_scope_mode == 0 {
-                                    extra_processes.clear();
-                                }
+                        let is_re = self.rename_scope_mode == 2;
+                        if ui.selectable_label(!is_re, t.modal_mode_standard).clicked() && is_re {
+                            self.rename_profile_undo.push((
+                                self.rename_draft.clone(),
+                                self.profile.saved_target_exe.clone(),
+                                self.profile.scope.clone(),
+                                self.rename_scope_mode,
+                            ));
+                            self.rename_scope_mode = if self.crosshair_multi_mode { 1 } else { 0 };
+                            if let ScopeMode::Process { use_regex, .. } = &mut self.profile.scope {
+                                *use_regex = false;
+                                scope_changed = true;
+                            }
+                        }
+                        if ui.selectable_label(is_re, t.modal_mode_regex).clicked() && !is_re {
+                            self.rename_profile_undo.push((
+                                self.rename_draft.clone(),
+                                self.profile.saved_target_exe.clone(),
+                                self.profile.scope.clone(),
+                                self.rename_scope_mode,
+                            ));
+                            self.rename_scope_mode = 2;
+                            if let ScopeMode::Process { use_regex, .. } = &mut self.profile.scope {
+                                *use_regex = true;
                                 scope_changed = true;
                             }
                         }
@@ -5339,6 +5465,24 @@ impl YumeKeyApp {
                                 self.show_regex_help_modal = true;
                             }
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.rename_profile_undo.is_empty(),
+                                    egui::Button::new("↩").small(),
+                                )
+                                .on_hover_text(t.modal_undo_tip)
+                                .clicked()
+                            {
+                                if let Some((n, e, sc, m)) = self.rename_profile_undo.pop() {
+                                    self.rename_draft = n;
+                                    self.profile.saved_target_exe = e;
+                                    self.profile.scope = sc;
+                                    self.rename_scope_mode = m;
+                                    scope_changed = true;
+                                }
+                            }
+                        });
                     });
                     ui.add_space(4.0);
 
@@ -5383,10 +5527,29 @@ impl YumeKeyApp {
                         if drag_w.is_pointer_button_down_on() {
                             self.start_drag(DragMode::TargetWindow);
                         }
+                        ui.menu_button("▾", |ui| {
+                            if ui
+                                .selectable_label(!self.crosshair_multi_mode, t.crosshair_mode_single)
+                                .clicked()
+                            {
+                                self.crosshair_multi_mode = false;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .selectable_label(self.crosshair_multi_mode, t.crosshair_mode_multi)
+                                .clicked()
+                            {
+                                self.crosshair_multi_mode = true;
+                                ui.close_menu();
+                            }
+                        })
+                        .response
+                        .on_hover_text(t.crosshair_mode_hint);
                     });
 
-                    // Multi-exe panel (shown when 多項 mode is active)
-                    if self.rename_scope_mode == 1 {
+                    // Multi-exe panel (shown in Standard mode when Multi crosshair mode is active or extra_processes is non-empty)
+                    let has_extra = matches!(&self.profile.scope, ScopeMode::Process { extra_processes, .. } if !extra_processes.is_empty());
+                    if self.rename_scope_mode != 2 && (self.crosshair_multi_mode || has_extra) {
                         if let ScopeMode::Process {
                             process_name,
                             extra_processes,
@@ -5408,6 +5571,17 @@ impl YumeKeyApp {
                                 if ui.small_button(t.modal_btn_add).clicked() {
                                     let v = self.extra_exe_draft.trim().to_string();
                                     if !v.is_empty() && !extra_processes.contains(&v) {
+                                        self.rename_profile_undo.push((
+                                            self.rename_draft.clone(),
+                                            self.profile.saved_target_exe.clone(),
+                                            ScopeMode::Process {
+                                                process_name: process_name.clone(),
+                                                window_title: String::new(),
+                                                extra_processes: extra_processes.clone(),
+                                                use_regex: false,
+                                            },
+                                            self.rename_scope_mode,
+                                        ));
                                         extra_processes.push(v);
                                         self.extra_exe_draft.clear();
                                         scope_changed = true;
@@ -5437,6 +5611,17 @@ impl YumeKeyApp {
                                     }
                                 });
                                 if let Some(i) = rm_idx {
+                                    self.rename_profile_undo.push((
+                                        self.rename_draft.clone(),
+                                        self.profile.saved_target_exe.clone(),
+                                        ScopeMode::Process {
+                                            process_name: process_name.clone(),
+                                            window_title: String::new(),
+                                            extra_processes: extra_processes.clone(),
+                                            use_regex: false,
+                                        },
+                                        self.rename_scope_mode,
+                                    ));
                                     extra_processes.remove(i);
                                     scope_changed = true;
                                 }

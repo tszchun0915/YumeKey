@@ -1230,16 +1230,34 @@ impl YumeKeyApp {
                                                                 hold_ms,
                                                                 release_ms,
                                                             } => {
+                                                                let is_missing = !binding_names
+                                                                    .iter()
+                                                                    .any(|bn| bn == action_name);
                                                                 ui.label(
                                                                     RichText::new(t.step_game_key)
                                                                         .size(12.0)
-                                                                        .color(pal.dot_on),
+                                                                        .color(if is_missing {
+                                                                            pal.dot_off
+                                                                        } else {
+                                                                            pal.dot_on
+                                                                        }),
                                                                 );
+                                                                let sel_text = if is_missing {
+                                                                    RichText::new(format!(
+                                                                        "⚠ {}",
+                                                                        action_name
+                                                                    ))
+                                                                    .color(pal.dot_off)
+                                                                } else {
+                                                                    RichText::new(
+                                                                        action_name.as_str(),
+                                                                    )
+                                                                };
                                                                 let cb = egui::ComboBox::from_id_salt(
                                                                     format!("named_{}_{}", ridx, sidx),
                                                                 )
-                                                                .selected_text(action_name.as_str())
-                                                                .width(82.0)
+                                                                .selected_text(sel_text)
+                                                                .width(88.0)
                                                                 .show_ui(ui, |ui| {
                                                                     for bn in &binding_names {
                                                                         changed |= ui
@@ -1251,6 +1269,11 @@ impl YumeKeyApp {
                                                                             .changed();
                                                                     }
                                                                 });
+                                                                if is_missing {
+                                                                    cb.response.clone().on_hover_text(
+                                                                        t.step_game_key_missing_tip,
+                                                                    );
+                                                                }
                                                                 if cb.response.clicked() || cb.response.hovered() {
                                                                     child_hit = true;
                                                                 }
