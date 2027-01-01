@@ -69,6 +69,7 @@ pub struct EngineState {
     pub capture_mods_alt: bool,
     pub capture_main_vk: Option<u32>,
     pub capture_last_mod_vk: Option<u32>,
+    pub capture_swallow_until_up: HashSet<u32>,
     pub captured_combo: Option<KeyCombo>,
     // Operation Recorder (#1, #7, #15: optional feature toggle)
     pub recorder_enabled: bool,
@@ -130,6 +131,7 @@ impl EngineState {
             capture_mods_alt: false,
             capture_main_vk: None,
             capture_last_mod_vk: None,
+            capture_swallow_until_up: HashSet::new(),
             captured_combo: None,
             recorder_enabled: false,
             recording: false,
@@ -417,6 +419,7 @@ impl MacroEngine {
     pub fn start_capture(&self) {
         if let Ok(mut s) = self.state.lock() {
             s.reset_capture_buffers();
+            s.capture_swallow_until_up.clear();
             s.capturing_key = true;
             s.capture_started_at = Some(Instant::now());
             s.captured_combo = None;
@@ -2145,6 +2148,9 @@ fn process_capture_event(s: &mut EngineState, vk: u32, is_down: bool) {
     let is_alt = vk == VK_MENU as u32 || vk == VK_LMENU as u32 || vk == VK_RMENU as u32;
     if is_down {
         s.capture_keys_down.insert(vk);
+        // Track every key pressed during capture so its UP event is STILL swallowed even after capture finishes
+        // (prevents Win Start Menu / Win combos / Alt menu bar from ever popping up!).
+        s.capture_swallow_until_up.insert(vk);
         if is_ctrl {
             s.capture_mods_ctrl = true;
             s.capture_last_mod_vk = Some(vk);
@@ -2155,28 +2161,28 @@ fn process_capture_event(s: &mut EngineState, vk: u32, is_down: bool) {
             s.capture_mods_alt = true;
             s.capture_last_mod_vk = Some(vk);
         } else {
-            s.capture_main_vk = Some(vk);
-        }
-    } else {
-        s.capture_keys_down.remove(&vk);
-        let has_something = s.capture_main_vk.is_some() || s.capture_last_mod_vk.is_some();
-        if s.capture_keys_down.is_empty() && has_something {
-            let combo = if let Some(main_vk) = s.capture_main_vk {
-                KeyCombo {
-                    ctrl: s.capture_mods_ctrl,
-                    shift: s.capture_mods_shift,
-                    alt: s.capture_mods_alt,
-                    key: KeyCode::from_vk(main_vk),
-                }
-            } else if let Some(mod_vk) = s.capture_last_mod_vk {
-                // Preserves exact Left/Right modifier (LCtrl/RCtrl/LAlt/RAlt/LShift/RShift #10)
-                KeyCombo::single(KeyCode::from_vk(mod_vk))
-            } else {
-                KeyCombo::single(KeyCode::from_vk(vk))
+            // Instant 1-press capture for any non-modifier key (A-Z, F1-F12, Win, Space, arrows, etc.)!
+            // Modifiers currently held down are combined cleanly (e.g. Ctrl+F1, Alt+F1).
+            let combo = KeyCombo {
+                ctrl: s.capture_mods_ctrl,
+                shift: s.capture_mods_shift,
+                alt: s.capture_mods_alt,
+                key: KeyCode::from_vk(vk),
             };
             s.captured_combo = Some(combo);
             s.capturing_key = false;
             s.reset_capture_buffers();
+        }
+    } else {
+        s.capture_keys_down.remove(&vk);
+        s.capture_swallow_until_up.remove(&vk);
+        // Pure modifier tap (e.g. LCtrl / LShift / LAlt alone) commits cleanly on release
+        if let Some(mod_vk) = s.capture_last_mod_vk {
+            if s.capture_keys_down.is_empty() {
+                s.captured_combo = Some(KeyCombo::single(KeyCode::from_vk(mod_vk)));
+                s.capturing_key = false;
+                s.reset_capture_buffers();
+            }
         }
     }
 }
@@ -2299,8 +2305,13 @@ fn record_key_edge(s: &mut EngineState, vk: u32, is_down: bool) {
 }
 
 fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
-    // Global Profile Switch Hotkeys (#24, #25)
-    check_profile_switch_hotkeys(s, vk, ctrl, shift, alt);
+    // Tier-1: Global Profile Switch Hotkeys (#24, #25) — highest priority over macro triggers
+    if check_profile_switch_hotkeys(s, vk, ctrl, shift, alt) {
+        if alt || ctrl || shift {
+            s.bypass_until_mod_up = true;
+        }
+        return true;
+    }
 
     // Record hotkey (only active when both recorder_enabled and record_hotkey_enabled are ON)
     if s.recorder_enabled
@@ -2420,7 +2431,10 @@ fn handle_key_press_edge(s: &mut EngineState, vk: u32, ctrl: bool, shift: bool, 
         for rule in s.active_rules_and_bindings().0 {
             if rule.enabled
                 && !matches!(rule.trigger_mode, TriggerMode::Hold)
-                && rule.trigger.matches(vk, ctrl, shift, alt)
+                && rule.trigger.key.matches_vk(vk)
+                && (!rule.trigger.ctrl || ctrl)
+                && (!rule.trigger.shift || shift)
+                && (!rule.trigger.alt || alt)
             {
                 matched_triggers.push((rule.id.clone(), rule.trigger_mode));
             }
@@ -2624,18 +2638,27 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         let mut reinject_safe_tab = false;
         let mut reinject_alt_tab_switch = false;
         let mut release_switch_lalt = false;
+        let mut reinject_alt_f4 = false;
+        let mut reinject_ctrl_shift_esc = false;
         let mut swallow_event = false;
 
         if let Some(state_arc) = GLOBAL_STATE.get() {
             if let Ok(mut s) = state_arc.lock() {
                 s.last_kb_hook_at = Some(Instant::now());
 
-                // Capture mode swallows ALL keys including Alt+Space so Windows menus never pop up (#12!)
+                // Capture mode swallows ALL keys including Win / Win+combos / Alt+Space so Windows never interrupts!
                 if s.capturing_key {
                     if is_down {
                         process_capture_event(&mut s, vk, true);
                     } else if is_up {
                         process_capture_event(&mut s, vk, false);
+                    }
+                    return 1;
+                }
+                // Swallow matching UP (and key-repeat DOWN) of any key captured moments ago (critical for LWin/RWin/Alt!)
+                if s.capture_swallow_until_up.contains(&vk) {
+                    if is_up {
+                        s.capture_swallow_until_up.remove(&vk);
                     }
                     return 1;
                 }
@@ -2680,18 +2703,26 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     }
                 }
 
-                // Release BYPASS_ALT_TAB_SWITCH & bypass_until_mod_up immediately when physical Alt
-                // itself is released (never on Tab UP!), so Hold Alt + Tab/Tab/Tab keeps switching!
+                // Release BYPASS_ALT_TAB_SWITCH & bypass_until_mod_up immediately when physical Alt/Ctrl/Win
+                // is released (never on Tab/F4/Esc UP!), so Hold Alt + Tab/Tab/Tab keeps switching!
                 let is_alt_vk =
                     vk == VK_LMENU as u32 || vk == VK_RMENU as u32 || vk == VK_MENU as u32;
+                let is_ctrl_vk =
+                    vk == VK_LCONTROL as u32 || vk == VK_RCONTROL as u32 || vk == VK_CONTROL as u32;
                 if is_up && is_alt_vk && !has_alt(&s.physical_down) {
                     if INJECTED_SWITCH_LALT.swap(false, Ordering::Relaxed) {
                         release_switch_lalt = true;
                     }
                     BYPASS_ALT_TAB_SWITCH.store(false, Ordering::SeqCst);
-                    if s.bypass_until_mod_up && !ctrl {
-                        s.bypass_until_mod_up = false;
-                    }
+                }
+                if is_up
+                    && (is_alt_vk || is_ctrl_vk || is_vk_win(vk))
+                    && s.bypass_until_mod_up
+                    && !has_alt(&s.physical_down)
+                    && !has_ctrl(&s.physical_down)
+                    && !s.physical_down.iter().any(|&k| is_vk_win(k))
+                {
+                    s.bypass_until_mod_up = false;
                 }
 
                 // Sync lock-free flag for INJECTED_MAGIC & send_key safe-Tab wrapper
@@ -2736,7 +2767,11 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                                     && s.active_rules_and_bindings()
                                         .0
                                         .iter()
-                                        .any(|r| r.enabled && r.trigger.key == KeyCode::Tab);
+                                        .any(|r| {
+                                            r.enabled
+                                                && !r.passthrough_trigger
+                                                && r.trigger.key == KeyCode::Tab
+                                        });
                                 if !tab_has_macro {
                                     reinject_safe_tab = true;
                                 }
@@ -2764,8 +2799,55 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                         }
                     }
 
+                    // Tier-1: Alt+F4 (Close Window) — per-profile allow_alt_f4 (default true)
                     if !swallow_event
                         && !reinject_alt_tab_switch
+                        && vk == VK_F4 as u32
+                        && phys_alt
+                    {
+                        if g.allow_alt_f4 {
+                            s.bypass_until_mod_up = true;
+                            BYPASS_ALT_TAB_SWITCH.store(true, Ordering::SeqCst);
+                            if is_down {
+                                reinject_alt_f4 = true;
+                            } else {
+                                return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+                            }
+                        } else {
+                            if is_down {
+                                s.last_event = "已攔截 Alt+F4".into();
+                            }
+                            swallow_event = true;
+                        }
+                    }
+
+                    // Tier-1: Ctrl+Shift+Esc (Task Manager) — per-profile allow_ctrl_shift_esc (default true)
+                    if !swallow_event
+                        && !reinject_alt_tab_switch
+                        && !reinject_alt_f4
+                        && kbd.vkCode == VK_ESCAPE as u32
+                        && ctrl
+                        && shift
+                    {
+                        if g.allow_ctrl_shift_esc {
+                            s.bypass_until_mod_up = true;
+                            if is_down {
+                                reinject_ctrl_shift_esc = true;
+                            } else {
+                                return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+                            }
+                        } else {
+                            if is_down {
+                                s.last_event = "已攔截 Ctrl+Shift+Esc".into();
+                            }
+                            swallow_event = true;
+                        }
+                    }
+
+                    if !swallow_event
+                        && !reinject_alt_tab_switch
+                        && !reinject_alt_f4
+                        && !reinject_ctrl_shift_esc
                         && kbd.vkCode == VK_ESCAPE as u32
                         && (alt || ctrl)
                     {
@@ -2774,7 +2856,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                                 if is_down {
                                     s.last_event = "已攔截 Alt/Ctrl+Esc".into();
                                 }
-                                return 1;
+                                swallow_event = true;
                             }
                             GuardMode::Allow => {
                                 s.bypass_until_mod_up = true;
@@ -2785,38 +2867,43 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     }
                 }
 
-                if !swallow_event && !reinject_alt_tab_switch {
-                    // Suppress native CapsLock toggle OR Win Start Menu when used as an active macro trigger (#11, #21)
-                    let swallow_special = s.master_enabled
+                if !swallow_event
+                    && !reinject_alt_tab_switch
+                    && !reinject_alt_f4
+                    && !reinject_ctrl_shift_esc
+                {
+                    // Tier-2: Uniform trigger swallowing for all enabled rules with !passthrough_trigger (default).
+                    // Check modifier constraints only when the rule requires them so modifier-only triggers (LAlt/LShift/LCtrl) match cleanly.
+                    let swallow_trigger = s.master_enabled
                         && !s.paused
                         && !s.macros_paused_by_typing()
                         && !s.bypass_until_mod_up
                         && s.target_matched
                         && {
                             let active_rules = s.active_rules_and_bindings().0;
-                            (vk == VK_CAPITAL as u32
-                                && active_rules
-                                    .iter()
-                                    .any(|r| r.enabled && r.trigger.key == KeyCode::CapsLock))
-                                || (is_vk_win(vk)
-                                    && active_rules
-                                        .iter()
-                                        .any(|r| r.enabled && r.trigger.key.matches_vk(vk)))
+                            active_rules.iter().any(|r| {
+                                r.enabled
+                                    && !r.passthrough_trigger
+                                    && r.trigger.key.matches_vk(vk)
+                                    && (!r.trigger.ctrl || ctrl)
+                                    && (!r.trigger.shift || shift)
+                                    && (!r.trigger.alt || phys_alt)
+                            })
                         };
 
                     if is_down && !was_down {
-                        if handle_key_press_edge(&mut s, vk, ctrl, shift, phys_alt) || swallow_special {
-                            return 1;
+                        if handle_key_press_edge(&mut s, vk, ctrl, shift, phys_alt) || swallow_trigger {
+                            swallow_event = true;
                         }
                     } else if is_up && s.recording {
                         if !s.profile.record_hotkey.matches(vk, ctrl, shift, alt) {
                             record_key_edge(&mut s, vk, false);
                         }
-                        if swallow_special {
-                            return 1;
+                        if swallow_trigger {
+                            swallow_event = true;
                         }
-                    } else if swallow_special {
-                        return 1;
+                    } else if swallow_trigger {
+                        swallow_event = true;
                     }
                 }
             }
@@ -2840,6 +2927,58 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     make_kbd_input(VK_LMENU, true, true, false, INJECTED_SAFE_TAB_MAGIC),
                     make_kbd_input(VK_TAB, true, true, false, INJECTED_SAFE_TAB_MAGIC),
                 ];
+                SendInput(
+                    batch.len() as u32,
+                    batch.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                );
+                return 1;
+            }
+            drop(_guard);
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
+
+        if reinject_alt_f4 {
+            let _guard = SEND_INPUT_LOCK.lock().ok();
+            let alt_still_down =
+                alt_flag && (is_async_down(VK_LMENU as u32) || is_async_down(VK_RMENU as u32));
+            if !alt_still_down {
+                INJECTED_SWITCH_LALT.store(true, Ordering::Relaxed);
+                let batch = [
+                    make_kbd_input(VK_LMENU, true, true, false, INJECTED_SAFE_TAB_MAGIC),
+                    make_kbd_input(VK_F4, true, true, false, INJECTED_SAFE_TAB_MAGIC),
+                ];
+                SendInput(
+                    batch.len() as u32,
+                    batch.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                );
+                return 1;
+            }
+            drop(_guard);
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
+
+        if reinject_ctrl_shift_esc {
+            let _guard = SEND_INPUT_LOCK.lock().ok();
+            let ctrl_down = is_async_down(VK_LCONTROL as u32) || is_async_down(VK_RCONTROL as u32);
+            let shift_down = is_async_down(VK_LSHIFT as u32) || is_async_down(VK_RSHIFT as u32);
+            if !ctrl_down || !shift_down {
+                let mut batch: Vec<INPUT> = Vec::with_capacity(6);
+                if !ctrl_down {
+                    batch.push(make_kbd_input(VK_LCONTROL, true, true, false, INJECTED_SAFE_TAB_MAGIC));
+                }
+                if !shift_down {
+                    batch.push(make_kbd_input(VK_LSHIFT, true, true, false, INJECTED_SAFE_TAB_MAGIC));
+                }
+                batch.push(make_kbd_input(VK_ESCAPE, true, true, false, INJECTED_SAFE_TAB_MAGIC));
+                batch.push(make_kbd_input(VK_ESCAPE, false, true, false, INJECTED_SAFE_TAB_MAGIC));
+                if !shift_down {
+                    batch.push(make_kbd_input(VK_LSHIFT, false, true, false, INJECTED_SAFE_TAB_MAGIC));
+                }
+                if !ctrl_down {
+                    batch.push(make_kbd_input(VK_LCONTROL, false, true, false, INJECTED_SAFE_TAB_MAGIC));
+                }
                 SendInput(
                     batch.len() as u32,
                     batch.as_ptr(),
@@ -2990,15 +3129,34 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                         }
                     }
 
+                    let ctrl = has_ctrl(&s.physical_down);
+                    let shift = has_shift(&s.physical_down);
+                    let phys_alt = has_alt(&s.physical_down);
+                    let swallow_mouse_trigger = vk != VK_LBUTTON as u32
+                        && s.master_enabled
+                        && !s.paused
+                        && !s.macros_paused_by_typing()
+                        && !s.bypass_until_mod_up
+                        && s.target_matched
+                        && {
+                            let active_rules = s.active_rules_and_bindings().0;
+                            active_rules.iter().any(|r| {
+                                r.enabled
+                                    && !r.passthrough_trigger
+                                    && r.trigger.key.matches_vk(vk)
+                                    && (!r.trigger.ctrl || ctrl)
+                                    && (!r.trigger.shift || shift)
+                                    && (!r.trigger.alt || phys_alt)
+                            })
+                        };
                     if is_down && !was_down {
-                        let ctrl = has_ctrl(&s.physical_down);
-                        let shift = has_shift(&s.physical_down);
-                        let phys_alt = has_alt(&s.physical_down);
                         let handled_hotkey = handle_key_press_edge(&mut s, vk, ctrl, shift, phys_alt);
                         // Never swallow Left Click so UI/game clicking can never get locked out
-                        if handled_hotkey && vk != VK_LBUTTON as u32 {
+                        if (handled_hotkey || swallow_mouse_trigger) && vk != VK_LBUTTON as u32 {
                             return 1;
                         }
+                    } else if swallow_mouse_trigger {
+                        return 1;
                     }
                 }
             }
@@ -3435,6 +3593,7 @@ fn reconcile_keys_after_macro(
     aborted: bool,
 ) {
     let mut final_macro_state: HashMap<KeyCode, bool> = HashMap::new();
+    let mut needs_break_gap = false;
     for st in steps {
         if !st.enabled {
             continue;
@@ -3443,6 +3602,7 @@ fn reconcile_keys_after_macro(
             MacroAction::NamedTap {
                 action_name,
                 press_mode,
+                release_ms,
                 ..
             } => {
                 if let Some(kb) = bindings.iter().find(|b| b.name == *action_name) {
@@ -3451,26 +3611,40 @@ fn reconcile_keys_after_macro(
                         final_macro_state.insert(k, matches!(press_mode, PressMode::Down));
                     }
                 }
+                needs_break_gap = matches!(press_mode, PressMode::Up) && *release_ms < 16;
             }
             MacroAction::KeyTap {
-                combo, press_mode, ..
+                combo,
+                press_mode,
+                release_ms,
+                ..
             } => {
                 let k = combo.key;
                 if !k.is_mouse() {
                     final_macro_state.insert(k, matches!(press_mode, PressMode::Down));
                 }
+                needs_break_gap = matches!(press_mode, PressMode::Up) && *release_ms < 16;
             }
             MacroAction::KeyDown { combo } => {
                 if !combo.key.is_mouse() {
                     final_macro_state.insert(combo.key, true);
                 }
+                needs_break_gap = false;
             }
             MacroAction::KeyUp { combo } => {
                 if !combo.key.is_mouse() {
                     final_macro_state.insert(combo.key, false);
                 }
+                needs_break_gap = true;
             }
-            _ => {}
+            MacroAction::Delay { ms, .. } => {
+                if *ms >= 16 {
+                    needs_break_gap = false;
+                }
+            }
+            _ => {
+                needs_break_gap = false;
+            }
         }
     }
     if final_macro_state.is_empty() {
@@ -3488,6 +3662,7 @@ fn reconcile_keys_after_macro(
         return;
     };
 
+    let mut slept_break_gap = false;
     for (key, left_down) in final_macro_state {
         if BYPASS_ALT_TAB_SWITCH.load(Ordering::Relaxed)
             && matches!(key, KeyCode::Alt | KeyCode::LAlt | KeyCode::RAlt | KeyCode::Tab)
@@ -3498,7 +3673,12 @@ fn reconcile_keys_after_macro(
             || (matches!(key, KeyCode::Alt | KeyCode::LAlt | KeyCode::RAlt)
                 && is_async_down(key.to_vk()));
         if phys_held && !left_down && !aborted {
-            // User is still physically holding this key -> hand control back immediately!
+            // If macro just released this key with <16ms wait (e.g. Break Dash `煞跳`),
+            // guarantee a 1-frame (16ms) release window before seamlessly handing control back!
+            if needs_break_gap && !slept_break_gap {
+                thread::sleep(Duration::from_millis(16));
+                slept_break_gap = true;
+            }
             send_key(key, true, use_scancode);
         } else if !phys_held && (left_down || aborted) {
             // User is NOT holding this key -> make sure it is cleanly released (especially if aborted mid-combo)!

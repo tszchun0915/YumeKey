@@ -621,6 +621,9 @@ pub struct MacroRule {
     pub enabled: bool,
     pub trigger: KeyCombo,
     pub trigger_mode: TriggerMode,
+    /// When false (default), physical trigger key is swallowed so the game does not receive the raw key.
+    #[serde(default)]
+    pub passthrough_trigger: bool,
     #[serde(default)]
     pub interval: DelayMode,
     #[serde(default)]
@@ -696,6 +699,10 @@ pub struct GameGuardConfig {
     #[serde(default)]
     pub alt_esc: GuardMode,
     #[serde(default = "default_true")]
+    pub allow_alt_f4: bool,
+    #[serde(default = "default_true")]
+    pub allow_ctrl_shift_esc: bool,
+    #[serde(default = "default_true")]
     pub use_scancode: bool,
 }
 
@@ -714,6 +721,8 @@ impl Default for GameGuardConfig {
             allow_win_combos: true,
             alt_tab: GuardMode::Default,
             alt_esc: GuardMode::Default,
+            allow_alt_f4: true,
+            allow_ctrl_shift_esc: true,
             use_scancode: true,
         }
     }
@@ -817,9 +826,39 @@ impl MacroProfile {
         }
         let trimmed = out.trim();
         if trimmed.is_empty() {
-            "profile".to_string()
+            return "profile".to_string();
+        }
+        let cleaned = trimmed.replace(' ', "_");
+        let upper = cleaned.to_ascii_uppercase();
+        let is_reserved = matches!(
+            upper.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        );
+        if is_reserved {
+            format!("profile_{}", cleaned)
         } else {
-            trimmed.replace(' ', "_")
+            cleaned
         }
     }
 }
@@ -1061,10 +1100,21 @@ pub fn ensure_dirs_and_defaults() -> (AppSettings, Vec<(String, MacroProfile)>) 
     (settings, profiles)
 }
 
+fn atomic_write_string(path: &Path, content: &str) -> Result<(), String> {
+    let tmp = path.with_extension("json.tmp");
+    if fs::write(&tmp, content).is_ok() {
+        if fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    fs::write(path, content).map_err(|e| e.to_string())
+}
+
 pub fn save_settings(settings: &AppSettings) {
     let _ = fs::create_dir_all(app_data_dir());
     if let Ok(json) = serde_json::to_string_pretty(settings) {
-        let _ = fs::write(settings_path(), json);
+        let _ = atomic_write_string(&settings_path(), &json);
     }
 }
 
@@ -1116,7 +1166,7 @@ pub fn save_profile(filename: &str, profile: &MacroProfile) -> Result<(), String
     let pdir = profiles_dir();
     let _ = fs::create_dir_all(&pdir);
     let json = serde_json::to_string_pretty(profile).map_err(|e| e.to_string())?;
-    fs::write(pdir.join(filename), json).map_err(|e| e.to_string())
+    atomic_write_string(&pdir.join(filename), &json)
 }
 
 pub fn delete_profile(filename: &str) -> Result<(), String> {
@@ -1184,6 +1234,7 @@ mod tests {
             enabled: true,
             trigger: KeyCombo::single(KeyCode::F1),
             trigger_mode: TriggerMode::Once,
+            passthrough_trigger: false,
             interval: DelayMode::Fixed { ms: 0 },
             steps: vec![MacroStep::new(MacroAction::NamedTap {
                 action_name: "右方".into(),

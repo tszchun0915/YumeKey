@@ -34,6 +34,7 @@ pub(super) enum MacroSubTab {
     List,
     Keybinds,
     Editor,
+    Guard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1594,6 +1595,7 @@ impl YumeKeyApp {
                 enabled: true,
                 trigger: KeyCombo::single(KeyCode::F1),
                 trigger_mode: TriggerMode::Once,
+                passthrough_trigger: false,
                 interval: DelayMode::Fixed { ms: 0 },
                 steps: rec_steps,
             });
@@ -2022,7 +2024,93 @@ impl eframe::App for YumeKeyApp {
             };
 
         self.poll_async(ctx, master_on);
-        ctx.request_repaint_after(Duration::from_millis(40));
+        let repaint_ms = if self.capture_target.is_some() { 12 } else { 40 };
+        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
+
+        // Basic Window Keyboard Navigation (Tab / Shift+Tab / Left / Right / Enter / Esc)
+        // Active only when not typing in a text box, not capturing a key, and no modal is open.
+        let any_modal = self.show_update_modal
+            || self.show_rename_modal
+            || self.show_delete_profile_modal
+            || self.pending_merge.is_some()
+            || self.show_clicker_rename_modal
+            || self.show_new_clicker_modal
+            || self.show_delete_clicker_modal
+            || self.show_consolidate_modal
+            || self.rename_rule_modal.is_some()
+            || self.show_new_profile_modal
+            || self.show_regex_help_modal
+            || self.confirm_delete_macros.is_some()
+            || self.step_comment_target.is_some();
+        if !any_modal && self.capture_target.is_none() && !ctx.wants_keyboard_input() {
+            let (tab_next, tab_prev, nav_left, nav_right, nav_enter, nav_esc) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Tab) && !i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.alt,
+                    i.key_pressed(egui::Key::Tab) && i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.alt,
+                    i.key_pressed(egui::Key::ArrowLeft) && !i.modifiers.ctrl && !i.modifiers.alt,
+                    i.key_pressed(egui::Key::ArrowRight) && !i.modifiers.ctrl && !i.modifiers.alt,
+                    i.key_pressed(egui::Key::Enter) && !i.modifiers.ctrl && !i.modifiers.alt,
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+
+            if tab_next || tab_prev {
+                let dir: isize = if tab_next { 1 } else { -1 };
+                match self.tab {
+                    SurfaceTab::Macro => {
+                        let subs = [
+                            MacroSubTab::List,
+                            MacroSubTab::Keybinds,
+                            MacroSubTab::Editor,
+                            MacroSubTab::Guard,
+                        ];
+                        let cur = subs.iter().position(|s| *s == self.macro_sub).unwrap_or(0) as isize;
+                        let nxt = (cur + dir).rem_euclid(subs.len() as isize) as usize;
+                        self.macro_sub = subs[nxt];
+                    }
+                    SurfaceTab::Settings => {
+                        let subs = [
+                            SettingsSubTab::ThemeZoom,
+                            SettingsSubTab::SystemLang,
+                            SettingsSubTab::ToolsStartup,
+                            SettingsSubTab::Hotkeys,
+                            SettingsSubTab::Guide,
+                        ];
+                        let cur = subs.iter().position(|s| *s == self.settings_sub).unwrap_or(0) as isize;
+                        let nxt = (cur + dir).rem_euclid(subs.len() as isize) as usize;
+                        self.settings_sub = subs[nxt];
+                    }
+                    _ => {}
+                }
+            } else if nav_left || nav_right {
+                let top_tabs = [SurfaceTab::Macro, SurfaceTab::Clicker, SurfaceTab::Notes];
+                if let Some(cur) = top_tabs.iter().position(|t| *t == self.tab) {
+                    let dir: isize = if nav_right { 1 } else { -1 };
+                    let nxt = (cur as isize + dir).rem_euclid(top_tabs.len() as isize) as usize;
+                    self.tab = top_tabs[nxt];
+                }
+            } else if nav_enter {
+                if self.tab == SurfaceTab::Macro
+                    && self.macro_sub == MacroSubTab::List
+                    && !self.profile.rules.is_empty()
+                {
+                    let idx = self.sel_macros.cursor.min(self.profile.rules.len() - 1);
+                    self.selected_rule_idx = idx;
+                    self.sel_rule_items.select_only(idx);
+                    self.macro_sub = MacroSubTab::Editor;
+                }
+            } else if nav_esc {
+                if self.tab == SurfaceTab::Settings {
+                    self.tab = SurfaceTab::Macro;
+                } else if self.tab == SurfaceTab::Macro
+                    && self.macro_sub != MacroSubTab::List
+                    && self.sel_binds.selected.len() <= 1
+                    && self.sel_steps.selected.len() <= 1
+                {
+                    self.macro_sub = MacroSubTab::List;
+                }
+            }
+        }
 
         let t = self.t();
         let pal = self.pal;
@@ -2637,6 +2725,7 @@ impl eframe::App for YumeKeyApp {
                         (MacroSubTab::List, t.nav_macro),
                         (MacroSubTab::Keybinds, t.nav_keybinds),
                         (MacroSubTab::Editor, t.nav_editor),
+                        (MacroSubTab::Guard, t.nav_system_guard),
                     ] {
                         let sel = self.macro_sub == sub;
                         if ui
@@ -2900,6 +2989,7 @@ impl eframe::App for YumeKeyApp {
                     MacroSubTab::List => self.ui_macro_simple(ui),
                     MacroSubTab::Keybinds => self.ui_keybinds(ui),
                     MacroSubTab::Editor => self.ui_editor_razer(ui, recording),
+                    MacroSubTab::Guard => self.ui_system_guard(ui),
                 },
                 SurfaceTab::Clicker => self.ui_clicker(ui, clicker_on),
                 SurfaceTab::Notes => self.ui_notes(ui, ctx),
@@ -3514,6 +3604,103 @@ impl YumeKeyApp {
         if let Some(target) = cap_req {
             self.begin_capture(target);
         }
+        if changed {
+            self.sync_and_save();
+        }
+    }
+
+    fn ui_system_guard(&mut self, ui: &mut egui::Ui) {
+        let t = self.t();
+        let pal = self.pal;
+        let mut changed = false;
+
+        egui::ScrollArea::vertical()
+            .id_salt("system_guard_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                pal.card().show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(t.guard_page_title).size(15.0).strong());
+                    });
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(t.guard_page_desc).size(12.0).color(pal.text_muted));
+                    ui.add_space(10.0);
+
+                    let g = &mut self.profile.game_guard;
+
+                    // 1. Alt+Tab (synced with sidebar Lock Alt+Tab)
+                    let mut allow_alt_tab = g.alt_tab != GuardMode::Block;
+                    if ui.checkbox(&mut allow_alt_tab, RichText::new(t.guard_allow_alt_tab).strong()).changed() {
+                        g.alt_tab = if allow_alt_tab { GuardMode::Allow } else { GuardMode::Block };
+                        changed = true;
+                    }
+                    ui.indent("guard_ind_at", |ui| {
+                        ui.label(RichText::new(t.guard_allow_alt_tab_desc).size(11.5).color(pal.text_muted));
+                    });
+                    ui.add_space(8.0);
+
+                    // 2. Alt+F4 (default true)
+                    if ui.checkbox(&mut g.allow_alt_f4, RichText::new(t.guard_allow_alt_f4).strong()).changed() {
+                        changed = true;
+                    }
+                    ui.indent("guard_ind_f4", |ui| {
+                        ui.label(RichText::new(t.guard_allow_alt_f4_desc).size(11.5).color(pal.text_muted));
+                    });
+                    ui.add_space(8.0);
+
+                    // 3. Ctrl+Shift+Esc (Task Manager, default true)
+                    if ui.checkbox(&mut g.allow_ctrl_shift_esc, RichText::new(t.guard_allow_ctrl_shift_esc).strong()).changed() {
+                        changed = true;
+                    }
+                    ui.indent("guard_ind_cse", |ui| {
+                        ui.label(RichText::new(t.guard_allow_ctrl_shift_esc_desc).size(11.5).color(pal.text_muted));
+                    });
+                    ui.add_space(8.0);
+
+                    // 4. Alt+Esc / Ctrl+Esc
+                    let mut allow_alt_esc = g.alt_esc != GuardMode::Block;
+                    if ui.checkbox(&mut allow_alt_esc, RichText::new(t.guard_allow_alt_esc).strong()).changed() {
+                        g.alt_esc = if allow_alt_esc { GuardMode::Allow } else { GuardMode::Block };
+                        changed = true;
+                    }
+                    ui.indent("guard_ind_ae", |ui| {
+                        ui.label(RichText::new(t.guard_allow_alt_esc_desc).size(11.5).color(pal.text_muted));
+                    });
+                    ui.add_space(8.0);
+
+                    // 5. Single Win key
+                    let mut allow_win_key = g.win_key != GuardMode::Block;
+                    if ui.checkbox(&mut allow_win_key, RichText::new(t.guard_allow_win_key).strong()).changed() {
+                        g.win_key = if allow_win_key { GuardMode::Allow } else { GuardMode::Block };
+                        changed = true;
+                    }
+                    ui.indent("guard_ind_win", |ui| {
+                        ui.label(RichText::new(t.guard_allow_win_key_desc).size(11.5).color(pal.text_muted));
+                    });
+                    ui.add_space(8.0);
+
+                    // 6. Win combos (active when single Win key is blocked)
+                    ui.add_enabled_ui(g.win_key == GuardMode::Block, |ui| {
+                        if ui.checkbox(&mut g.allow_win_combos, RichText::new(t.guard_allow_win_combos).strong()).changed() {
+                            changed = true;
+                        }
+                        ui.indent("guard_ind_winc", |ui| {
+                            ui.label(RichText::new(t.guard_allow_win_combos_desc).size(11.5).color(pal.text_muted));
+                        });
+                    });
+
+                    ui.add_space(12.0);
+                    egui::Frame::none()
+                        .fill(pal.bg_row)
+                        .rounding(egui::Rounding::same(6.0))
+                        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                        .stroke(Stroke::new(0.75, pal.soft_border()))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(t.guard_priority_note).size(11.5).color(pal.text_muted));
+                        });
+                });
+            });
+
         if changed {
             self.sync_and_save();
         }
@@ -4599,6 +4786,9 @@ impl YumeKeyApp {
             let mut finish_close_clicked = false;
             let mut finish_relaunch_clicked = false;
 
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                open = false;
+            }
             egui::Window::new(format!("⬇ YumeKey {} Update", self.update_modal_version))
                 .open(&mut open)
                 .collapsible(false)
@@ -6207,6 +6397,9 @@ impl YumeKeyApp {
         // Regex Syntax Cheat Sheet Floating Window (#9)
         if self.show_regex_help_modal {
             let mut open = self.show_regex_help_modal;
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                open = false;
+            }
             egui::Window::new(t.regex_help_title)
                 .open(&mut open)
                 .collapsible(false)
