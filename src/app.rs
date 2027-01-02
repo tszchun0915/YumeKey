@@ -3646,7 +3646,7 @@ impl eframe::App for YumeKeyApp {
                                     "{} : {}  |  {}ms",
                                     t.set_tab_hotkeys,
                                     self.clicker.hotkey.display(),
-                                    self.clicker.interval_ms
+                                    self.clicker.default_delay_ms
                                 ))
                                 .size(11.0)
                                 .color(pal.text_muted),
@@ -7231,7 +7231,7 @@ impl YumeKeyApp {
                         let bound = key_map.get(&code);
                         let resp = ui.interact(
                             rect,
-                            ui.id().with(("km_k", code as u32, rect.min.x as i32, rect.min.y as i32)),
+                            ui.id().with(("km_k", code, rect.min.x as i32, rect.min.y as i32)),
                             egui::Sense::click(),
                         );
                         let hovered = resp.hovered();
