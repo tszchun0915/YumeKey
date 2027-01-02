@@ -164,6 +164,19 @@ impl YumeKeyApp {
             }
             self.hint_icon(ui, t.editor_sync_trig_keybind_tip);
         });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(
+                    &mut self.settings.show_passthrough_option,
+                    t.editor_show_passthrough,
+                )
+                .changed()
+            {
+                config::save_settings(&self.settings);
+            }
+            self.hint_icon(ui, t.editor_show_passthrough_tip);
+        });
 
         ui.add_space(6.0);
         ui.separator();
@@ -1416,22 +1429,44 @@ impl YumeKeyApp {
             SettingsSubTab::Guide => {
                 // Uniform card width so collapsing/expanding sections never causes uneven/jumping box widths!
                 let card_w = (ui.available_width() - 12.0).clamp(420.0, 680.0);
-                let h1 = |txt: &str| RichText::new(txt).size(14.5).strong().color(pal.text_main);
-                let h2 = |txt: &str| RichText::new(txt).size(12.8).strong().color(pal.text_main);
-                let body = |txt: &str| RichText::new(txt).size(11.5).color(pal.text_main);
+                let h1 = |txt: &str| RichText::new(txt).size(15.0).strong().color(pal.accent);
+                let h2 = |txt: &str| RichText::new(txt).size(13.0).strong().color(pal.text_main);
+                let body = |txt: &str| RichText::new(txt).size(12.0).color(pal.text_main);
                 let ex = |txt: &str| RichText::new(txt).size(11.0).color(pal.text_muted);
 
-                // Section 1: Scannable 3-Step Quick Start Card (Emergency Shortcuts live in System & Startup — no duplicate!)
-                pal.card().show(ui, |ui| {
-                    ui.set_min_width(card_w);
-                    ui.set_max_width(card_w);
-                    ui.label(h1(t.guide_quickstart_title));
-                    ui.add_space(6.0);
-                    for step_txt in [t.guide_qs_step1, t.guide_qs_step2, t.guide_qs_step3] {
-                        ui.label(body(step_txt));
-                        ui.add_space(3.0);
-                    }
-                });
+                // Section 1: Eye-catching 3-Step Quick Start Card with Accent Number Badges
+                egui::Frame::none()
+                    .fill(crate::theme::mix_color(pal.bg_card, pal.accent, if pal.is_light { 0.06 } else { 0.12 }))
+                    .stroke(Stroke::new(1.0_f32, pal.accent.linear_multiply(0.45)))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+                    .show(ui, |ui| {
+                        ui.set_min_width(card_w - 8.0);
+                        ui.set_max_width(card_w - 8.0);
+                        ui.label(RichText::new(t.guide_quickstart_title).size(15.0).strong().color(pal.accent));
+                        ui.add_space(8.0);
+                        for (idx, step_txt) in [t.guide_qs_step1, t.guide_qs_step2, t.guide_qs_step3].iter().enumerate() {
+                            let clean_txt = step_txt
+                                .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ');
+                            ui.horizontal_wrapped(|ui| {
+                                egui::Frame::none()
+                                    .fill(pal.accent)
+                                    .rounding(Rounding::same(10.0))
+                                    .inner_margin(egui::Margin::symmetric(6.0, 1.5))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{}", idx + 1))
+                                                .size(11.0)
+                                                .strong()
+                                                .color(pal.accent_fg()),
+                                        );
+                                    });
+                                ui.add_space(2.0);
+                                ui.label(RichText::new(clean_txt).size(12.5).color(pal.text_main));
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
 
                 ui.add_space(8.0);
 

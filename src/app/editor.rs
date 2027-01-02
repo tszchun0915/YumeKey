@@ -680,31 +680,33 @@ impl YumeKeyApp {
                                 changed = true;
                             }
 
-                            ui.add_space(4.0);
-                            let pt_lbl = if r.passthrough_trigger {
-                                t.trig_passthrough
-                            } else {
-                                t.trig_swallow
-                            };
-                            egui::ComboBox::from_id_salt(("rule_trig_pt", ridx))
-                                .selected_text(RichText::new(pt_lbl).size(11.5))
-                                .width(78.0)
-                                .show_ui(ui, |ui| {
-                                    if ui
-                                        .selectable_value(&mut r.passthrough_trigger, false, t.trig_swallow)
-                                        .changed()
-                                    {
-                                        changed = true;
-                                    }
-                                    if ui
-                                        .selectable_value(&mut r.passthrough_trigger, true, t.trig_passthrough)
-                                        .changed()
-                                    {
-                                        changed = true;
-                                    }
-                                })
-                                .response
-                                .on_hint_hover(show_hints, t.trig_passthrough_tip);
+                            if self.settings.show_passthrough_option {
+                                ui.add_space(4.0);
+                                let pt_lbl = if r.passthrough_trigger {
+                                    t.trig_passthrough
+                                } else {
+                                    t.trig_swallow
+                                };
+                                egui::ComboBox::from_id_salt(("rule_trig_pt", ridx))
+                                    .selected_text(RichText::new(pt_lbl).size(11.5))
+                                    .width(78.0)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_value(&mut r.passthrough_trigger, false, t.trig_swallow)
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .selectable_value(&mut r.passthrough_trigger, true, t.trig_passthrough)
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    })
+                                    .response
+                                    .on_hint_hover(show_hints, t.trig_passthrough_tip);
+                            }
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if red_delete_button(ui, t.btn_del, &pal).clicked() {
@@ -1091,16 +1093,6 @@ impl YumeKeyApp {
                                             }
                                         }
                                     });
-                            }
-
-                            if ui
-                                .checkbox(
-                                    &mut self.settings.show_step_preview,
-                                    t.editor_preview_panel,
-                                )
-                                .changed()
-                            {
-                                config::save_settings(&self.settings);
                             }
 
                             self.hint_icon(
