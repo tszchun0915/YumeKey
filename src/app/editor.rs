@@ -2,7 +2,7 @@ use super::{
     apply_visual_reorder, compute_drag_slot, insert_index_for, press_mode_selector,
     toggle_steps_game_keybinds, CaptureTarget, DragMode, ListTarget, YumeKeyApp,
 };
-use crate::config::{
+use crate::config::{ImeMode, 
     self, DelayMode, LoopMode, MacroAction, MacroRule, MacroStep, MouseActionKind, MouseButton,
     PressMode, TapRepeatMode, TriggerMode,
 };
@@ -91,8 +91,8 @@ impl YumeKeyApp {
                                             name: format!("{} {}", t.default_macro_prefix, n),
                                             note: String::new(),
                                             enabled: true,
-                                            trigger: KeyCombo::single(KeyCode::F1),
-                                            trigger_mode: TriggerMode::Hold,
+                                            trigger: KeyCombo::unbound(),
+                                            trigger_mode: TriggerMode::Once,
                                             passthrough_trigger: false,
                                             interval: DelayMode::Fixed { ms: 0 },
                                             steps: Vec::new(),
@@ -108,6 +108,13 @@ impl YumeKeyApp {
                                     self.preview_pos_ms = 0.0;
                                     self.trigger_item_highlight(ListTarget::RuleList, ins);
                                     changed = true;
+                                }
+                                if ui
+                                    .small_button(RichText::new(t.btn_keymap_view).size(11.0))
+                                    .on_hover_text(t.keymap_title)
+                                    .clicked()
+                                {
+                                    self.show_keymap_modal = !self.show_keymap_modal;
                                 }
                             });
                         });
@@ -612,6 +619,24 @@ impl YumeKeyApp {
                                 )
                                 .changed();
                             self.capture_button(ui, CaptureTarget::RuleTrigger(ridx), trig_disp);
+                            let is_cap_this = self.capture_target == Some(CaptureTarget::RuleTrigger(ridx));
+                            if !is_cap_this && !self.profile.rules[ridx].trigger.is_unbound() {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("✕").size(10.5).color(pal.text_muted))
+                                            .fill(pal.bg_row)
+                                            .stroke(Stroke::new(1.0_f32, pal.border))
+                                            .rounding(Rounding::same(5.0))
+                                            .min_size(Vec2::new(20.0, 20.0)),
+                                    )
+                                    .on_hover_text(t.tip_clear_key)
+                                    .clicked()
+                                {
+                                    self.push_undo_snapshot();
+                                    self.profile.rules[ridx].trigger = KeyCombo::unbound();
+                                    changed = true;
+                                }
+                            }
 
                             let r = &mut self.profile.rules[ridx];
                             ui.spacing_mut().item_spacing.x = 3.0;
@@ -978,6 +1003,13 @@ impl YumeKeyApp {
                                 add_steps = Some(vec![MacroStep::new(MacroAction::SendText {
                                     text: String::new(),
                                     paste_mode: true,
+                                    delay_ms: def_delay,
+                                })]);
+                            }
+                            if ui.small_button(t.editor_add_ime).clicked() {
+                                add_steps = Some(vec![MacroStep::new(MacroAction::SwitchIme {
+                                    lang_id: 0,
+                                    ime_mode: ImeMode::English,
                                     delay_ms: def_delay,
                                 })]);
                             }
@@ -2128,6 +2160,72 @@ impl YumeKeyApp {
                                                                     changed = true;
                                                                 }
                                                                 changed |= te.changed();
+                                                            }
+                                                            MacroAction::SwitchIme {
+                                                                lang_id,
+                                                                ime_mode,
+                                                                delay_ms,
+                                                            } => {
+                                                                ui.label(
+                                                                    RichText::new(t.step_ime_label)
+                                                                        .size(12.0)
+                                                                        .strong()
+                                                                        .color(pal.accent),
+                                                                );
+                                                                let installed = engine::list_installed_ime_languages();
+                                                                let cur_lang_lbl = if *lang_id == 0 {
+                                                                    t.step_ime_lang_keep.to_string()
+                                                                } else {
+                                                                    installed
+                                                                        .iter()
+                                                                        .find(|(id, _)| *id == *lang_id)
+                                                                        .map(|(_, s)| s.clone())
+                                                                        .unwrap_or_else(|| engine::ime_lang_label(*lang_id))
+                                                                };
+                                                                let cb_resp = egui::ComboBox::from_id_salt(("ime_lang", s_idx))
+                                                                    .selected_text(RichText::new(cur_lang_lbl).size(11.5))
+                                                                    .width(120.0)
+                                                                    .show_ui(ui, |ui| {
+                                                                        if ui.selectable_label(*lang_id == 0, t.step_ime_lang_keep).clicked() {
+                                                                            *lang_id = 0;
+                                                                            changed = true;
+                                                                        }
+                                                                        for (id, lbl) in &installed {
+                                                                            if ui.selectable_label(*lang_id == *id, lbl).clicked() {
+                                                                                *lang_id = *id;
+                                                                                changed = true;
+                                                                            }
+                                                                        }
+                                                                    });
+                                                                if cb_resp.response.hovered() {
+                                                                    child_hit = true;
+                                                                }
+                                                                let mode_lbl = match ime_mode {
+                                                                    ImeMode::Keep => t.step_ime_mode_keep,
+                                                                    ImeMode::English => t.step_ime_mode_en,
+                                                                    ImeMode::Native => t.step_ime_mode_native,
+                                                                };
+                                                                if ui.small_button(mode_lbl).clicked() {
+                                                                    *ime_mode = match ime_mode {
+                                                                        ImeMode::Keep => ImeMode::English,
+                                                                        ImeMode::English => ImeMode::Native,
+                                                                        ImeMode::Native => ImeMode::Keep,
+                                                                    };
+                                                                    child_hit = true;
+                                                                    changed = true;
+                                                                }
+                                                                ui.label(RichText::new(t.step_open_wait).size(11.0).color(pal.text_muted));
+                                                                let dv = ui.add(
+                                                                    egui::DragValue::new(delay_ms)
+                                                                        .range(0..=60000)
+                                                                        .suffix("ms"),
+                                                                );
+                                                                if dv.hovered() || dv.dragged() {
+                                                                    child_hit = true;
+                                                                }
+                                                                if dv.changed() {
+                                                                    changed = true;
+                                                                }
                                                             }
                                                         }
 

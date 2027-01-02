@@ -1529,6 +1529,15 @@ impl YumeKeyApp {
                                         }
                                     });
                                 });
+
+                            ui.add_space(3.0);
+
+                            // Chapter 6: Matching Priority, Anti-Stuck & Engine Guarantees (default OPEN)
+                            egui::CollapsingHeader::new(h2(t.guide_ch6_title))
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    ui.label(body(t.guide_ch6_desc));
+                                });
                         });
                 });
 
@@ -1561,6 +1570,32 @@ impl YumeKeyApp {
                                     ui.label(ex(desc));
                                 });
                             }
+                        });
+                });
+
+                ui.add_space(6.0);
+
+                // Section 4: GitHub & About (clean open-source card)
+                pal.card().show(ui, |ui| {
+                    ui.set_min_width(card_w);
+                    ui.set_max_width(card_w);
+                    style_clean_collapsing(ui, &pal);
+                    egui::CollapsingHeader::new(h1(t.guide_about_title))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.label(body(t.guide_about_desc));
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.hyperlink_to(
+                                    RichText::new(t.guide_github_repo).size(12.0).color(pal.accent),
+                                    "https://github.com/tszchun0915/YumeKey",
+                                );
+                                ui.add_space(12.0);
+                                ui.hyperlink_to(
+                                    RichText::new(t.guide_github_releases).size(12.0).color(pal.accent),
+                                    "https://github.com/tszchun0915/YumeKey/releases",
+                                );
+                            });
                         });
                 });
             }
