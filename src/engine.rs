@@ -2071,7 +2071,7 @@ pub fn list_installed_ime_languages() -> Vec<(u16, String)> {
         if count <= 0 {
             return Vec::new();
         }
-        let mut hkls: Vec<HKL> = vec![std::ptr::null_mut(); count as usize];
+        let mut hkls = vec![std::ptr::null_mut(); count as usize];
         let got = GetKeyboardLayoutList(count, hkls.as_mut_ptr());
         let mut out: Vec<(u16, String)> = Vec::new();
         for hkl in hkls.into_iter().take(got.max(0) as usize) {
@@ -2097,16 +2097,17 @@ pub fn switch_foreground_ime(lang_id: u16, ime_mode: ImeMode) {
         if lang_id != 0 {
             let count = GetKeyboardLayoutList(0, std::ptr::null_mut());
             if count > 0 {
-                let mut hkls: Vec<HKL> = vec![std::ptr::null_mut(); count as usize];
+                let mut hkls = vec![std::ptr::null_mut(); count as usize];
                 let got = GetKeyboardLayoutList(count, hkls.as_mut_ptr());
                 if let Some(&target_hkl) = hkls
                     .iter()
                     .take(got.max(0) as usize)
                     .find(|&&h| (((h as usize) & 0xFFFF) as u16) == lang_id)
                 {
+                    const WM_INPUTLANGCHANGEREQUEST_MSG: u32 = 0x0050;
                     PostMessageW(
                         hwnd,
-                        WM_INPUTLANGCHANGEREQUEST,
+                        WM_INPUTLANGCHANGEREQUEST_MSG,
                         0,
                         target_hkl as isize,
                     );
@@ -2523,7 +2524,9 @@ pub fn scope_match_priority(scope: &ScopeMode, proc_name: &str, title: &str) -> 
         } => {
             let mut inc_patterns: Vec<&str> = Vec::new();
             let mut exc_patterns: Vec<&str> = Vec::new();
-            let mut push_raw = |raw: &str| {
+            for raw in std::iter::once(process_name.as_str())
+                .chain(extra_processes.iter().map(|s| s.as_str()))
+            {
                 for tok in raw.split(',') {
                     let t = tok.trim();
                     if t.is_empty() {
@@ -2538,10 +2541,6 @@ pub fn scope_match_priority(scope: &ScopeMode, proc_name: &str, title: &str) -> 
                         inc_patterns.push(t);
                     }
                 }
-            };
-            push_raw(process_name);
-            for ep in extra_processes {
-                push_raw(ep);
             }
             let t_filter = window_title.trim();
             // Empty Process scope NEVER matches automatically (reserved for manual / typing overlay)

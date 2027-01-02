@@ -2431,6 +2431,7 @@ impl eframe::App for YumeKeyApp {
                                     process_name,
                                     extra_processes,
                                     use_regex,
+                                    ..
                                 } => {
                                     let p_trim = process_name.trim();
                                     if p_trim.is_empty() && extra_processes.is_empty() {
@@ -2607,7 +2608,7 @@ impl eframe::App for YumeKeyApp {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
                         let pin_fill = if self.always_on_top {
-                            pal.accent_soft
+                            pal.accent.linear_multiply(0.22)
                         } else {
                             Color32::TRANSPARENT
                         };
@@ -6928,7 +6929,7 @@ impl YumeKeyApp {
                             if any_on {
                                 (pal.accent, pal.accent_fg(), pal.accent, lbl)
                             } else {
-                                (pal.accent_soft, pal.text_main, pal.accent, lbl)
+                                (pal.accent.linear_multiply(0.22), pal.text_main, pal.accent, lbl)
                             }
                         } else {
                             (pal.bg_row, pal.text_main, pal.border, label.to_string())
