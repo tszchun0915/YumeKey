@@ -639,7 +639,7 @@ impl YumeKeyApp {
                                     changed = true;
                                 }
                             }
-                            if !self.profile.bindings.is_empty() {
+                            if !self.profile.key_bindings.is_empty() {
                                 let cur_tb = self.profile.rules[ridx].trigger_binding.clone();
                                 let tb_lbl = match &cur_tb {
                                     Some(name) => format!("🔗 {}", name),
@@ -647,9 +647,9 @@ impl YumeKeyApp {
                                 };
                                 let bind_list: Vec<(String, KeyCombo)> = self
                                     .profile
-                                    .bindings
+                                    .key_bindings
                                     .iter()
-                                    .map(|b| (b.action_name.clone(), b.combo))
+                                    .map(|b| (b.name.clone(), b.combo))
                                     .collect();
                                 egui::ComboBox::from_id_salt(("rule_trig_bind", ridx))
                                     .selected_text(RichText::new(tb_lbl).size(11.0))
