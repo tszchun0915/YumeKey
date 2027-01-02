@@ -2182,7 +2182,7 @@ impl YumeKeyApp {
                                                                         .map(|(_, s)| s.clone())
                                                                         .unwrap_or_else(|| engine::ime_lang_label(*lang_id))
                                                                 };
-                                                                let cb_resp = egui::ComboBox::from_id_salt(("ime_lang", s_idx))
+                                                                let cb_resp = egui::ComboBox::from_id_salt(("ime_lang", ridx, sidx))
                                                                     .selected_text(RichText::new(cur_lang_lbl).size(11.5))
                                                                     .width(120.0)
                                                                     .show_ui(ui, |ui| {
