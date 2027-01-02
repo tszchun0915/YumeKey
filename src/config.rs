@@ -966,6 +966,9 @@ pub struct AppSettings {
     /// Opt-in: show game-keybind sync dropdown on macro triggers and auto-link on capture (default OFF)
     #[serde(default)]
     pub sync_trigger_with_keybinds: bool,
+    /// Show the Swallow/Passthrough trigger dropdown in Editor Row 1 (hidden by default)
+    #[serde(default)]
+    pub show_passthrough_option: bool,
     /// Show the advanced "System Guard" tab in the top navigation bar (hidden by default)
     #[serde(default)]
     pub show_guard_tab: bool,
@@ -1051,6 +1054,7 @@ impl Default for AppSettings {
             text_scale: 1.0,
             show_hints: true,
             sync_trigger_with_keybinds: false,
+            show_passthrough_option: false,
             show_guard_tab: false,
             debug_log_enabled: false,
             highlight_new_item: true,

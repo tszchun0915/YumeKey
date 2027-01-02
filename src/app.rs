@@ -696,34 +696,28 @@ impl YumeKeyApp {
 
         let trig_disp = self.profile.rules[ridx].trigger.display();
         let cur_tb = self.profile.rules[ridx].trigger_binding.clone();
-        let show_linked = sync_on && cur_tb.is_some();
+        // Always show `🔗 <name>` when linked (even when the ▾ menu is hidden for shared profiles!)
+        let show_linked = cur_tb.is_some();
 
         let btn_txt = if is_cap {
             t.btn_capturing.to_string()
         } else if let Some(ref bname) = cur_tb {
-            if sync_on {
-                format!("🔗 {}", bname)
-            } else {
-                trig_disp.clone()
-            }
+            format!("🔗 {}", bname)
         } else {
             trig_disp.clone()
         };
 
         let has_dropdown = sync_on && !self.profile.key_bindings.is_empty();
-        ui.horizontal(|ui| {
+        // Force Left-to-Right layout so the `▾` arrow is ALWAYS on the right even inside right_to_left rows!
+        ui.allocate_ui_with_layout(
+            Vec2::new(if has_dropdown { 86.0 } else { 72.0 }, btn_h),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             let left_rounding = if has_dropdown {
                 Rounding { nw: 5.0, sw: 5.0, ne: 0.0, se: 0.0 }
             } else {
                 Rounding::same(5.0)
-            };
-            let left_fill = if is_cap {
-                pal.accent
-            } else if show_linked {
-                pal.accent.linear_multiply(0.14)
-            } else {
-                pal.bg_row
             };
             let left_fg = if is_cap {
                 pal.accent_fg()
@@ -732,19 +726,18 @@ impl YumeKeyApp {
             } else {
                 pal.text_main
             };
-            let left_stroke = if show_linked {
-                Stroke::new(0.85_f32, pal.accent.linear_multiply(0.65))
-            } else {
-                Stroke::new(0.75_f32, pal.soft_border())
-            };
 
-            let mut main_resp = ui.add(
-                egui::Button::new(RichText::new(btn_txt).size(12.0).color(left_fg))
-                    .fill(left_fill)
-                    .stroke(left_stroke)
-                    .rounding(left_rounding)
-                    .min_size(Vec2::new(if has_dropdown { 66.0 } else { 72.0 }, btn_h)),
-            );
+            let mut main_btn = egui::Button::new(RichText::new(btn_txt).size(12.0).color(left_fg))
+                .rounding(left_rounding)
+                .min_size(Vec2::new(if has_dropdown { 66.0 } else { 72.0 }, btn_h));
+            if is_cap {
+                main_btn = main_btn.fill(pal.accent).stroke(Stroke::new(1.0_f32, pal.accent));
+            } else if show_linked {
+                main_btn = main_btn
+                    .fill(pal.accent.linear_multiply(0.14))
+                    .stroke(Stroke::new(0.85_f32, pal.accent.linear_multiply(0.65)));
+            }
+            let mut main_resp = ui.add(main_btn);
             if show_linked {
                 main_resp = main_resp.on_hint_hover(show_hints, format!("{} ({})", trig_disp, t.trig_follow_tip));
             }
@@ -766,12 +759,6 @@ impl YumeKeyApp {
                                 .size(11.0)
                                 .color(if pop_open || show_linked { pal.accent } else { pal.text_muted }),
                         )
-                        .fill(if pop_open {
-                            pal.accent.linear_multiply(0.22)
-                        } else {
-                            left_fill
-                        })
-                        .stroke(left_stroke)
                         .rounding(Rounding { nw: 0.0, sw: 0.0, ne: 5.0, se: 5.0 })
                         .min_size(Vec2::new(20.0, btn_h)),
                     )
@@ -817,7 +804,8 @@ impl YumeKeyApp {
                     },
                 );
             }
-        });
+            },
+        );
 
         (changed, cap_req)
     }
@@ -3436,11 +3424,6 @@ impl eframe::App for YumeKeyApp {
                                         },
                                     ),
                                 )
-                                .fill(if is_open { pal.accent } else { pal.bg_card })
-                                .stroke(Stroke::new(
-                                    0.75_f32,
-                                    if is_open { pal.accent } else { pal.soft_border() },
-                                ))
                                 .rounding(Rounding::same(6.0))
                                 .min_size(Vec2::new(124.0, 26.0)),
                             );
@@ -3457,6 +3440,16 @@ impl eframe::App for YumeKeyApp {
                                     self.ui_editor_quick_popup(ui);
                                 },
                             );
+                            ui.add_space(6.0);
+                            if ui
+                                .checkbox(
+                                    &mut self.settings.show_step_preview,
+                                    RichText::new(t.editor_preview_panel).size(12.0),
+                                )
+                                .changed()
+                            {
+                                config::save_settings(&self.settings);
+                            }
                         }
                     });
                 });
@@ -3526,8 +3519,6 @@ impl eframe::App for YumeKeyApp {
                                         .size(12.0)
                                         .color(pal.text_main),
                                 )
-                                .fill(pal.bg_row)
-                                .stroke(Stroke::new(0.75_f32, pal.soft_border()))
                                 .rounding(Rounding::same(6.0))
                                 .min_size(Vec2::new(b_w, 28.0)),
                             )
@@ -3854,12 +3845,51 @@ impl eframe::App for YumeKeyApp {
                                                                 .size(10.5)
                                                                 .color(pal.text_muted),
                                                         );
-                                                        ui.label(
-                                                            RichText::new(r.trigger.display())
-                                                                .size(11.0)
-                                                                .strong()
-                                                                .color(if r.enabled { pal.accent } else { pal.text_muted }),
-                                                        );
+                                                        let trig_lbl = if let Some(ref bname) = r.trigger_binding {
+                                                            format!("🔗 {}", bname)
+                                                        } else {
+                                                            r.trigger.display()
+                                                        };
+                                                        let trig_tip = if r.trigger_binding.is_some() {
+                                                            Some(r.trigger.display())
+                                                        } else {
+                                                            None
+                                                        };
+                                                        let pill_resp = egui::Frame::none()
+                                                            .fill(if r.trigger_binding.is_some() && r.enabled {
+                                                                pal.accent.linear_multiply(0.14)
+                                                            } else {
+                                                                pal.bg_row
+                                                            })
+                                                            .stroke(Stroke::new(
+                                                                0.75_f32,
+                                                                if r.trigger_binding.is_some() && r.enabled {
+                                                                    pal.accent.linear_multiply(0.55)
+                                                                } else {
+                                                                    pal.soft_border()
+                                                                },
+                                                            ))
+                                                            .rounding(Rounding::same(4.0))
+                                                            .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                                                            .show(ui, |ui| {
+                                                                ui.label(
+                                                                    RichText::new(trig_lbl)
+                                                                        .size(11.0)
+                                                                        .color(if r.enabled {
+                                                                            if r.trigger_binding.is_some() {
+                                                                                pal.accent
+                                                                            } else {
+                                                                                pal.text_main
+                                                                            }
+                                                                        } else {
+                                                                            pal.text_muted
+                                                                        }),
+                                                                )
+                                                            })
+                                                            .response;
+                                                        if let Some(tip) = trig_tip {
+                                                            pill_resp.on_hint_hover(self.settings.show_hints, tip);
+                                                        }
                                                     },
                                                 );
                                             });

@@ -580,11 +580,12 @@ impl Palette {
         v.widgets.hovered.bg_fill = mix_color(
             self.bg_row,
             self.accent,
-            if self.is_light { 0.11 } else { 0.17 },
+            if self.is_light { 0.18 } else { 0.28 },
         );
         v.widgets.hovered.weak_bg_fill = v.widgets.hovered.bg_fill;
         v.interact_cursor = Some(egui::CursorIcon::PointingHand);
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, mix_color(self.border, self.accent, 0.72));
+        v.widgets.hovered.bg_stroke = Stroke::new(1.15_f32, self.accent);
+        v.widgets.hovered.expansion = 0.5;
         v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, self.text_main);
         v.widgets.active.bg_fill = mix_color(
             self.bg_row,
