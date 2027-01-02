@@ -40,8 +40,7 @@ pub(super) enum MacroSubTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsSubTab {
     ThemeZoom,
-    SystemLang,
-    ToolsStartup,
+    SystemStartup,
     Hotkeys,
     Guide,
     About,
@@ -361,6 +360,9 @@ pub struct YumeKeyApp {
     show_new_profile_modal: bool,
     show_regex_help_modal: bool,
     always_on_top: bool,
+    mini_mode: bool,
+    mini_saved_size: Option<Vec2>,
+    mini_tab_clicker: bool,
     pub(super) show_keymap_modal: bool,
     keymap_show_numpad: bool,
     keymap_show_mouse: bool,
@@ -373,7 +375,7 @@ pub struct YumeKeyApp {
 }
 
 
-trait AppMaybeHoverExt {
+pub(super) trait AppMaybeHoverExt {
     fn on_hint_hover(self, show: bool, text: impl Into<egui::WidgetText>) -> Self;
 }
 impl AppMaybeHoverExt for egui::Response {
@@ -596,6 +598,9 @@ impl YumeKeyApp {
             show_new_profile_modal: false,
             show_regex_help_modal: false,
             always_on_top: false,
+            mini_mode: false,
+            mini_saved_size: None,
+            mini_tab_clicker: false,
             show_keymap_modal: false,
             keymap_show_numpad: false,
             keymap_show_mouse: true,
@@ -1218,6 +1223,7 @@ impl YumeKeyApp {
 
     pub(super) fn sync_and_save(&mut self) {
         self.profile.game_guard.use_scancode = true;
+        self.profile.sync_trigger_bindings();
         self.engine
             .update_profile(self.profile.clone(), self.active_file.clone());
         if let Some(entry) = self.profiles.iter_mut().find(|(f, _)| *f == self.active_file) {
@@ -1241,6 +1247,7 @@ impl YumeKeyApp {
     fn switch_profile(&mut self, filename: &str) {
         if let Some((f, mut p)) = self.profiles.iter().find(|(f, _)| f == filename).cloned() {
             p.game_guard.use_scancode = true;
+            p.sync_trigger_bindings();
             self.active_file = f.clone();
             self.profile = p;
             self.rename_draft = self.profile.name.clone();
@@ -1658,6 +1665,13 @@ impl YumeKeyApp {
                 }
                 TrayCommand::OpenSettings => {
                     self.tab = SurfaceTab::Settings;
+                    self.settings_sub = SettingsSubTab::ThemeZoom;
+                    if self.mini_mode {
+                        self.mini_mode = false;
+                        if let Some(sz) = self.mini_saved_size.take() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(sz));
+                        }
+                    }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1794,6 +1808,7 @@ impl YumeKeyApp {
                 note: format!("錄製 {} 步", count),
                 enabled: true,
                 trigger: KeyCombo::unbound(),
+                trigger_binding: None,
                 trigger_mode: TriggerMode::Once,
                 passthrough_trigger: false,
                 interval: DelayMode::Fixed { ms: 0 },
@@ -2283,8 +2298,7 @@ impl eframe::App for YumeKeyApp {
                     SurfaceTab::Settings => {
                         let subs = [
                             SettingsSubTab::ThemeZoom,
-                            SettingsSubTab::SystemLang,
-                            SettingsSubTab::ToolsStartup,
+                            SettingsSubTab::SystemStartup,
                             SettingsSubTab::Hotkeys,
                             SettingsSubTab::Guide,
                             SettingsSubTab::About,
@@ -2338,8 +2352,7 @@ impl eframe::App for YumeKeyApp {
                                 SurfaceTab::Settings => {
                                     let subs = [
                                         SettingsSubTab::ThemeZoom,
-                                        SettingsSubTab::SystemLang,
-                                        SettingsSubTab::ToolsStartup,
+                                        SettingsSubTab::SystemStartup,
                                         SettingsSubTab::Hotkeys,
                                         SettingsSubTab::Guide,
                                         SettingsSubTab::About,
@@ -2663,7 +2676,7 @@ impl eframe::App for YumeKeyApp {
                                 }
                                 let resp = ui
                                     .selectable_label(*f == self.active_file, job)
-                                    .on_hover_text(tip);
+                                    .on_hint_hover(self.settings.show_hints, tip);
                                 if resp.clicked() {
                                     pick_file = Some(f.clone());
                                 }
@@ -2781,7 +2794,7 @@ impl eframe::App for YumeKeyApp {
                                     .rounding(Rounding::same(5.0))
                                     .min_size(Vec2::new(24.0, 22.0)),
                             )
-                            .on_hover_text(t.tip_pin_top)
+                            .on_hint_hover(self.settings.show_hints, t.tip_pin_top)
                             .clicked()
                         {
                             self.always_on_top = !self.always_on_top;
@@ -2792,6 +2805,49 @@ impl eframe::App for YumeKeyApp {
                                     egui::WindowLevel::Normal
                                 },
                             ));
+                        }
+                        let mini_fill = if self.mini_mode {
+                            pal.accent.linear_multiply(0.22)
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let mini_col = if self.mini_mode {
+                            pal.accent
+                        } else {
+                            pal.text_muted
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if self.mini_mode { "🗖" } else { "🗕" })
+                                        .size(11.5)
+                                        .color(mini_col),
+                                )
+                                .fill(mini_fill)
+                                .stroke(Stroke::NONE)
+                                .rounding(Rounding::same(5.0))
+                                .min_size(Vec2::new(24.0, 22.0)),
+                            )
+                            .on_hint_hover(
+                                self.settings.show_hints,
+                                if self.mini_mode {
+                                    t.mini_mode_expand
+                                } else {
+                                    t.tip_mini_mode
+                                },
+                            )
+                            .clicked()
+                        {
+                            if !self.mini_mode {
+                                self.mini_saved_size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+                                self.mini_mode = true;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(320.0, 440.0)));
+                            } else {
+                                self.mini_mode = false;
+                                let restore = self.mini_saved_size.take().unwrap_or_else(optimal_inner_size);
+                                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(restore));
+                            }
                         }
 
                         ui.separator();
@@ -2830,7 +2886,7 @@ impl eframe::App for YumeKeyApp {
                                     .size(12.0)
                                     .color(col),
                             )
-                            .on_hover_text(rule_tip);
+                            .on_hint_hover(self.settings.show_hints, rule_tip);
                         }
 
                         ui.spacing_mut().item_spacing.x = 3.0;
@@ -3016,7 +3072,7 @@ impl eframe::App for YumeKeyApp {
                                             .stroke(Stroke::NONE)
                                             .small(),
                                         )
-                                        .on_hover_text(&upd.url)
+                                        .on_hint_hover(self.settings.show_hints, &upd.url)
                                         .clicked()
                                     {
                                         engine::open_url_in_browser(&upd.url);
@@ -3029,6 +3085,8 @@ impl eframe::App for YumeKeyApp {
         }
 
         // Top Navigation Bar: 巨集 | 滑鼠連點 | 備註  +  Editor Quick-Setting Popup Button
+        // Secondary Navigation Bar: Macro / Auto-Clicker / Notes (hidden in Compact Mini Mode)
+        if !self.mini_mode {
         egui::TopBottomPanel::top("tabs")
             .frame(
                 egui::Frame::none()
@@ -3145,8 +3203,10 @@ impl eframe::App for YumeKeyApp {
                 });
             });
 
-        // Left Vertical Sidebar for 巨集 (164px uniform width prevents overflow & black seam across all 5 languages!)
-        if self.tab == SurfaceTab::Macro {
+        } // end !self.mini_mode surface_tabs
+
+        // Left Vertical Sidebar for 巨集 (hidden in Compact Mini Mode)
+        if !self.mini_mode && self.tab == SurfaceTab::Macro {
             egui::SidePanel::left("macro_left_nav")
                 .resizable(false)
                 .exact_width(164.0)
@@ -3215,6 +3275,7 @@ impl eframe::App for YumeKeyApp {
                             .clicked()
                         {
                             self.tab = SurfaceTab::Settings;
+                            self.settings_sub = SettingsSubTab::ThemeZoom;
                             self.ctx_menu = None;
                         }
 
@@ -3371,7 +3432,7 @@ impl eframe::App for YumeKeyApp {
                         self.sync_and_save();
                     }
                 });
-        } else if self.tab == SurfaceTab::Settings {
+        } else if !self.mini_mode && self.tab == SurfaceTab::Settings {
             let nav_w = (164.0 * settings_anim).max(16.0);
             egui::SidePanel::left("settings_left_nav")
                 .resizable(false)
@@ -3388,11 +3449,10 @@ impl eframe::App for YumeKeyApp {
                     let sbtn_w = ui.available_width().max(120.0);
                     for (sub, lbl) in [
                         (SettingsSubTab::ThemeZoom, t.set_tab_theme),
-                        (SettingsSubTab::SystemLang, t.set_tab_sys_lang),
-                        (SettingsSubTab::ToolsStartup, t.set_tab_tools),
+                        (SettingsSubTab::SystemStartup, t.set_tab_system),
                         (SettingsSubTab::Hotkeys, t.set_tab_hotkeys),
                         (SettingsSubTab::Guide, t.set_tab_guide),
-                    (SettingsSubTab::About, t.set_tab_about),
+                        (SettingsSubTab::About, t.set_tab_about),
                     ] {
                         let sel = self.settings_sub == sub;
                         let resp = ui.add(
@@ -3427,31 +3487,196 @@ impl eframe::App for YumeKeyApp {
                 });
         }
 
-        // Main Content (Top guard bar removed from Macro page — moved to left sidebar #1!)
+        // Main Content: Compact Mini Floating Mode vs Full Workspace
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
                     .fill(pal.bg_root)
-                    .inner_margin(egui::Margin::symmetric(14.0, 8.0)),
+                    .inner_margin(egui::Margin::symmetric(
+                        if self.mini_mode { 8.0 } else { 14.0 },
+                        8.0,
+                    )),
             )
-            .show(ctx, |ui| match self.tab {
-                SurfaceTab::Macro => match self.macro_sub {
-                    MacroSubTab::List => self.ui_macro_simple(ui),
-                    MacroSubTab::Keybinds => self.ui_keybinds(ui),
-                    MacroSubTab::Editor => self.ui_editor_razer(ui, recording),
-                },
-                SurfaceTab::Clicker => self.ui_clicker(ui, clicker_on),
-                SurfaceTab::Notes => self.ui_notes(ui, ctx),
-                SurfaceTab::Guard => self.ui_system_guard(ui),
-                SurfaceTab::Settings => {
-                    ui.multiply_opacity(settings_anim.clamp(0.15, 1.0));
-                    let slide = (1.0 - settings_anim) * 16.0;
-                    if slide > 0.2 {
-                        ui.add_space(slide);
+            .show(ctx, |ui| {
+                if self.mini_mode {
+                    // Compact Mini Mode: 2-tab pill (Macros | Clicker) + ultra-clean list + bottom quick guards
+                    ui.horizontal(|ui| {
+                        let tab_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
+                        for (is_ck, lbl) in [(false, t.mini_tab_macros), (true, t.mini_tab_clicker)] {
+                            let active = self.mini_tab_clicker == is_ck;
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(lbl).size(12.0).color(
+                                        if active { pal.accent_fg() } else { pal.text_muted },
+                                    ))
+                                    .fill(if active { pal.accent } else { pal.bg_card })
+                                    .stroke(Stroke::new(0.75_f32, pal.soft_border()))
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(Vec2::new(tab_w, 24.0)),
+                                )
+                                .clicked()
+                            {
+                                self.mini_tab_clicker = is_ck;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    // Bottom quick guard bar inside Mini Mode
+                    let mut mini_guard_changed = false;
+                    egui::TopBottomPanel::bottom("mini_bottom_guards")
+                        .frame(
+                            egui::Frame::none()
+                                .fill(pal.bg_bar)
+                                .inner_margin(egui::Margin::symmetric(6.0, 5.0))
+                                .stroke(Stroke::new(0.75_f32, pal.soft_border())),
+                        )
+                        .show_inside(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                mini_guard_changed |= ui
+                                    .checkbox(
+                                        &mut self.profile.typing_guard_enabled,
+                                        RichText::new(t.sidebar_typing_pause).size(11.0),
+                                    )
+                                    .changed();
+                                let mut block_at = self.profile.game_guard.alt_tab == GuardMode::Block;
+                                if ui
+                                    .checkbox(
+                                        &mut block_at,
+                                        RichText::new(t.sidebar_lock_alttab).size(11.0),
+                                    )
+                                    .changed()
+                                {
+                                    self.profile.game_guard.alt_tab = if block_at {
+                                        GuardMode::Block
+                                    } else {
+                                        GuardMode::Default
+                                    };
+                                    mini_guard_changed = true;
+                                }
+                            });
+                        });
+                    if mini_guard_changed {
+                        self.sync_and_save();
                     }
-                    egui::ScrollArea::vertical()
-                        .id_salt("scroll_settings")
-                        .show(ui, |ui| self.ui_settings(ui, ctx));
+
+                    if !self.mini_tab_clicker {
+                        let mut rule_changed = false;
+                        egui::ScrollArea::vertical()
+                            .id_salt("mini_macro_scroll")
+                            .show(ui, |ui| {
+                                for r in &mut self.profile.rules {
+                                    let row_fill = if r.enabled { pal.bg_card } else { pal.bg_disabled };
+                                    egui::Frame::none()
+                                        .fill(row_fill)
+                                        .stroke(Stroke::new(0.75_f32, pal.soft_border()))
+                                        .rounding(Rounding::same(6.0))
+                                        .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                rule_changed |= ui.checkbox(&mut r.enabled, "").changed();
+                                                let name_col = if r.enabled { pal.text_main } else { pal.text_muted };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&r.name).size(12.0).color(name_col),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        let m = match r.trigger_mode {
+                                                            TriggerMode::Hold => t.mode_hold,
+                                                            TriggerMode::Toggle => t.mode_toggle,
+                                                            TriggerMode::Once => t.mode_once,
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(m)
+                                                                .size(10.5)
+                                                                .color(pal.text_muted),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(r.trigger.display())
+                                                                .size(11.0)
+                                                                .strong()
+                                                                .color(if r.enabled { pal.accent } else { pal.text_muted }),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(3.0);
+                                }
+                            });
+                        if rule_changed {
+                            self.sync_and_save();
+                        }
+                    } else {
+                        // Compact Auto-Clicker quick control
+                        pal.card().show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            let mut ck_changed = false;
+                            ck_changed |= ui
+                                .checkbox(&mut self.clicker.enabled, RichText::new(t.nav_clicker).size(12.5).strong())
+                                .changed();
+                            ui.add_space(6.0);
+                            let run_btn = ui.add(
+                                egui::Button::new(
+                                    RichText::new(if clicker_on { t.status_on } else { t.status_off })
+                                        .size(12.5)
+                                        .strong()
+                                        .color(pal.accent_fg()),
+                                )
+                                .fill(if clicker_on { pal.dot_on } else { pal.accent })
+                                .stroke(Stroke::NONE)
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(ui.available_width(), 28.0)),
+                            );
+                            if run_btn.clicked() {
+                                if !self.clicker.enabled {
+                                    self.clicker.enabled = true;
+                                    ck_changed = true;
+                                }
+                                self.sync_clicker_and_save();
+                                self.engine.toggle_clicker();
+                            }
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} : {}  |  {}ms",
+                                    t.set_tab_hotkeys,
+                                    self.clicker.hotkey.display(),
+                                    self.clicker.interval_ms
+                                ))
+                                .size(11.0)
+                                .color(pal.text_muted),
+                            );
+                            if ck_changed {
+                                self.sync_clicker_and_save();
+                            }
+                        });
+                    }
+                } else {
+                    match self.tab {
+                        SurfaceTab::Macro => match self.macro_sub {
+                            MacroSubTab::List => self.ui_macro_simple(ui),
+                            MacroSubTab::Keybinds => self.ui_keybinds(ui),
+                            MacroSubTab::Editor => self.ui_editor_razer(ui, recording),
+                        },
+                        SurfaceTab::Clicker => self.ui_clicker(ui, clicker_on),
+                        SurfaceTab::Notes => self.ui_notes(ui, ctx),
+                        SurfaceTab::Guard => self.ui_system_guard(ui),
+                        SurfaceTab::Settings => {
+                            ui.multiply_opacity(settings_anim.clamp(0.15, 1.0));
+                            let slide = (1.0 - settings_anim) * 16.0;
+                            if slide > 0.2 {
+                                ui.add_space(slide);
+                            }
+                            egui::ScrollArea::vertical()
+                                .id_salt("scroll_settings")
+                                .show(ui, |ui| self.ui_settings(ui, ctx));
+                        }
+                    }
                 }
             });
 
@@ -3631,7 +3856,7 @@ impl YumeKeyApp {
                 }
                 if ui
                     .button(RichText::new(t.btn_keymap_view).size(11.5))
-                    .on_hover_text(t.keymap_title)
+                    .on_hint_hover(self.settings.show_hints, t.keymap_title)
                     .clicked()
                 {
                     self.show_keymap_modal = !self.show_keymap_modal;
@@ -6947,14 +7172,43 @@ impl YumeKeyApp {
                 }
             }
 
+            // Precision 1U coordinate layout (matching Editor Preview Keyboard!) + auto-resizing window
+            let u: f32 = 34.0;
+            let h: f32 = 26.0;
+            let gap: f32 = 3.0;
+            let blk_gap: f32 = 10.0;
+            let main_w: f32 = 15.0 * u; // 510px exact flush width on every row!
+            let nav_x0: f32 = main_w + blk_gap;
+            let nav_w: f32 = 3.0 * u; // 102px
+            let num_x0: f32 = nav_x0 + nav_w + blk_gap;
+            let num_w: f32 = 4.0 * u; // 136px
+            let mouse_x0: f32 = if self.keymap_show_numpad {
+                num_x0 + num_w + blk_gap
+            } else {
+                nav_x0 + nav_w + blk_gap
+            };
+            let mouse_w: f32 = 112.0;
+
+            let mut canvas_w = nav_x0 + nav_w;
+            if self.keymap_show_numpad {
+                canvas_w = num_x0 + num_w;
+            }
+            if self.keymap_show_mouse {
+                canvas_w = mouse_x0 + mouse_w;
+            }
+            let canvas_h: f32 = 6.0 * (h + gap) + 4.0;
+            let win_w = (canvas_w + 26.0).max(650.0);
+            let win_h = canvas_h + if unbound_rules.is_empty() { 82.0 } else { 114.0 };
+            let show_hints = self.settings.show_hints;
+
             egui::Window::new(t.keymap_title)
                 .id(egui::Id::new("yumekey_keymap_overview"))
                 .open(&mut open)
                 .collapsible(false)
-                .resizable(true)
-                .default_size(Vec2::new(720.0, 330.0))
+                .resizable(false)
+                .fixed_size(Vec2::new(win_w, win_h))
                 .show(ctx, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
                         ui.label(RichText::new(t.keymap_hint).size(11.0).color(pal.text_muted));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.checkbox(&mut self.keymap_show_mouse, t.keymap_mouse_label);
@@ -6963,13 +7217,24 @@ impl YumeKeyApp {
                     });
                     ui.add_space(6.0);
 
-                    let draw_key = |ui: &mut egui::Ui,
-                                    code: KeyCode,
-                                    label: &str,
-                                    w: f32,
-                                    jump_rule: &mut Option<usize>,
-                                    bind_empty_key: &mut Option<KeyCode>| {
+                    let (canvas_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(canvas_w, canvas_h), egui::Sense::hover());
+                    let ox = canvas_rect.min.x;
+                    let oy = canvas_rect.min.y;
+
+                    let mut draw_key_rect = |ui: &mut egui::Ui,
+                                             rect: Rect,
+                                             code: KeyCode,
+                                             label: &str,
+                                             jump_rule: &mut Option<usize>,
+                                             bind_empty_key: &mut Option<KeyCode>| {
                         let bound = key_map.get(&code);
+                        let resp = ui.interact(
+                            rect,
+                            ui.id().with(("km_k", code as u32, rect.min.x as i32, rect.min.y as i32)),
+                            egui::Sense::click(),
+                        );
+                        let hovered = resp.hovered();
                         let (fill, fg, stroke_col, txt) = if let Some(list) = bound {
                             let any_on = list.iter().any(|x| x.4);
                             let lbl = if list.len() > 1 {
@@ -6978,20 +7243,44 @@ impl YumeKeyApp {
                                 label.to_string()
                             };
                             if any_on {
-                                (pal.accent, pal.accent_fg(), pal.accent, lbl)
+                                (
+                                    if hovered { pal.accent.linear_multiply(1.1) } else { pal.accent },
+                                    pal.accent_fg(),
+                                    pal.accent,
+                                    lbl,
+                                )
                             } else {
-                                (pal.accent.linear_multiply(0.22), pal.text_main, pal.accent, lbl)
+                                (
+                                    pal.accent.linear_multiply(if hovered { 0.34 } else { 0.22 }),
+                                    pal.text_main,
+                                    pal.accent,
+                                    lbl,
+                                )
                             }
                         } else {
-                            (pal.bg_row, pal.text_main, pal.border, label.to_string())
+                            (
+                                if hovered { pal.bg_card } else { pal.bg_row },
+                                pal.text_main,
+                                if hovered { pal.accent } else { pal.border },
+                                label.to_string(),
+                            )
                         };
-                        let resp = ui.add(
-                            egui::Button::new(RichText::new(txt).size(10.5).color(fg))
-                                .fill(fill)
-                                .stroke(Stroke::new(1.0_f32, stroke_col))
-                                .rounding(Rounding::same(4.0))
-                                .min_size(Vec2::new(w, 26.0)),
+                        ui.painter().rect(
+                            rect,
+                            Rounding::same(4.0),
+                            fill,
+                            Stroke::new(1.0_f32, stroke_col),
                         );
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            txt,
+                            egui::FontId::proportional(10.0),
+                            fg,
+                        );
+                        if hovered {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
                         if let Some(list) = bound {
                             let tip = list
                                 .iter()
@@ -7006,169 +7295,180 @@ impl YumeKeyApp {
                                 })
                                 .collect::<Vec<_>>()
                                 .join("\n");
-                            if resp.on_hover_text(tip).clicked() {
+                            if resp.on_hint_hover(show_hints, tip).clicked() {
                                 *jump_rule = Some(list[0].0);
                             }
-                        } else if resp.on_hover_text(code.display()).clicked() {
+                        } else if resp.on_hint_hover(show_hints, code.display()).clicked() {
                             *bind_empty_key = Some(code);
                         }
                     };
 
-                    egui::ScrollArea::horizontal().show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-
-                        ui.horizontal(|ui| {
-                            draw_key(ui, KeyCode::Escape, "Esc", 38.0, &mut jump_rule, &mut bind_empty_key);
-                            ui.add_space(10.0);
-                            for (kc, lb) in [
-                                (KeyCode::F1, "F1"), (KeyCode::F2, "F2"), (KeyCode::F3, "F3"), (KeyCode::F4, "F4"),
-                            ] {
-                                draw_key(ui, kc, lb, 36.0, &mut jump_rule, &mut bind_empty_key);
+                    // Helper to place a row of keys using exact 1U unit widths (every main row sums to 15.0U!)
+                    let mut draw_row = |ui: &mut egui::Ui,
+                                        row: usize,
+                                        x_start: f32,
+                                        keys: &[(Option<KeyCode>, &str, f32)],
+                                        jump_rule: &mut Option<usize>,
+                                        bind_empty_key: &mut Option<KeyCode>| {
+                        let y = oy + (row as f32) * (h + gap);
+                        let mut cx = x_start;
+                        for &(kc_opt, lbl, units) in keys {
+                            let kw = units * u - gap;
+                            if let Some(kc) = kc_opt {
+                                let r = Rect::from_min_size(egui::Pos2::new(cx, y), Vec2::new(kw.max(10.0), h));
+                                draw_key_rect(ui, r, kc, lbl, jump_rule, bind_empty_key);
                             }
-                            ui.add_space(8.0);
-                            for (kc, lb) in [
-                                (KeyCode::F5, "F5"), (KeyCode::F6, "F6"), (KeyCode::F7, "F7"), (KeyCode::F8, "F8"),
-                            ] {
-                                draw_key(ui, kc, lb, 36.0, &mut jump_rule, &mut bind_empty_key);
-                            }
-                            ui.add_space(8.0);
-                            for (kc, lb) in [
-                                (KeyCode::F9, "F9"), (KeyCode::F10, "F10"), (KeyCode::F11, "F11"), (KeyCode::F12, "F12"),
-                            ] {
-                                draw_key(ui, kc, lb, 36.0, &mut jump_rule, &mut bind_empty_key);
-                            }
-                            ui.add_space(8.0);
-                            draw_key(ui, KeyCode::PrintScreen, "Prt", 38.0, &mut jump_rule, &mut bind_empty_key);
-                            draw_key(ui, KeyCode::ScrollLock, "Scr", 38.0, &mut jump_rule, &mut bind_empty_key);
-                            draw_key(ui, KeyCode::Pause, "Pau", 38.0, &mut jump_rule, &mut bind_empty_key);
-                        });
-
-                        ui.horizontal(|ui| {
-                            for (kc, lb, w) in [
-                                (KeyCode::Grave, "`", 32.0), (KeyCode::Num1, "1", 34.0), (KeyCode::Num2, "2", 34.0),
-                                (KeyCode::Num3, "3", 34.0), (KeyCode::Num4, "4", 34.0), (KeyCode::Num5, "5", 34.0),
-                                (KeyCode::Num6, "6", 34.0), (KeyCode::Num7, "7", 34.0), (KeyCode::Num8, "8", 34.0),
-                                (KeyCode::Num9, "9", 34.0), (KeyCode::Num0, "0", 34.0), (KeyCode::Minus, "-", 34.0),
-                                (KeyCode::Equal, "=", 34.0), (KeyCode::Backspace, "Bksp", 58.0),
-                            ] {
-                                draw_key(ui, kc, lb, w, &mut jump_rule, &mut bind_empty_key);
-                            }
-                            ui.add_space(8.0);
-                            draw_key(ui, KeyCode::Insert, "Ins", 38.0, &mut jump_rule, &mut bind_empty_key);
-                            draw_key(ui, KeyCode::Home, "Hom", 38.0, &mut jump_rule, &mut bind_empty_key);
-                            draw_key(ui, KeyCode::PageUp, "PgU", 38.0, &mut jump_rule, &mut bind_empty_key);
-                            if self.keymap_show_numpad {
-                                ui.add_space(8.0);
-                                draw_key(ui, KeyCode::NumLock, "Num", 36.0, &mut jump_rule, &mut bind_empty_key);
-                                draw_key(ui, KeyCode::NumpadDiv, "/", 36.0, &mut jump_rule, &mut bind_empty_key);
-                                draw_key(ui, KeyCode::NumpadMul, "*", 36.0, &mut jump_rule, &mut bind_empty_key);
-                                draw_key(ui, KeyCode::NumpadSub, "-", 36.0, &mut jump_rule, &mut bind_empty_key);
-                            }
-                        });
-
-                        ui.horizontal(|ui| {
-                            for (kc, lb, w) in [
-                                (KeyCode::Tab, "Tab", 46.0), (KeyCode::Q, "Q", 34.0), (KeyCode::W, "W", 34.0),
-                                (KeyCode::E, "E", 34.0), (KeyCode::R, "R", 34.0), (KeyCode::T, "T", 34.0),
-                                (KeyCode::Y, "Y", 34.0), (KeyCode::U, "U", 34.0), (KeyCode::I, "I", 34.0),
-                                (KeyCode::O, "O", 34.0), (KeyCode::P, "P", 34.0), (KeyCode::BracketLeft, "[", 34.0),
-                                (KeyCode::BracketRight, "]", 34.0), (KeyCode::Backslash, "\\", 44.0),
-                            ] {
-                                draw_key(ui, kc, lb, w, &mut jump_rule, &mut bind_empty_key);
-                            }
-                            ui.add_space(8.0);
-                            draw_key(ui, KeyCode::Delete, "Del", 38.0, &mut jump_rule, &mut bind_empty_key);
-                            draw_key(ui, KeyCode::End, "End", 38.0, &mut jump_rule, &mut bind_empty_key);
-                            draw_key(ui, KeyCode::PageDown, "PgD", 38.0, &mut jump_rule, &mut bind_empty_key);
-                            if self.keymap_show_numpad {
-                                ui.add_space(8.0);
-                                draw_key(ui, KeyCode::Numpad7, "7", 36.0, &mut jump_rule, &mut bind_empty_key);
-                                draw_key(ui, KeyCode::Numpad8, "8", 36.0, &mut jump_rule, &mut bind_empty_key);
-                                draw_key(ui, KeyCode::Numpad9, "9", 36.0, &mut jump_rule, &mut bind_empty_key);
-                                draw_key(ui, KeyCode::NumpadAdd, "+", 36.0, &mut jump_rule, &mut bind_empty_key);
-                            }
-                        });
-
-                        ui.horizontal(|ui| {
-                            for (kc, lb, w) in [
-                                (KeyCode::CapsLock, "Caps", 54.0), (KeyCode::A, "A", 34.0), (KeyCode::S, "S", 34.0),
-                                (KeyCode::D, "D", 34.0), (KeyCode::F, "F", 34.0), (KeyCode::G, "G", 34.0),
-                                (KeyCode::H, "H", 34.0), (KeyCode::J, "J", 34.0), (KeyCode::K, "K", 34.0),
-                                (KeyCode::L, "L", 34.0), (KeyCode::Semicolon, ";", 34.0), (KeyCode::Quote, "'", 34.0),
-                                (KeyCode::Enter, "Enter", 73.0),
-                            ] {
-                                draw_key(ui, kc, lb, w, &mut jump_rule, &mut bind_empty_key);
-                            }
-                            if self.keymap_show_numpad {
-                                ui.add_space(136.0);
-                                draw_key(ui, KeyCode::Numpad4, "4", 36.0, &mut jump_rule, &mut bind_empty_key);
-                                draw_key(ui, KeyCode::Numpad5, "5", 36.0, &mut jump_rule, &mut bind_empty_key);
-                                draw_key(ui, KeyCode::Numpad6, "6", 36.0, &mut jump_rule, &mut bind_empty_key);
-                            }
-                        });
-
-                        ui.horizontal(|ui| {
-                            for (kc, lb, w) in [
-                                (KeyCode::LShift, "LShift", 70.0), (KeyCode::Z, "Z", 34.0), (KeyCode::X, "X", 34.0),
-                                (KeyCode::C, "C", 34.0), (KeyCode::V, "V", 34.0), (KeyCode::B, "B", 34.0),
-                                (KeyCode::N, "N", 34.0), (KeyCode::M, "M", 34.0), (KeyCode::Comma, ",", 34.0),
-                                (KeyCode::Period, ".", 34.0), (KeyCode::Slash, "/", 34.0), (KeyCode::RShift, "RShift", 94.0),
-                            ] {
-                                draw_key(ui, kc, lb, w, &mut jump_rule, &mut bind_empty_key);
-                            }
-                            ui.add_space(49.0);
-                            draw_key(ui, KeyCode::Up, "↑", 38.0, &mut jump_rule, &mut bind_empty_key);
-                            if self.keymap_show_numpad {
-                                ui.add_space(49.0);
-                                draw_key(ui, KeyCode::Numpad1, "1", 36.0, &mut jump_rule, &mut bind_empty_key);
-                                draw_key(ui, KeyCode::Numpad2, "2", 36.0, &mut jump_rule, &mut bind_empty_key);
-                                draw_key(ui, KeyCode::Numpad3, "3", 36.0, &mut jump_rule, &mut bind_empty_key);
-                            }
-                        });
-
-                        ui.horizontal(|ui| {
-                            for (kc, lb, w) in [
-                                (KeyCode::LCtrl, "LCtrl", 48.0), (KeyCode::Win, "LWin", 44.0), (KeyCode::LAlt, "LAlt", 44.0),
-                                (KeyCode::Space, "Space", 206.0), (KeyCode::RAlt, "RAlt", 44.0), (KeyCode::RWin, "RWin", 44.0),
-                                (KeyCode::Apps, "Menu", 42.0), (KeyCode::RCtrl, "RCtrl", 53.0),
-                            ] {
-                                draw_key(ui, kc, lb, w, &mut jump_rule, &mut bind_empty_key);
-                            }
-                            ui.add_space(8.0);
-                            draw_key(ui, KeyCode::Left, "←", 38.0, &mut jump_rule, &mut bind_empty_key);
-                            draw_key(ui, KeyCode::Down, "↓", 38.0, &mut jump_rule, &mut bind_empty_key);
-                            draw_key(ui, KeyCode::Right, "→", 38.0, &mut jump_rule, &mut bind_empty_key);
-                            if self.keymap_show_numpad {
-                                ui.add_space(8.0);
-                                draw_key(ui, KeyCode::Numpad0, "0", 75.0, &mut jump_rule, &mut bind_empty_key);
-                                draw_key(ui, KeyCode::Period, ".", 36.0, &mut jump_rule, &mut bind_empty_key);
-                            }
-                        });
-
-                        if self.keymap_show_mouse {
-                            ui.add_space(6.0);
-                            ui.separator();
-                            ui.add_space(4.0);
-
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(t.keymap_mouse_label).size(11.0).color(pal.text_muted));
-                                for (kc, lb, w) in [
-                                    (KeyCode::MouseLeft, "LMB", 46.0),
-                                    (KeyCode::MouseMiddle, "MMB", 46.0),
-                                    (KeyCode::MouseRight, "RMB", 46.0),
-                                    (KeyCode::MouseX1, "X1", 38.0),
-                                    (KeyCode::MouseX2, "X2", 38.0),
-                                    (KeyCode::ScrollUp, "Wheel↑", 56.0),
-                                    (KeyCode::ScrollDown, "Wheel↓", 56.0),
-                                    (KeyCode::ScrollLeft, "Wheel←", 56.0),
-                                    (KeyCode::ScrollRight, "Wheel→", 56.0),
-                                ] {
-                                    draw_key(ui, kc, lb, w, &mut jump_rule, &mut bind_empty_key);
-                                }
-                            });
+                            cx += units * u;
                         }
+                    };
 
-                        if !unbound_rules.is_empty() {
+                    // Row 0: Esc + F1..F12 (total = 15.0U exact!)
+                    draw_row(ui, 0, ox, &[
+                        (Some(KeyCode::Escape), "Esc", 1.0), (None, "", 1.0),
+                        (Some(KeyCode::F1), "F1", 1.0), (Some(KeyCode::F2), "F2", 1.0),
+                        (Some(KeyCode::F3), "F3", 1.0), (Some(KeyCode::F4), "F4", 1.0),
+                        (None, "", 0.5),
+                        (Some(KeyCode::F5), "F5", 1.0), (Some(KeyCode::F6), "F6", 1.0),
+                        (Some(KeyCode::F7), "F7", 1.0), (Some(KeyCode::F8), "F8", 1.0),
+                        (None, "", 0.5),
+                        (Some(KeyCode::F9), "F9", 1.0), (Some(KeyCode::F10), "F10", 1.0),
+                        (Some(KeyCode::F11), "F11", 1.0), (Some(KeyCode::F12), "F12", 1.0),
+                    ], &mut jump_rule, &mut bind_empty_key);
+
+                    // Row 1: ` 1..0 - = Bksp (13*1 + 2 = 15.0U exact!)
+                    draw_row(ui, 1, ox, &[
+                        (Some(KeyCode::Grave), "`", 1.0), (Some(KeyCode::Num1), "1", 1.0),
+                        (Some(KeyCode::Num2), "2", 1.0), (Some(KeyCode::Num3), "3", 1.0),
+                        (Some(KeyCode::Num4), "4", 1.0), (Some(KeyCode::Num5), "5", 1.0),
+                        (Some(KeyCode::Num6), "6", 1.0), (Some(KeyCode::Num7), "7", 1.0),
+                        (Some(KeyCode::Num8), "8", 1.0), (Some(KeyCode::Num9), "9", 1.0),
+                        (Some(KeyCode::Num0), "0", 1.0), (Some(KeyCode::Minus), "-", 1.0),
+                        (Some(KeyCode::Equal), "=", 1.0), (Some(KeyCode::Backspace), "Bksp", 2.0),
+                    ], &mut jump_rule, &mut bind_empty_key);
+
+                    // Row 2: Tab Q..P [ ] \ (1.5 + 12*1 + 1.5 = 15.0U exact!)
+                    draw_row(ui, 2, ox, &[
+                        (Some(KeyCode::Tab), "Tab", 1.5), (Some(KeyCode::Q), "Q", 1.0),
+                        (Some(KeyCode::W), "W", 1.0), (Some(KeyCode::E), "E", 1.0),
+                        (Some(KeyCode::R), "R", 1.0), (Some(KeyCode::T), "T", 1.0),
+                        (Some(KeyCode::Y), "Y", 1.0), (Some(KeyCode::U), "U", 1.0),
+                        (Some(KeyCode::I), "I", 1.0), (Some(KeyCode::O), "O", 1.0),
+                        (Some(KeyCode::P), "P", 1.0), (Some(KeyCode::BracketLeft), "[", 1.0),
+                        (Some(KeyCode::BracketRight), "]", 1.0), (Some(KeyCode::Backslash), "\\", 1.5),
+                    ], &mut jump_rule, &mut bind_empty_key);
+
+                    // Row 3: Caps A..L ; ' Enter (1.75 + 11*1 + 2.25 = 15.0U exact!)
+                    draw_row(ui, 3, ox, &[
+                        (Some(KeyCode::CapsLock), "Caps", 1.75), (Some(KeyCode::A), "A", 1.0),
+                        (Some(KeyCode::S), "S", 1.0), (Some(KeyCode::D), "D", 1.0),
+                        (Some(KeyCode::F), "F", 1.0), (Some(KeyCode::G), "G", 1.0),
+                        (Some(KeyCode::H), "H", 1.0), (Some(KeyCode::J), "J", 1.0),
+                        (Some(KeyCode::K), "K", 1.0), (Some(KeyCode::L), "L", 1.0),
+                        (Some(KeyCode::Semicolon), ";", 1.0), (Some(KeyCode::Quote), "'", 1.0),
+                        (Some(KeyCode::Enter), "Enter", 2.25),
+                    ], &mut jump_rule, &mut bind_empty_key);
+
+                    // Row 4: LShift Z..M , . / RShift (2.25 + 10*1 + 2.75 = 15.0U exact!)
+                    draw_row(ui, 4, ox, &[
+                        (Some(KeyCode::LShift), "LShift", 2.25), (Some(KeyCode::Z), "Z", 1.0),
+                        (Some(KeyCode::X), "X", 1.0), (Some(KeyCode::C), "C", 1.0),
+                        (Some(KeyCode::V), "V", 1.0), (Some(KeyCode::B), "B", 1.0),
+                        (Some(KeyCode::N), "N", 1.0), (Some(KeyCode::M), "M", 1.0),
+                        (Some(KeyCode::Comma), ",", 1.0), (Some(KeyCode::Period), ".", 1.0),
+                        (Some(KeyCode::Slash), "/", 1.0), (Some(KeyCode::RShift), "RShift", 2.75),
+                    ], &mut jump_rule, &mut bind_empty_key);
+
+                    // Row 5: LCtrl LWin LAlt Space RAlt RWin Menu RCtrl (1.25*3 + 6.25 + 1.25*4 = 15.0U exact!)
+                    draw_row(ui, 5, ox, &[
+                        (Some(KeyCode::LCtrl), "LCtrl", 1.25), (Some(KeyCode::Win), "LWin", 1.25),
+                        (Some(KeyCode::LAlt), "LAlt", 1.25), (Some(KeyCode::Space), "Space", 6.25),
+                        (Some(KeyCode::RAlt), "RAlt", 1.25), (Some(KeyCode::RWin), "RWin", 1.25),
+                        (Some(KeyCode::Apps), "Menu", 1.25), (Some(KeyCode::RCtrl), "RCtrl", 1.25),
+                    ], &mut jump_rule, &mut bind_empty_key);
+
+                    // Nav & Arrow Block (exact 3.0U wide, aligned flush on every row!)
+                    draw_row(ui, 0, ox + nav_x0, &[
+                        (Some(KeyCode::PrintScreen), "Prt", 1.0),
+                        (Some(KeyCode::ScrollLock), "Scr", 1.0),
+                        (Some(KeyCode::Pause), "Pau", 1.0),
+                    ], &mut jump_rule, &mut bind_empty_key);
+                    draw_row(ui, 1, ox + nav_x0, &[
+                        (Some(KeyCode::Insert), "Ins", 1.0),
+                        (Some(KeyCode::Home), "Hom", 1.0),
+                        (Some(KeyCode::PageUp), "PgU", 1.0),
+                    ], &mut jump_rule, &mut bind_empty_key);
+                    draw_row(ui, 2, ox + nav_x0, &[
+                        (Some(KeyCode::Delete), "Del", 1.0),
+                        (Some(KeyCode::End), "End", 1.0),
+                        (Some(KeyCode::PageDown), "PgD", 1.0),
+                    ], &mut jump_rule, &mut bind_empty_key);
+                    draw_row(ui, 4, ox + nav_x0, &[
+                        (None, "", 1.0),
+                        (Some(KeyCode::Up), "↑", 1.0),
+                        (None, "", 1.0),
+                    ], &mut jump_rule, &mut bind_empty_key);
+                    draw_row(ui, 5, ox + nav_x0, &[
+                        (Some(KeyCode::Left), "←", 1.0),
+                        (Some(KeyCode::Down), "↓", 1.0),
+                        (Some(KeyCode::Right), "→", 1.0),
+                    ], &mut jump_rule, &mut bind_empty_key);
+
+                    // Optional Numpad Block (exact 4.0U wide!)
+                    if self.keymap_show_numpad {
+                        draw_row(ui, 1, ox + num_x0, &[
+                            (Some(KeyCode::NumLock), "Num", 1.0),
+                            (Some(KeyCode::NumpadDiv), "/", 1.0),
+                            (Some(KeyCode::NumpadMul), "*", 1.0),
+                            (Some(KeyCode::NumpadSub), "-", 1.0),
+                        ], &mut jump_rule, &mut bind_empty_key);
+                        draw_row(ui, 2, ox + num_x0, &[
+                            (Some(KeyCode::Numpad7), "7", 1.0),
+                            (Some(KeyCode::Numpad8), "8", 1.0),
+                            (Some(KeyCode::Numpad9), "9", 1.0),
+                            (Some(KeyCode::NumpadAdd), "+", 1.0),
+                        ], &mut jump_rule, &mut bind_empty_key);
+                        draw_row(ui, 3, ox + num_x0, &[
+                            (Some(KeyCode::Numpad4), "4", 1.0),
+                            (Some(KeyCode::Numpad5), "5", 1.0),
+                            (Some(KeyCode::Numpad6), "6", 1.0),
+                        ], &mut jump_rule, &mut bind_empty_key);
+                        draw_row(ui, 4, ox + num_x0, &[
+                            (Some(KeyCode::Numpad1), "1", 1.0),
+                            (Some(KeyCode::Numpad2), "2", 1.0),
+                            (Some(KeyCode::Numpad3), "3", 1.0),
+                        ], &mut jump_rule, &mut bind_empty_key);
+                        draw_row(ui, 5, ox + num_x0, &[
+                            (Some(KeyCode::Numpad0), "0", 2.0),
+                            (Some(KeyCode::Period), ".", 1.0),
+                        ], &mut jump_rule, &mut bind_empty_key);
+                    }
+
+                    // Optional Visual Mouse Diagram (matching Editor Preview Mouse style!)
+                    if self.keymap_show_mouse {
+                        let mx = ox + mouse_x0;
+                        let my = oy + 6.0;
+                        let body_rect = Rect::from_min_size(egui::Pos2::new(mx + 22.0, my), Vec2::new(86.0, 134.0));
+                        ui.painter().rect(
+                            body_rect,
+                            Rounding::same(32.0),
+                            pal.bg_row,
+                            Stroke::new(1.0_f32, pal.border),
+                        );
+                        // LMB / MMB / RMB
+                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 26.0, my + 8.0), Vec2::new(26.0, 42.0)), KeyCode::MouseLeft, "LMB", &mut jump_rule, &mut bind_empty_key);
+                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 54.0, my + 8.0), Vec2::new(22.0, 19.0)), KeyCode::ScrollUp, "W↑", &mut jump_rule, &mut bind_empty_key);
+                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 54.0, my + 29.0), Vec2::new(22.0, 19.0)), KeyCode::MouseMiddle, "M", &mut jump_rule, &mut bind_empty_key);
+                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 54.0, my + 50.0), Vec2::new(22.0, 19.0)), KeyCode::ScrollDown, "W↓", &mut jump_rule, &mut bind_empty_key);
+                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 78.0, my + 8.0), Vec2::new(26.0, 42.0)), KeyCode::MouseRight, "RMB", &mut jump_rule, &mut bind_empty_key);
+                        // Side buttons X2 / X1
+                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx, my + 48.0), Vec2::new(20.0, 26.0)), KeyCode::MouseX2, "X2", &mut jump_rule, &mut bind_empty_key);
+                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx, my + 78.0), Vec2::new(20.0, 26.0)), KeyCode::MouseX1, "X1", &mut jump_rule, &mut bind_empty_key);
+                        // Tilt Wheel Left / Right
+                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 28.0, my + 84.0), Vec2::new(34.0, 22.0)), KeyCode::ScrollLeft, "W←", &mut jump_rule, &mut bind_empty_key);
+                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 66.0, my + 84.0), Vec2::new(34.0, 22.0)), KeyCode::ScrollRight, "W→", &mut jump_rule, &mut bind_empty_key);
+                    }
+
+                    if !unbound_rules.is_empty() {
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(RichText::new(t.keymap_unbound_list).size(11.0).color(pal.text_muted));
@@ -7182,7 +7482,6 @@ impl YumeKeyApp {
                                 }
                             });
                         }
-                    });
                 });
 
             self.show_keymap_modal = open;
@@ -7221,6 +7520,7 @@ impl YumeKeyApp {
                             note: String::new(),
                             enabled: true,
                             trigger: KeyCombo::single(kc),
+                            trigger_binding: None,
                             trigger_mode: TriggerMode::Once,
                             passthrough_trigger: false,
                             interval: DelayMode::Fixed { ms: 0 },
@@ -7242,6 +7542,7 @@ impl YumeKeyApp {
                         note: String::new(),
                         enabled: true,
                         trigger: KeyCombo::single(kc),
+                        trigger_binding: None,
                         trigger_mode: TriggerMode::Once,
                         passthrough_trigger: false,
                         interval: DelayMode::Fixed { ms: 0 },

@@ -579,6 +579,8 @@ pub enum MacroAction {
         smooth_ms: u64,
         #[serde(default)]
         delay_ms: u64,
+        #[serde(default)]
+        raw_delta: bool,
     },
     MouseScroll {
         up: bool,
@@ -619,10 +621,12 @@ pub enum MacroAction {
         #[serde(default)]
         delay_ms: u64,
     },
-    /// Optional Win32 IME / keyboard layout switcher (lang_id == 0 keeps current language)
+    /// Optional Win32/TSF IME / keyboard layout switcher (lang_id == 0 & empty profile_id keeps current)
     SwitchIme {
         #[serde(default)]
         lang_id: u16,
+        #[serde(default)]
+        profile_id: String,
         #[serde(default)]
         ime_mode: ImeMode,
         #[serde(default)]
@@ -638,6 +642,9 @@ pub struct MacroRule {
     pub note: String,
     pub enabled: bool,
     pub trigger: KeyCombo,
+    /// Optional game keybind name (`KeyBinding::action_name`) that this rule's trigger follows automatically.
+    #[serde(default)]
+    pub trigger_binding: Option<String>,
     pub trigger_mode: TriggerMode,
     /// When false (default), physical trigger key is swallowed so the game does not receive the raw key.
     #[serde(default)]
@@ -800,6 +807,16 @@ fn default_record_hotkey() -> KeyCombo {
 }
 
 impl MacroProfile {
+    /// Sync any rule whose `trigger_binding` is linked to a named game keybind (`bindings`).
+    pub fn sync_trigger_bindings(&mut self) {
+        for rule in &mut self.rules {
+            if let Some(ref bind_name) = rule.trigger_binding {
+                if let Some(kb) = self.bindings.iter().find(|b| b.action_name == *bind_name) {
+                    rule.trigger = kb.combo;
+                }
+            }
+        }
+    }
     /// Completely blank clean default profile ("空白") with all optional guards/hotkeys OFF by default.
     pub fn empty_blank() -> Self {
         Self {
@@ -1270,6 +1287,7 @@ mod tests {
             note: String::new(),
             enabled: true,
             trigger: KeyCombo::single(KeyCode::F1),
+            trigger_binding: None,
             trigger_mode: TriggerMode::Once,
             passthrough_trigger: false,
             interval: DelayMode::Fixed { ms: 0 },

@@ -2089,9 +2089,357 @@ pub fn list_installed_ime_languages() -> Vec<(u16, String)> {
     }
 }
 
-/// Switch foreground window keyboard layout (if `lang_id != 0`) and/or IME open/close state.
+
+/// Detailed installed Windows input method / keyboard layout profile (supports Windows TSF
+/// profiles such as 小狼毫 / 粵拼 / US under the same zh-HK LANGID!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImeProfileInfo {
+    pub lang_id: u16,
+    pub profile_id: String,
+    pub label: String,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ComGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+impl ComGuid {
+    const fn new(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> Self {
+        Self { data1: d1, data2: d2, data3: d3, data4: d4 }
+    }
+    fn to_braced(&self) -> String {
+        format!(
+            "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+            self.data1, self.data2, self.data3,
+            self.data4[0], self.data4[1],
+            self.data4[2], self.data4[3], self.data4[4], self.data4[5], self.data4[6], self.data4[7],
+        )
+    }
+    fn parse_braced(s: &str) -> Option<Self> {
+        let h: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+        if h.len() != 32 {
+            return None;
+        }
+        let d1 = u32::from_str_radix(&h[0..8], 16).ok()?;
+        let d2 = u16::from_str_radix(&h[8..12], 16).ok()?;
+        let d3 = u16::from_str_radix(&h[12..16], 16).ok()?;
+        let mut d4 = [0u8; 8];
+        for i in 0..8 {
+            d4[i] = u8::from_str_radix(&h[16 + i * 2..18 + i * 2], 16).ok()?;
+        }
+        Some(Self { data1: d1, data2: d2, data3: d3, data4: d4 })
+    }
+}
+
+#[repr(C)]
+struct TfInputProcessorProfile {
+    dw_profile_type: u32,
+    langid: u16,
+    clsid: ComGuid,
+    guid_profile: ComGuid,
+    catid: ComGuid,
+    hkl_substitute: isize,
+    dw_caps: u32,
+    hkl: isize,
+    dw_flags: u32,
+}
+
+const CLSID_TF_INPUT_PROCESSOR_PROFILES: ComGuid = ComGuid::new(
+    0x33C53A50, 0xF456, 0x4884, [0xB0, 0x49, 0x85, 0xFD, 0x64, 0x3E, 0xCF, 0xED],
+);
+const IID_ITF_INPUT_PROCESSOR_PROFILE_MGR: ComGuid = ComGuid::new(
+    0x71C6E74C, 0x0F28, 0x11D8, [0xA8, 0x2A, 0x00, 0x06, 0x5B, 0x84, 0x43, 0x5C],
+);
+const TF_PROFILETYPE_INPUTPROCESSOR: u32 = 1;
+const TF_PROFILETYPE_KEYBOARDLAYOUT: u32 = 2;
+const TF_IPP_FLAG_ENABLED: u32 = 0x0000_0002;
+const TF_IPPMF_FORSESSION: u32 = 0x2000_0000;
+const TF_IPPMF_ENABLEPROFILE: u32 = 0x0000_0001;
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(pvReserved: *mut std::ffi::c_void, dwCoInit: u32) -> i32;
+    fn CoUninitialize();
+    fn CoCreateInstance(
+        rclsid: *const ComGuid,
+        pUnkOuter: *mut std::ffi::c_void,
+        dwClsContext: u32,
+        riid: *const ComGuid,
+        ppv: *mut *mut std::ffi::c_void,
+    ) -> i32;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegGetValueW(
+        hkey: isize,
+        lpSubKey: *const u16,
+        lpValue: *const u16,
+        dwFlags: u32,
+        pdwType: *mut u32,
+        pvData: *mut std::ffi::c_void,
+        pcbData: *mut u32,
+    ) -> i32;
+}
+
+#[link(name = "shlwapi")]
+extern "system" {
+    fn SHLoadIndirectString(
+        pszSource: *const u16,
+        pszOutBuf: *mut u16,
+        cchOutBuf: u32,
+        ppvReserved: *mut *mut std::ffi::c_void,
+    ) -> i32;
+}
+
+fn reg_read_hklm_string(subkey: &str, value: &str) -> Option<String> {
+    const HKEY_LOCAL_MACHINE: isize = -2147483646; // 0x80000002
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004;
+    let sk: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let val: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = [0u16; 512];
+    let mut bytes = (buf.len() * 2) as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            sk.as_ptr(),
+            val.as_ptr(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            &mut bytes,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let raw = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.starts_with('@') {
+        let src: Vec<u16> = raw.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut out = [0u16; 512];
+        let hr = unsafe {
+            SHLoadIndirectString(src.as_ptr(), out.as_mut_ptr(), out.len() as u32, std::ptr::null_mut())
+        };
+        if hr >= 0 {
+            let olen = out.iter().position(|&c| c == 0).unwrap_or(out.len());
+            let resolved = String::from_utf16_lossy(&out[..olen]).trim().to_string();
+            if !resolved.is_empty() {
+                return Some(resolved);
+            }
+        }
+    }
+    Some(raw)
+}
+
+fn describe_tsf_profile(p: &TfInputProcessorProfile) -> String {
+    let lang = ime_lang_label(p.langid);
+    if p.dw_profile_type == TF_PROFILETYPE_INPUTPROCESSOR {
+        let key = format!(
+            "SOFTWARE\\Microsoft\\CTF\\TIP\\{}\\LanguageProfile\\0x{:08X}\\{}",
+            p.clsid.to_braced(),
+            p.langid as u32,
+            p.guid_profile.to_braced()
+        );
+        if let Some(desc) = reg_read_hklm_string(&key, "Display Description")
+            .or_else(|| reg_read_hklm_string(&key, "Description"))
+        {
+            return format!("{} - {}", lang, desc);
+        }
+        return format!("{} - IME", lang);
+    }
+    // Keyboard layout (e.g. US keyboard under zh-HK)
+    let dev_id = ((p.hkl as usize) >> 16) & 0xFFFF;
+    let klid = if dev_id != 0 { dev_id } else { p.langid as usize };
+    let key = format!("SYSTEM\\CurrentControlSet\\Control\\Keyboard Layouts\\{:08X}", klid);
+    if let Some(desc) = reg_read_hklm_string(&key, "Layout Display Name")
+        .or_else(|| reg_read_hklm_string(&key, "Layout Text"))
+    {
+        return format!("{} - {}", lang, desc);
+    }
+    if dev_id == 0x0409 {
+        return format!("{} - US", lang);
+    }
+    lang
+}
+
+static IME_PROFILE_CACHE: OnceLock<Mutex<(Instant, Vec<ImeProfileInfo>)>> = OnceLock::new();
+
+/// Enumerate all enabled Windows TSF input method profiles + keyboard layouts (cached 5s).
+pub fn list_installed_ime_profiles() -> Vec<ImeProfileInfo> {
+    let cache = IME_PROFILE_CACHE.get_or_init(|| {
+        Mutex::new((Instant::now() - Duration::from_secs(60), Vec::new()))
+    });
+    if let Ok(g) = cache.lock() {
+        if g.0.elapsed() < Duration::from_secs(5) && !g.1.is_empty() {
+            return g.1.clone();
+        }
+    }
+
+    let mut out: Vec<ImeProfileInfo> = Vec::new();
+    unsafe {
+        let co_hr = CoInitializeEx(std::ptr::null_mut(), 0x2); // COINIT_APARTMENTTHREADED
+        let mut mgr_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_TF_INPUT_PROCESSOR_PROFILES,
+            std::ptr::null_mut(),
+            1, // CLSCTX_INPROC_SERVER
+            &IID_ITF_INPUT_PROCESSOR_PROFILE_MGR,
+            &mut mgr_ptr,
+        );
+        if hr >= 0 && !mgr_ptr.is_null() {
+            let vtbl = *(mgr_ptr as *const *const usize);
+            type EnumProfilesFn = unsafe extern "system" fn(*mut std::ffi::c_void, u16, *mut *mut std::ffi::c_void) -> i32;
+            type ReleaseFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
+            let enum_fn: EnumProfilesFn = std::mem::transmute(*vtbl.add(6));
+            let mgr_release: ReleaseFn = std::mem::transmute(*vtbl.add(2));
+
+            let mut enum_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            if enum_fn(mgr_ptr, 0, &mut enum_ptr) >= 0 && !enum_ptr.is_null() {
+                let evtbl = *(enum_ptr as *const *const usize);
+                type NextFn = unsafe extern "system" fn(*mut std::ffi::c_void, u32, *mut TfInputProcessorProfile, *mut u32) -> i32;
+                let next_fn: NextFn = std::mem::transmute(*evtbl.add(4));
+                let enum_release: ReleaseFn = std::mem::transmute(*evtbl.add(2));
+
+                let mut prof: TfInputProcessorProfile = std::mem::zeroed();
+                let mut fetched: u32 = 0;
+                while next_fn(enum_ptr, 1, &mut prof, &mut fetched) == 0 && fetched == 1 {
+                    if (prof.dw_flags & TF_IPP_FLAG_ENABLED) == 0 {
+                        continue;
+                    }
+                    let pid = if prof.dw_profile_type == TF_PROFILETYPE_INPUTPROCESSOR {
+                        format!(
+                            "tip:{:04X}|{}|{}",
+                            prof.langid,
+                            prof.clsid.to_braced(),
+                            prof.guid_profile.to_braced()
+                        )
+                    } else if prof.dw_profile_type == TF_PROFILETYPE_KEYBOARDLAYOUT {
+                        format!("hkl:{:04X}|{:X}", prof.langid, prof.hkl as usize)
+                    } else {
+                        continue;
+                    };
+                    if !out.iter().any(|x| x.profile_id == pid) {
+                        out.push(ImeProfileInfo {
+                            lang_id: prof.langid,
+                            profile_id: pid,
+                            label: describe_tsf_profile(&prof),
+                        });
+                    }
+                }
+                enum_release(enum_ptr);
+            }
+            mgr_release(mgr_ptr);
+        }
+        if co_hr == 0 || co_hr == 1 {
+            CoUninitialize();
+        }
+    }
+
+    if out.is_empty() {
+        for (id, lbl) in list_installed_ime_languages() {
+            out.push(ImeProfileInfo {
+                lang_id: id,
+                profile_id: String::new(),
+                label: lbl,
+            });
+        }
+    }
+    if let Ok(mut g) = cache.lock() {
+        *g = (Instant::now(), out.clone());
+    }
+    out
+}
+
+fn activate_tsf_profile_id(profile_id: &str) -> bool {
+    let mut parts = profile_id.split('|');
+    let head = match parts.next() {
+        Some(h) => h,
+        None => return false,
+    };
+    unsafe {
+        let co_hr = CoInitializeEx(std::ptr::null_mut(), 0x2);
+        let mut mgr_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_TF_INPUT_PROCESSOR_PROFILES,
+            std::ptr::null_mut(),
+            1,
+            &IID_ITF_INPUT_PROCESSOR_PROFILE_MGR,
+            &mut mgr_ptr,
+        );
+        let mut ok = false;
+        if hr >= 0 && !mgr_ptr.is_null() {
+            let vtbl = *(mgr_ptr as *const *const usize);
+            type ActivateFn = unsafe extern "system" fn(
+                *mut std::ffi::c_void,
+                u32,
+                u16,
+                *const ComGuid,
+                *const ComGuid,
+                isize,
+                u32,
+            ) -> i32;
+            type ReleaseFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
+            let activate_fn: ActivateFn = std::mem::transmute(*vtbl.add(3));
+            let mgr_release: ReleaseFn = std::mem::transmute(*vtbl.add(2));
+
+            let null_guid = ComGuid::new(0, 0, 0, [0; 8]);
+            if let Some(hex_lang) = head.strip_prefix("tip:") {
+                if let (Ok(langid), Some(clsid_s), Some(guid_s)) =
+                    (u16::from_str_radix(hex_lang, 16), parts.next(), parts.next())
+                {
+                    if let (Some(clsid), Some(guid)) =
+                        (ComGuid::parse_braced(clsid_s), ComGuid::parse_braced(guid_s))
+                    {
+                        ok = activate_fn(
+                            mgr_ptr,
+                            TF_PROFILETYPE_INPUTPROCESSOR,
+                            langid,
+                            &clsid,
+                            &guid,
+                            0,
+                            TF_IPPMF_FORSESSION | TF_IPPMF_ENABLEPROFILE,
+                        ) >= 0;
+                    }
+                }
+            } else if let Some(hex_lang) = head.strip_prefix("hkl:") {
+                if let (Ok(langid), Some(hkl_s)) =
+                    (u16::from_str_radix(hex_lang, 16), parts.next())
+                {
+                    if let Ok(hkl_val) = usize::from_str_radix(hkl_s, 16) {
+                        ok = activate_fn(
+                            mgr_ptr,
+                            TF_PROFILETYPE_KEYBOARDLAYOUT,
+                            langid,
+                            &null_guid,
+                            &null_guid,
+                            hkl_val as isize,
+                            TF_IPPMF_FORSESSION | TF_IPPMF_ENABLEPROFILE,
+                        ) >= 0;
+                    }
+                }
+            }
+            mgr_release(mgr_ptr);
+        }
+        if co_hr == 0 || co_hr == 1 {
+            CoUninitialize();
+        }
+        ok
+    }
+}
+
+/// Switch foreground window keyboard layout / Windows TSF IME profile and/or IME open/close state.
 /// Completely opt-in: only called when a macro explicitly contains a `SwitchIme` step.
-pub fn switch_foreground_ime(lang_id: u16, ime_mode: ImeMode) {
+pub fn switch_foreground_ime(lang_id: u16, profile_id: &str, ime_mode: ImeMode) {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.is_null() {
@@ -2099,7 +2447,10 @@ pub fn switch_foreground_ime(lang_id: u16, ime_mode: ImeMode) {
             return;
         }
         let mut hkl_posted = false;
-        if lang_id != 0 {
+        if !profile_id.is_empty() && activate_tsf_profile_id(profile_id) {
+            hkl_posted = true;
+            thread::sleep(Duration::from_millis(12));
+        } else if lang_id != 0 {
             let count = GetKeyboardLayoutList(0, std::ptr::null_mut());
             if count > 0 {
                 let mut hkls = vec![std::ptr::null_mut(); count as usize];
@@ -5092,8 +5443,9 @@ fn execute_steps(
                 dy,
                 smooth_ms,
                 delay_ms,
+                raw_delta,
             } => {
-                move_mouse_smooth_rel(*dx, *dy, *smooth_ms, state_arc);
+                move_mouse_smooth_rel(*dx, *dy, *smooth_ms, *raw_delta, state_arc);
                 if *delay_ms > 0 {
                     thread::sleep(Duration::from_millis(*delay_ms));
                 }
@@ -5166,10 +5518,11 @@ fn execute_steps(
             }
             MacroAction::SwitchIme {
                 lang_id,
+                profile_id,
                 ime_mode,
                 delay_ms,
             } => {
-                switch_foreground_ime(*lang_id, *ime_mode);
+                switch_foreground_ime(*lang_id, profile_id, *ime_mode);
                 if *delay_ms > 0 {
                     thread::sleep(Duration::from_millis(*delay_ms));
                 }
@@ -5576,10 +5929,20 @@ fn move_mouse_smooth_rel(
     dx: i32,
     dy: i32,
     smooth_ms: u64,
+    raw_delta: bool,
     state_arc: &Arc<Mutex<EngineState>>,
 ) {
     if dx == 0 && dy == 0 {
         return;
+    }
+    if !raw_delta {
+        // Exact pixel relative move: immune to Windows Enhance Pointer Precision (mouse acceleration),
+        // guaranteeing instant and smooth trajectory travel the exact same pixel distance!
+        let mut pt = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut pt) } != 0 {
+            move_mouse_smooth_abs(pt.x + dx, pt.y + dy, smooth_ms, state_arc);
+            return;
+        }
     }
     if smooth_ms == 0 {
         send_mouse_move_rel(dx, dy);
