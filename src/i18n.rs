@@ -203,6 +203,10 @@ pub struct Strings {
     pub keymap_hint: &'static str,
     pub keymap_mouse_label: &'static str,
     pub keymap_unbound_list: &'static str,
+    pub set_tab_about: &'static str,
+    pub about_coffee_title: &'static str,
+    pub about_coffee_desc: &'static str,
+    pub about_coffee_btn: &'static str,
 
     // 10 Built-in Themes in exact user-specified order
     pub theme_auto: &'static str,
@@ -667,6 +671,10 @@ static ZH_TW: Strings = Strings {
     keymap_hint: "亮色＝已綁定巨集（點擊直接跳轉編輯）；空白鍵點擊可綁定至當前未設鍵巨集，或直接新建巨集。",
     keymap_mouse_label: "滑鼠與滾輪",
     keymap_unbound_list: "未綁定按鍵的巨集：",
+    set_tab_about: "關於 YumeKey",
+    about_coffee_title: "☕ 支持與贊助",
+    about_coffee_desc: "如果 YumeKey 幫到你更輕鬆打機或工作，歡迎到 GitHub 俾粒 ⭐ Star，或透過 Buy Me a Coffee 請作者飲杯咖啡！",
+    about_coffee_btn: "☕ Buy Me a Coffee ↗",
 
     theme_auto: "自動",
     theme_pure_black: "純黑",
@@ -1118,6 +1126,10 @@ static ZH_CN: Strings = Strings {
     keymap_hint: "亮色＝已绑定宏（点击直接跳转编辑）；空白键点击可绑定至当前未设键宏，或直接新建宏。",
     keymap_mouse_label: "鼠标与滚轮",
     keymap_unbound_list: "未绑定按键的宏：",
+    set_tab_about: "关于 YumeKey",
+    about_coffee_title: "☕ 支持与赞助",
+    about_coffee_desc: "如果 YumeKey 帮到你更轻松游戏或工作，欢迎到 GitHub 点个 ⭐ Star，或通过 Buy Me a Coffee 请作者喝杯咖啡！",
+    about_coffee_btn: "☕ Buy Me a Coffee ↗",
 
     theme_auto: "自动",
     theme_pure_black: "纯黑",
@@ -1569,6 +1581,10 @@ static EN: Strings = Strings {
     keymap_hint: "Lit keys = bound macros (click to jump & edit). Click an empty key to bind the current unbound macro or create a new one.",
     keymap_mouse_label: "Mouse & Wheel",
     keymap_unbound_list: "Unbound macros:",
+    set_tab_about: "About YumeKey",
+    about_coffee_title: "☕ Support Development",
+    about_coffee_desc: "If YumeKey makes your gaming or workflow smoother, feel free to star the repo on GitHub or buy the author a coffee!",
+    about_coffee_btn: "☕ Buy Me a Coffee ↗",
 
     theme_auto: "Auto",
     theme_pure_black: "Pure Black",
@@ -2020,6 +2036,10 @@ static KO: Strings = Strings {
     keymap_hint: "강조된 키 = 바인딩된 매크로(클릭하여 편집 이동). 빈 키를 클릭하면 현재 미지정 매크로에 바인딩하거나 새 매크로를 만듭니다.",
     keymap_mouse_label: "마우스 및 휠",
     keymap_unbound_list: "키 미지정 매크로:",
+    set_tab_about: "YumeKey 정보",
+    about_coffee_title: "☕ 개발 후원",
+    about_coffee_desc: "YumeKey가 도움이 되셨다면 GitHub에 ⭐ Star를 눌러주시거나 Buy Me a Coffee로 응원해 주세요!",
+    about_coffee_btn: "☕ Buy Me a Coffee ↗",
 
     theme_auto: "자동",
     theme_pure_black: "순수 블랙",
@@ -2471,6 +2491,10 @@ static TH: Strings = Strings {
     keymap_hint: "ปุ่มที่สว่าง = มาโครที่ผูกไว้แล้ว (คลิกเพื่อข้ามไปแก้ไข) คลิกปุ่มว่างเพื่อผูกกับมาโครที่ยังไม่ตั้งปุ่มหรือสร้างใหม่",
     keymap_mouse_label: "เมาส์และลูกกลิ้ง",
     keymap_unbound_list: "มาโครที่ยังไม่ได้ผูกปุ่ม:",
+    set_tab_about: "เกี่ยวกับ YumeKey",
+    about_coffee_title: "☕ สนับสนุนผู้พัฒนา",
+    about_coffee_desc: "หาก YumeKey ช่วยให้ใช้งานสะดวกขึ้น สามารถกด ⭐ Star บน GitHub หรือเลี้ยงกาแฟผู้พัฒนาได้!",
+    about_coffee_btn: "☕ Buy Me a Coffee ↗",
 
     theme_auto: "อัตโนมัติ",
     theme_pure_black: "ดำล้วน",
