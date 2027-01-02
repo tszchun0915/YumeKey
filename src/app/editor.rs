@@ -604,7 +604,6 @@ impl YumeKeyApp {
                         let mut edit_comment_req: Option<usize> = None;
 
                         // Row 1: Rule Name, Note, Trigger, Mode, Record/Dup/Del (spacious, never overlaps!)
-                        let trig_disp = self.profile.rules[ridx].trigger.display();
                         ui.horizontal_wrapped(|ui| {
                             changed |= ui
                                 .add(
@@ -619,7 +618,12 @@ impl YumeKeyApp {
                                         .hint_text(t.editor_note_hint),
                                 )
                                 .changed();
-                            self.capture_button(ui, CaptureTarget::RuleTrigger(ridx), trig_disp);
+                            let (trig_changed, trig_cap) =
+                                self.ui_hybrid_rule_trigger(ui, ridx, "ed_trig", 22.0);
+                            changed |= trig_changed;
+                            if let Some(ct) = trig_cap {
+                                cap_req = Some(ct);
+                            }
                             let is_cap_this = self.capture_target == Some(CaptureTarget::RuleTrigger(ridx));
                             if !is_cap_this && !self.profile.rules[ridx].trigger.is_unbound() {
                                 if ui
@@ -628,7 +632,7 @@ impl YumeKeyApp {
                                             .fill(pal.bg_row)
                                             .stroke(Stroke::new(1.0_f32, pal.border))
                                             .rounding(Rounding::same(5.0))
-                                            .min_size(Vec2::new(20.0, 20.0)),
+                                            .min_size(Vec2::new(20.0, 22.0)),
                                     )
                                     .on_hint_hover(show_hints, t.tip_clear_key)
                                     .clicked()
@@ -638,43 +642,6 @@ impl YumeKeyApp {
                                     self.profile.rules[ridx].trigger_binding = None;
                                     changed = true;
                                 }
-                            }
-                            if !self.profile.key_bindings.is_empty() {
-                                let cur_tb = self.profile.rules[ridx].trigger_binding.clone();
-                                let tb_lbl = match &cur_tb {
-                                    Some(name) => format!("🔗 {}", name),
-                                    None => t.trig_follow_bind.to_string(),
-                                };
-                                let bind_list: Vec<(String, KeyCombo)> = self
-                                    .profile
-                                    .key_bindings
-                                    .iter()
-                                    .map(|b| (b.name.clone(), b.combo.clone()))
-                                    .collect();
-                                egui::ComboBox::from_id_salt(("rule_trig_bind", ridx))
-                                    .selected_text(RichText::new(tb_lbl).size(11.0))
-                                    .width(90.0)
-                                    .show_ui(ui, |ui| {
-                                        if ui
-                                            .selectable_label(cur_tb.is_none(), t.trig_follow_none)
-                                            .clicked()
-                                        {
-                                            self.profile.rules[ridx].trigger_binding = None;
-                                            changed = true;
-                                        }
-                                        for (bname, bcombo) in &bind_list {
-                                            let active = cur_tb.as_deref() == Some(bname.as_str());
-                                            let row_txt = format!("{} ({})", bname, bcombo.display());
-                                            if ui.selectable_label(active, row_txt).clicked() {
-                                                self.profile.rules[ridx].trigger_binding =
-                                                    Some(bname.clone());
-                                                self.profile.rules[ridx].trigger = bcombo.clone();
-                                                changed = true;
-                                            }
-                                        }
-                                    })
-                                    .response
-                                    .on_hint_hover(show_hints, t.trig_follow_tip);
                             }
 
                             let r = &mut self.profile.rules[ridx];
@@ -1025,35 +992,42 @@ impl YumeKeyApp {
                                     MacroStep::new(MacroAction::LoopEnd),
                                 ]);
                             }
-                            if ui.small_button(t.editor_add_comment).clicked() {
-                                add_steps = Some(vec![MacroStep::new(MacroAction::Comment {
-                                    text: String::new(),
-                                })]);
-                            }
-                            if ui.small_button(t.editor_add_open).clicked() {
-                                add_steps = Some(vec![MacroStep::new(MacroAction::OpenTarget {
-                                    target: "ms-screenclip:".to_string(),
-                                    args: String::new(),
-                                    run_as_admin: false,
-                                    focus_window_only: false,
-                                    delay_ms: def_delay,
-                                })]);
-                            }
-                            if ui.small_button(t.editor_add_text).clicked() {
-                                add_steps = Some(vec![MacroStep::new(MacroAction::SendText {
-                                    text: String::new(),
-                                    paste_mode: true,
-                                    delay_ms: def_delay,
-                                })]);
-                            }
-                            if ui.small_button(t.editor_add_ime).clicked() {
-                                add_steps = Some(vec![MacroStep::new(MacroAction::SwitchIme {
-                                    lang_id: 0,
-                                    profile_id: String::new(),
-                                    ime_mode: ImeMode::English,
-                                    delay_ms: def_delay,
-                                })]);
-                            }
+                            ui.menu_button(t.editor_add_more, |ui| {
+                                ui.set_min_width(118.0);
+                                if ui.button(t.editor_add_comment).clicked() {
+                                    add_steps = Some(vec![MacroStep::new(MacroAction::Comment {
+                                        text: String::new(),
+                                    })]);
+                                    ui.close_menu();
+                                }
+                                if ui.button(t.editor_add_open).clicked() {
+                                    add_steps = Some(vec![MacroStep::new(MacroAction::OpenTarget {
+                                        target: "ms-screenclip:".to_string(),
+                                        args: String::new(),
+                                        run_as_admin: false,
+                                        focus_window_only: false,
+                                        delay_ms: def_delay,
+                                    })]);
+                                    ui.close_menu();
+                                }
+                                if ui.button(t.editor_add_text).clicked() {
+                                    add_steps = Some(vec![MacroStep::new(MacroAction::SendText {
+                                        text: String::new(),
+                                        paste_mode: true,
+                                        delay_ms: def_delay,
+                                    })]);
+                                    ui.close_menu();
+                                }
+                                if ui.button(t.editor_add_ime).clicked() {
+                                    add_steps = Some(vec![MacroStep::new(MacroAction::SwitchIme {
+                                        lang_id: 0,
+                                        profile_id: String::new(),
+                                        ime_mode: ImeMode::English,
+                                        delay_ms: def_delay,
+                                    })]);
+                                    ui.close_menu();
+                                }
+                            });
 
                             ui.separator();
 

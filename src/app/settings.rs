@@ -151,6 +151,24 @@ impl YumeKeyApp {
         ui.separator();
         ui.add_space(6.0);
 
+        // Section 2.8: Trigger <-> Game Keybind Sync (Opt-in, default OFF)
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(
+                    &mut self.settings.sync_trigger_with_keybinds,
+                    t.editor_sync_trig_keybind,
+                )
+                .changed()
+            {
+                config::save_settings(&self.settings);
+            }
+            self.hint_icon(ui, t.editor_sync_trig_keybind_tip);
+        });
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+
         // Section 3: Default Editor Delay
         ui.horizontal(|ui| {
             ui.label(pal.styled(t.set_def_delay_title, TextRole::Heading2, false));
