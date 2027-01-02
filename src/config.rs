@@ -812,7 +812,7 @@ impl MacroProfile {
         for rule in &mut self.rules {
             if let Some(ref bind_name) = rule.trigger_binding {
                 if let Some(kb) = self.key_bindings.iter().find(|b| b.name == *bind_name) {
-                    rule.trigger = kb.combo;
+                    rule.trigger = kb.combo.clone();
                 }
             }
         }

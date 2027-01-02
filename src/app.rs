@@ -7222,7 +7222,7 @@ impl YumeKeyApp {
                     let ox = canvas_rect.min.x;
                     let oy = canvas_rect.min.y;
 
-                    let mut draw_key_rect = |ui: &mut egui::Ui,
+                    let draw_key_rect = |ui: &mut egui::Ui,
                                              rect: Rect,
                                              code: KeyCode,
                                              label: &str,
@@ -7304,7 +7304,7 @@ impl YumeKeyApp {
                     };
 
                     // Helper to place a row of keys using exact 1U unit widths (every main row sums to 15.0U!)
-                    let mut draw_row = |ui: &mut egui::Ui,
+                    let draw_row = |ui: &mut egui::Ui,
                                         row: usize,
                                         x_start: f32,
                                         keys: &[(Option<KeyCode>, &str, f32)],
