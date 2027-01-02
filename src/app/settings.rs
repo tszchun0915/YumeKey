@@ -1,6 +1,6 @@
 use super::{
-    apply_visual_reorder, compute_drag_slot, insert_index_for, CaptureTarget, ListTarget,
-    YumeKeyApp, SettingsSubTab,
+    apply_visual_reorder, compute_drag_slot, insert_index_for, CaptureTarget, AppMaybeHoverExt,
+    ListTarget, SettingsSubTab, YumeKeyApp,
 };
 use crate::config::{
     self, DefaultDelayMode, Language, MasterHotkeyMode, ProfileHotkey, ThemeMode,
@@ -688,7 +688,7 @@ impl YumeKeyApp {
                 });
             }
 
-            SettingsSubTab::SystemLang => {
+            SettingsSubTab::SystemStartup => {
                 let card_w = (ui.available_width() - 12.0).clamp(420.0, 680.0);
                 // Language + Editor Default Delay Mode (#10, #14)
                 pal.card().show(ui, |ui| {
@@ -772,10 +772,9 @@ impl YumeKeyApp {
                         });
                     }
                 });
-            }
 
-            SettingsSubTab::ToolsStartup => {
-                let card_w = (ui.available_width() - 12.0).clamp(420.0, 680.0);
+                ui.add_space(8.0);
+
                 // System Tools & Startup (#10, #22, #24, #25)
                 pal.card().show(ui, |ui| {
                     ui.set_min_width(card_w);
@@ -1240,7 +1239,7 @@ impl YumeKeyApp {
                                         ui.label("←");
                                         let only = self.settings.profile_hotkeys[i].only_in_target_app;
                                         let lbl = if only { t.ph_scope_local } else { t.ph_scope_global };
-                                        if ui.small_button(lbl).on_hover_text(t.ph_scope_hint).clicked() {
+                                        if ui.small_button(lbl).on_hint_hover(self.settings.show_hints, t.ph_scope_hint).clicked() {
                                             self.settings.profile_hotkeys[i].only_in_target_app = !only;
                                             hk_changed = true;
                                             child_hit = true;
@@ -1404,20 +1403,19 @@ impl YumeKeyApp {
                 let body = |txt: &str| RichText::new(txt).size(11.5).color(pal.text_main);
                 let ex = |txt: &str| RichText::new(txt).size(11.0).color(pal.text_muted);
 
-                // Section 1: Fixed Emergency Shortcuts — 2 clean rows!
+                // Section 1: Scannable 3-Step Quick Start Card (Emergency Shortcuts live in System & Startup — no duplicate!)
                 pal.card().show(ui, |ui| {
                     ui.set_min_width(card_w);
                     ui.set_max_width(card_w);
-                    style_clean_collapsing(ui, &pal);
-                    egui::CollapsingHeader::new(h1(t.set_panic_title))
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            ui.add_space(4.0);
-                            draw_emergency_shortcuts_rows(ui, t, &pal);
-                        });
+                    ui.label(h1(t.guide_quickstart_title));
+                    ui.add_space(6.0);
+                    for step_txt in [t.guide_qs_step1, t.guide_qs_step2, t.guide_qs_step3] {
+                        ui.label(body(step_txt));
+                        ui.add_space(3.0);
+                    }
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(8.0);
 
                 // Section 2: Interactive Feature Chapters
                 pal.card().show(ui, |ui| {

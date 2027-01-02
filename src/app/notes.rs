@@ -1,4 +1,4 @@
-use super::YumeKeyApp;
+use super::{AppMaybeHoverExt, YumeKeyApp};
 use crate::config::{self, NoteImage, NoteImageAlign};
 use crate::engine;
 use crate::theme::{compact_text_option, red_delete_button};
@@ -160,7 +160,7 @@ impl YumeKeyApp {
                         egui::Button::new(RichText::new("B").size(12.5).strong())
                             .min_size(Vec2::new(24.0, 22.0)),
                     )
-                    .on_hover_text("**Bold** (wraps selection)")
+                    .on_hint_hover(self.settings.show_hints, t.notes_tip_bold)
                     .clicked()
                 {
                     wrap_req = Some(("**", "**", "粗體"));
@@ -170,7 +170,7 @@ impl YumeKeyApp {
                         egui::Button::new(RichText::new("I").size(12.5).italics())
                             .min_size(Vec2::new(24.0, 22.0)),
                     )
-                    .on_hover_text("*Italic* (wraps selection)")
+                    .on_hint_hover(self.settings.show_hints, t.notes_tip_italic)
                     .clicked()
                 {
                     wrap_req = Some(("*", "*", "斜體"));
@@ -180,7 +180,7 @@ impl YumeKeyApp {
                         egui::Button::new(RichText::new("T+").size(11.5).strong())
                             .min_size(Vec2::new(26.0, 22.0)),
                     )
-                    .on_hover_text("<size=20>Large</size> (wraps selection)")
+                    .on_hint_hover(self.settings.show_hints, t.notes_tip_large)
                     .clicked()
                 {
                     wrap_req = Some(("<size=20>", "</size>", "大字"));
@@ -190,7 +190,7 @@ impl YumeKeyApp {
                         egui::Button::new(RichText::new("T-").size(11.0))
                             .min_size(Vec2::new(26.0, 22.0)),
                     )
-                    .on_hover_text("<size=11>Small</size> (wraps selection)")
+                    .on_hint_hover(self.settings.show_hints, t.notes_tip_small)
                     .clicked()
                 {
                     wrap_req = Some(("<size=11>", "</size>", "小字"));
@@ -200,7 +200,7 @@ impl YumeKeyApp {
                         egui::Button::new(RichText::new("H").size(12.0).strong())
                             .min_size(Vec2::new(24.0, 22.0)),
                     )
-                    .on_hover_text("## Heading")
+                    .on_hint_hover(self.settings.show_hints, t.notes_tip_heading)
                     .clicked()
                 {
                     insert_block_req = Some("\n## 標題\n");

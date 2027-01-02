@@ -92,6 +92,7 @@ impl YumeKeyApp {
                                             note: String::new(),
                                             enabled: true,
                                             trigger: KeyCombo::unbound(),
+                                            trigger_binding: None,
                                             trigger_mode: TriggerMode::Once,
                                             passthrough_trigger: false,
                                             interval: DelayMode::Fixed { ms: 0 },
@@ -111,7 +112,7 @@ impl YumeKeyApp {
                                 }
                                 if ui
                                     .small_button(RichText::new(t.btn_keymap_view).size(11.0))
-                                    .on_hover_text(t.keymap_title)
+                                    .on_hint_hover(show_hints, t.keymap_title)
                                     .clicked()
                                 {
                                     self.show_keymap_modal = !self.show_keymap_modal;
@@ -629,13 +630,51 @@ impl YumeKeyApp {
                                             .rounding(Rounding::same(5.0))
                                             .min_size(Vec2::new(20.0, 20.0)),
                                     )
-                                    .on_hover_text(t.tip_clear_key)
+                                    .on_hint_hover(show_hints, t.tip_clear_key)
                                     .clicked()
                                 {
                                     self.push_undo_snapshot();
                                     self.profile.rules[ridx].trigger = KeyCombo::unbound();
+                                    self.profile.rules[ridx].trigger_binding = None;
                                     changed = true;
                                 }
+                            }
+                            if !self.profile.bindings.is_empty() {
+                                let cur_tb = self.profile.rules[ridx].trigger_binding.clone();
+                                let tb_lbl = match &cur_tb {
+                                    Some(name) => format!("🔗 {}", name),
+                                    None => t.trig_follow_bind.to_string(),
+                                };
+                                let bind_list: Vec<(String, KeyCombo)> = self
+                                    .profile
+                                    .bindings
+                                    .iter()
+                                    .map(|b| (b.action_name.clone(), b.combo))
+                                    .collect();
+                                egui::ComboBox::from_id_salt(("rule_trig_bind", ridx))
+                                    .selected_text(RichText::new(tb_lbl).size(11.0))
+                                    .width(90.0)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(cur_tb.is_none(), t.trig_follow_none)
+                                            .clicked()
+                                        {
+                                            self.profile.rules[ridx].trigger_binding = None;
+                                            changed = true;
+                                        }
+                                        for (bname, bcombo) in &bind_list {
+                                            let active = cur_tb.as_deref() == Some(bname.as_str());
+                                            let row_txt = format!("{} ({})", bname, bcombo.display());
+                                            if ui.selectable_label(active, row_txt).clicked() {
+                                                self.profile.rules[ridx].trigger_binding =
+                                                    Some(bname.clone());
+                                                self.profile.rules[ridx].trigger = *bcombo;
+                                                changed = true;
+                                            }
+                                        }
+                                    })
+                                    .response
+                                    .on_hint_hover(show_hints, t.trig_follow_tip);
                             }
 
                             let r = &mut self.profile.rules[ridx];
@@ -968,6 +1007,7 @@ impl YumeKeyApp {
                                     dy: 0,
                                     smooth_ms: 0,
                                     delay_ms: def_delay,
+                                    raw_delta: false,
                                 })]);
                             }
                             if ui.small_button(t.editor_add_wait).clicked() {
@@ -1009,6 +1049,7 @@ impl YumeKeyApp {
                             if ui.small_button(t.editor_add_ime).clicked() {
                                 add_steps = Some(vec![MacroStep::new(MacroAction::SwitchIme {
                                     lang_id: 0,
+                                    profile_id: String::new(),
                                     ime_mode: ImeMode::English,
                                     delay_ms: def_delay,
                                 })]);
@@ -1714,6 +1755,24 @@ impl YumeKeyApp {
                                                                     }
                                                                     changed |= ds.changed();
                                                                 }
+                                                                let raw_btn = ui
+                                                                    .small_button(if *raw_delta {
+                                                                        t.step_rel_raw
+                                                                    } else {
+                                                                        t.step_rel_pixel
+                                                                    })
+                                                                    .on_hint_hover(
+                                                                        show_hints,
+                                                                        t.step_rel_raw_hint,
+                                                                    );
+                                                                if raw_btn.hovered() {
+                                                                    child_hit = true;
+                                                                }
+                                                                if raw_btn.clicked() {
+                                                                    *raw_delta = !*raw_delta;
+                                                                    changed = true;
+                                                                    child_hit = true;
+                                                                }
                                                                 ui.label(
                                                                     RichText::new(t.step_wait_label)
                                                                         .size(11.0)
@@ -1760,6 +1819,7 @@ impl YumeKeyApp {
                                                                 dy,
                                                                 smooth_ms,
                                                                 delay_ms,
+                                                                raw_delta,
                                                             } => {
                                                                 ui.label(
                                                                     RichText::new(
@@ -2135,7 +2195,7 @@ impl YumeKeyApp {
                                                                 let mode_lbl = if *paste_mode { t.step_text_paste } else { t.step_text_type };
                                                                 if ui
                                                                     .small_button(mode_lbl)
-                                                                    .on_hint_hover(show_hints, "貼上：透過剪貼簿高速貼上並自動還原；逐字：Unicode 直接輸入")
+                                                                    .on_hint_hover(show_hints, t.step_text_mode_hint)
                                                                     .clicked()
                                                                 {
                                                                     *paste_mode = !*paste_mode;
@@ -2163,6 +2223,7 @@ impl YumeKeyApp {
                                                             }
                                                             MacroAction::SwitchIme {
                                                                 lang_id,
+                                                                profile_id,
                                                                 ime_mode,
                                                                 delay_ms,
                                                             } => {
@@ -2172,27 +2233,40 @@ impl YumeKeyApp {
                                                                         .strong()
                                                                         .color(pal.accent),
                                                                 );
-                                                                let installed = engine::list_installed_ime_languages();
-                                                                let cur_lang_lbl = if *lang_id == 0 {
+                                                                let installed = engine::list_installed_ime_profiles();
+                                                                let cur_lang_lbl = if *lang_id == 0 && profile_id.is_empty() {
                                                                     t.step_ime_lang_keep.to_string()
+                                                                } else if !profile_id.is_empty() {
+                                                                    installed
+                                                                        .iter()
+                                                                        .find(|p| p.profile_id == *profile_id)
+                                                                        .map(|p| p.label.clone())
+                                                                        .unwrap_or_else(|| engine::ime_lang_label(*lang_id))
                                                                 } else {
                                                                     installed
                                                                         .iter()
-                                                                        .find(|(id, _)| *id == *lang_id)
-                                                                        .map(|(_, s)| s.clone())
+                                                                        .find(|p| p.lang_id == *lang_id)
+                                                                        .map(|p| p.label.clone())
                                                                         .unwrap_or_else(|| engine::ime_lang_label(*lang_id))
                                                                 };
                                                                 let cb_resp = egui::ComboBox::from_id_salt(("ime_lang", ridx, sidx))
                                                                     .selected_text(RichText::new(cur_lang_lbl).size(11.5))
-                                                                    .width(120.0)
+                                                                    .width(170.0)
                                                                     .show_ui(ui, |ui| {
-                                                                        if ui.selectable_label(*lang_id == 0, t.step_ime_lang_keep).clicked() {
+                                                                        if ui.selectable_label(*lang_id == 0 && profile_id.is_empty(), t.step_ime_lang_keep).clicked() {
                                                                             *lang_id = 0;
+                                                                            profile_id.clear();
                                                                             changed = true;
                                                                         }
-                                                                        for (id, lbl) in &installed {
-                                                                            if ui.selectable_label(*lang_id == *id, lbl).clicked() {
-                                                                                *lang_id = *id;
+                                                                        for prof in &installed {
+                                                                            let sel = if !profile_id.is_empty() {
+                                                                                *profile_id == prof.profile_id
+                                                                            } else {
+                                                                                *lang_id == prof.lang_id
+                                                                            };
+                                                                            if ui.selectable_label(sel, &prof.label).clicked() {
+                                                                                *lang_id = prof.lang_id;
+                                                                                *profile_id = prof.profile_id.clone();
                                                                                 changed = true;
                                                                             }
                                                                         }
