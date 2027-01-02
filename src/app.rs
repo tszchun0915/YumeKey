@@ -359,6 +359,8 @@ pub struct YumeKeyApp {
     pub(super) guide_flash_section: Option<(&'static str, Instant)>,
     show_new_profile_modal: bool,
     show_regex_help_modal: bool,
+    always_on_top: bool,
+    pub(super) show_keymap_modal: bool,
     extra_exe_draft: String,
     running_exes_cache: Vec<(String, String)>,
     show_running_exes_picker: bool,
@@ -590,6 +592,8 @@ impl YumeKeyApp {
             guide_flash_section: None,
             show_new_profile_modal: false,
             show_regex_help_modal: false,
+            always_on_top: false,
+            show_keymap_modal: false,
             extra_exe_draft: String::new(),
             running_exes_cache: Vec::new(),
             show_running_exes_picker: false,
@@ -1621,7 +1625,7 @@ impl YumeKeyApp {
                 name: format!("錄影巨集 {}", n),
                 note: format!("錄製 {} 步", count),
                 enabled: true,
-                trigger: KeyCombo::single(KeyCode::F1),
+                trigger: KeyCombo::unbound(),
                 trigger_mode: TriggerMode::Once,
                 passthrough_trigger: false,
                 interval: DelayMode::Fixed { ms: 0 },
@@ -2414,24 +2418,96 @@ impl eframe::App for YumeKeyApp {
                     );
 
                     let cur_name = self.profile.name.clone();
-                    let list: Vec<(String, String)> = self
+                    let list: Vec<(String, String, String, String)> = self
                         .profiles
                         .iter()
-                        .map(|(f, p)| (f.clone(), p.name.clone()))
+                        .map(|(f, p)| {
+                            let (badge, tip) = match &p.scope {
+                                ScopeMode::Global => (
+                                    format!("[{}]", t.status_global),
+                                    t.status_global.to_string(),
+                                ),
+                                ScopeMode::Process {
+                                    process_name,
+                                    extra_processes,
+                                    use_regex,
+                                } => {
+                                    let p_trim = process_name.trim();
+                                    if p_trim.is_empty() && extra_processes.is_empty() {
+                                        ("—".to_string(), "—".to_string())
+                                    } else if *use_regex {
+                                        let short: String = if p_trim.chars().count() > 16 {
+                                            format!("{}…", p_trim.chars().take(15).collect::<String>())
+                                        } else {
+                                            p_trim.to_string()
+                                        };
+                                        (format!("[Regex] {}", short), p_trim.to_string())
+                                    } else if extra_processes.is_empty() {
+                                        let short: String = if p_trim.chars().count() > 18 {
+                                            format!("{}…", p_trim.chars().take(17).collect::<String>())
+                                        } else {
+                                            p_trim.to_string()
+                                        };
+                                        (short, p_trim.to_string())
+                                    } else {
+                                        let mut all = Vec::with_capacity(1 + extra_processes.len());
+                                        if !p_trim.is_empty() {
+                                            all.push(p_trim.to_string());
+                                        }
+                                        for ex in extra_processes {
+                                            let t_ex = ex.trim();
+                                            if !t_ex.is_empty() {
+                                                all.push(t_ex.to_string());
+                                            }
+                                        }
+                                        let first = all.first().cloned().unwrap_or_default();
+                                        let first_short: String = if first.chars().count() > 14 {
+                                            format!("{}…", first.chars().take(13).collect::<String>())
+                                        } else {
+                                            first
+                                        };
+                                        let extra_cnt = all.len().saturating_sub(1);
+                                        let badge = if extra_cnt > 0 {
+                                            format!("{} +{}", first_short, extra_cnt)
+                                        } else {
+                                            first_short
+                                        };
+                                        (badge, all.join(", "))
+                                    }
+                                }
+                            };
+                            (f.clone(), p.name.clone(), badge, tip)
+                        })
                         .collect();
                     let mut pick_file: Option<String> = None;
                     egui::ComboBox::from_id_salt("header_profile")
                         .selected_text(RichText::new(cur_name).size(12.0))
                         .width(96.0)
                         .show_ui(ui, |ui| {
-                            for (f, n) in &list {
-                                if ui
-                                    .selectable_label(
-                                        *f == self.active_file,
-                                        RichText::new(n).size(12.0),
-                                    )
-                                    .clicked()
-                                {
+                            for (f, n, badge, tip) in &list {
+                                let mut job = egui::text::LayoutJob::default();
+                                job.append(
+                                    n,
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: egui::FontId::proportional(12.0),
+                                        color: pal.text_main,
+                                        ..Default::default()
+                                    },
+                                );
+                                job.append(
+                                    &format!("  {}", badge),
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: egui::FontId::proportional(10.5),
+                                        color: pal.text_muted,
+                                        ..Default::default()
+                                    },
+                                );
+                                let resp = ui
+                                    .selectable_label(*f == self.active_file, job)
+                                    .on_hover_text(tip);
+                                if resp.clicked() {
                                     pick_file = Some(f.clone());
                                 }
                             }
@@ -2529,6 +2605,36 @@ impl eframe::App for YumeKeyApp {
                             .clicked()
                         {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                        let pin_fill = if self.always_on_top {
+                            pal.accent_soft
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let pin_col = if self.always_on_top {
+                            pal.accent
+                        } else {
+                            pal.text_muted
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("📌").size(11.5).color(pin_col))
+                                    .fill(pin_fill)
+                                    .stroke(Stroke::NONE)
+                                    .rounding(Rounding::same(5.0))
+                                    .min_size(Vec2::new(24.0, 22.0)),
+                            )
+                            .on_hover_text(t.tip_pin_top)
+                            .clicked()
+                        {
+                            self.always_on_top = !self.always_on_top;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                                if self.always_on_top {
+                                    egui::WindowLevel::AlwaysOnTop
+                                } else {
+                                    egui::WindowLevel::Normal
+                                },
+                            ));
                         }
 
                         ui.separator();
@@ -5519,9 +5625,9 @@ impl YumeKeyApp {
                                     );
                                 }
                             }
-                            if ui.small_button(t.modal_regex_help_btn).clicked() {
-                                self.show_regex_help_modal = true;
-                            }
+                        }
+                        if ui.small_button(t.modal_regex_help_btn).clicked() {
+                            self.show_regex_help_modal = !self.show_regex_help_modal;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
@@ -6198,9 +6304,9 @@ impl YumeKeyApp {
                                     );
                                 }
                             }
-                            if ui.small_button(t.modal_regex_help_btn).clicked() {
-                                self.show_regex_help_modal = true;
-                            }
+                        }
+                        if ui.small_button(t.modal_regex_help_btn).clicked() {
+                            self.show_regex_help_modal = !self.show_regex_help_modal;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
@@ -6640,26 +6746,35 @@ impl YumeKeyApp {
                 });
         }
 
-        // Regex Syntax Cheat Sheet Floating Window (#9)
+        // Auto-close profile matching help window whenever both New & Rename modals are closed
+        if !self.show_new_profile_modal && !self.show_rename_modal {
+            self.show_regex_help_modal = false;
+        }
+
+        // Dynamic Bidirectional Profile Matching Help Floating Window (Standard <-> Regex)
         if self.show_regex_help_modal {
             let mut open = self.show_regex_help_modal;
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 open = false;
             }
-            egui::Window::new(t.regex_help_title)
+            let is_regex_mode = if self.show_new_profile_modal {
+                self.new_profile_scope_mode == 2
+            } else {
+                self.rename_scope_mode == 2
+            };
+            let help_title = if is_regex_mode {
+                t.regex_help_title
+            } else {
+                t.std_help_title
+            };
+            egui::Window::new(help_title)
+                .id(egui::Id::new("profile_matching_help_modal"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
-                .default_size(Vec2::new(420.0, 480.0))
+                .default_size(Vec2::new(420.0, 460.0))
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.label(
-                            RichText::new(t.regex_help_intro)
-                                .size(11.5)
-                                .color(pal.text_muted),
-                        );
-                        ui.add_space(6.0);
-
                         let row = |ui: &mut egui::Ui, code: &str, desc: &str| {
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -6672,46 +6787,387 @@ impl YumeKeyApp {
                             });
                         };
 
-                        ui.label(pal.styled(t.regex_sec_basic, TextRole::Heading2, false));
-                        row(ui, ".", t.regex_desc_dot);
-                        row(ui, "\\d / \\D", t.regex_desc_digit);
-                        row(ui, "\\w / \\W", t.regex_desc_word);
-                        row(ui, "\\s", t.regex_desc_ws);
-                        row(ui, "[abc] / [^abc]", t.regex_desc_set);
-                        row(ui, "[A-Z] / [0-9]", t.regex_desc_range);
-                        ui.add_space(6.0);
+                        if is_regex_mode {
+                            ui.label(
+                                RichText::new(t.regex_help_intro)
+                                    .size(11.5)
+                                    .color(pal.text_muted),
+                            );
+                            ui.add_space(6.0);
 
-                        ui.label(pal.styled(t.regex_sec_quant, TextRole::Heading2, false));
-                        row(ui, "*", t.regex_desc_star);
-                        row(ui, "+", t.regex_desc_plus);
-                        row(ui, "?", t.regex_desc_quest);
-                        row(ui, "{n,m}", t.regex_desc_brace);
-                        ui.add_space(6.0);
+                            ui.label(pal.styled(t.regex_sec_basic, TextRole::Heading2, false));
+                            row(ui, ".", t.regex_desc_dot);
+                            row(ui, "\\d / \\D", t.regex_desc_digit);
+                            row(ui, "\\w / \\W", t.regex_desc_word);
+                            row(ui, "\\s", t.regex_desc_ws);
+                            row(ui, "[abc] / [^abc]", t.regex_desc_set);
+                            row(ui, "[A-Z] / [0-9]", t.regex_desc_range);
+                            ui.add_space(6.0);
 
-                        ui.label(pal.styled(t.regex_sec_anchor, TextRole::Heading2, false));
-                        row(ui, "^ / $", t.regex_desc_anchor);
-                        row(ui, "(a|b)", t.regex_desc_alt);
-                        row(ui, "(?:...)", t.regex_desc_noncap);
-                        ui.add_space(6.0);
+                            ui.label(pal.styled(t.regex_sec_quant, TextRole::Heading2, false));
+                            row(ui, "*", t.regex_desc_star);
+                            row(ui, "+", t.regex_desc_plus);
+                            row(ui, "?", t.regex_desc_quest);
+                            row(ui, "{n,m}", t.regex_desc_brace);
+                            ui.add_space(6.0);
 
-                        ui.label(pal.styled(t.regex_sec_examples, TextRole::Heading2, false));
-                        for (pat, desc) in [
-                            ("^(game|launcher)\\.exe$", t.regex_ex_exe),
-                            ("^10000$", t.regex_ex_exact),
-                            ("^[A-Za-z0-9_]+$", t.regex_ex_ident),
-                            ("\\d{3}-\\d{2}-\\d{4}", t.regex_ex_digits),
-                        ] {
-                            ui.horizontal(|ui| {
-                                if ui.small_button(RichText::new(pat).monospace()).clicked() {
-                                    engine::clipboard_set_text(pat);
-                                    self.toast(format!("{}{}", t.regex_copied_toast, pat));
-                                }
-                                ui.label(RichText::new(desc).size(11.0).color(pal.text_muted));
-                            });
+                            ui.label(pal.styled(t.regex_sec_anchor, TextRole::Heading2, false));
+                            row(ui, "^ / $", t.regex_desc_anchor);
+                            row(ui, "(a|b)", t.regex_desc_alt);
+                            row(ui, "(?:...)", t.regex_desc_noncap);
+                            ui.add_space(6.0);
+
+                            ui.label(pal.styled(t.regex_sec_examples, TextRole::Heading2, false));
+                            for (pat, desc) in [
+                                ("^(game|launcher)\\.exe$", t.regex_ex_exe),
+                                ("^10000$", t.regex_ex_exact),
+                                ("^[A-Za-z0-9_]+$", t.regex_ex_ident),
+                                ("\\d{3}-\\d{2}-\\d{4}", t.regex_ex_digits),
+                            ] {
+                                ui.horizontal(|ui| {
+                                    if ui.small_button(RichText::new(pat).monospace()).clicked() {
+                                        engine::clipboard_set_text(pat);
+                                        self.toast(format!("{}{}", t.regex_copied_toast, pat));
+                                    }
+                                    ui.label(RichText::new(desc).size(11.0).color(pal.text_muted));
+                                });
+                            }
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(t.std_help_priority)
+                                    .size(11.0)
+                                    .color(pal.text_muted),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(t.std_help_intro)
+                                    .size(11.5)
+                                    .color(pal.text_main),
+                            );
+                            ui.add_space(8.0);
+
+                            ui.label(pal.styled(t.regex_sec_examples, TextRole::Heading2, false));
+                            for pat in [
+                                "trgame*.exe",
+                                "!trgame_launcher.exe",
+                                "game_?.exe",
+                            ] {
+                                ui.horizontal(|ui| {
+                                    if ui.small_button(RichText::new(pat).monospace()).clicked() {
+                                        engine::clipboard_set_text(pat);
+                                        self.toast(format!("{}{}", t.regex_copied_toast, pat));
+                                    }
+                                });
+                            }
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(t.std_help_priority)
+                                    .size(11.0)
+                                    .color(pal.text_muted),
+                            );
                         }
                     });
                 });
             self.show_regex_help_modal = open;
+        }
+
+        // Lightweight Visual Keymap Overview Floating Window (v6.0.12)
+        if self.show_keymap_modal {
+            let mut open = self.show_keymap_modal;
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                open = false;
+            }
+            let mut jump_rule: Option<usize> = None;
+            let mut bind_empty_key: Option<KeyCode> = None;
+
+            let mut key_map: std::collections::HashMap<KeyCode, Vec<(usize, String, String, TriggerMode, bool)>> =
+                std::collections::HashMap::new();
+            let mut unbound_rules: Vec<(usize, String, bool)> = Vec::new();
+            for (idx, r) in self.profile.rules.iter().enumerate() {
+                if r.trigger.is_unbound() {
+                    unbound_rules.push((idx, r.name.clone(), r.enabled));
+                } else {
+                    key_map.entry(r.trigger.key).or_default().push((
+                        idx,
+                        r.name.clone(),
+                        r.trigger.display(),
+                        r.trigger_mode,
+                        r.enabled,
+                    ));
+                }
+            }
+
+            egui::Window::new(t.keymap_title)
+                .id(egui::Id::new("yumekey_keymap_overview"))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_size(Vec2::new(720.0, 330.0))
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(t.keymap_hint).size(11.0).color(pal.text_muted));
+                    ui.add_space(6.0);
+
+                    let draw_key = |ui: &mut egui::Ui,
+                                    code: KeyCode,
+                                    label: &str,
+                                    w: f32,
+                                    jump_rule: &mut Option<usize>,
+                                    bind_empty_key: &mut Option<KeyCode>| {
+                        let bound = key_map.get(&code);
+                        let (fill, fg, stroke_col, txt) = if let Some(list) = bound {
+                            let any_on = list.iter().any(|x| x.4);
+                            let lbl = if list.len() > 1 {
+                                format!("{} +{}", label, list.len() - 1)
+                            } else {
+                                label.to_string()
+                            };
+                            if any_on {
+                                (pal.accent, pal.accent_fg(), pal.accent, lbl)
+                            } else {
+                                (pal.accent_soft, pal.text_main, pal.accent, lbl)
+                            }
+                        } else {
+                            (pal.bg_row, pal.text_main, pal.border, label.to_string())
+                        };
+                        let resp = ui.add(
+                            egui::Button::new(RichText::new(txt).size(10.5).color(fg))
+                                .fill(fill)
+                                .stroke(Stroke::new(1.0_f32, stroke_col))
+                                .rounding(Rounding::same(4.0))
+                                .min_size(Vec2::new(w, 26.0)),
+                        );
+                        if let Some(list) = bound {
+                            let tip = list
+                                .iter()
+                                .map(|(_, name, trig, mode, en)| {
+                                    let m = match mode {
+                                        TriggerMode::Hold => t.mode_hold,
+                                        TriggerMode::Toggle => t.mode_toggle,
+                                        TriggerMode::Once => t.mode_once,
+                                    };
+                                    let st = if *en { "ON" } else { "OFF" };
+                                    format!("• {} [{}] ({}, {})", name, trig, m, st)
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            if resp.on_hover_text(tip).clicked() {
+                                *jump_rule = Some(list[0].0);
+                            }
+                        } else if resp.on_hover_text(code.display()).clicked() {
+                            *bind_empty_key = Some(code);
+                        }
+                    };
+
+                    egui::ScrollArea::horizontal().show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+
+                        ui.horizontal(|ui| {
+                            draw_key(ui, KeyCode::Escape, "Esc", 38.0, &mut jump_rule, &mut bind_empty_key);
+                            ui.add_space(10.0);
+                            for (kc, lb) in [
+                                (KeyCode::F1, "F1"), (KeyCode::F2, "F2"), (KeyCode::F3, "F3"), (KeyCode::F4, "F4"),
+                            ] {
+                                draw_key(ui, kc, lb, 36.0, &mut jump_rule, &mut bind_empty_key);
+                            }
+                            ui.add_space(8.0);
+                            for (kc, lb) in [
+                                (KeyCode::F5, "F5"), (KeyCode::F6, "F6"), (KeyCode::F7, "F7"), (KeyCode::F8, "F8"),
+                            ] {
+                                draw_key(ui, kc, lb, 36.0, &mut jump_rule, &mut bind_empty_key);
+                            }
+                            ui.add_space(8.0);
+                            for (kc, lb) in [
+                                (KeyCode::F9, "F9"), (KeyCode::F10, "F10"), (KeyCode::F11, "F11"), (KeyCode::F12, "F12"),
+                            ] {
+                                draw_key(ui, kc, lb, 36.0, &mut jump_rule, &mut bind_empty_key);
+                            }
+                            ui.add_space(10.0);
+                            draw_key(ui, KeyCode::PrintScreen, "Prt", 36.0, &mut jump_rule, &mut bind_empty_key);
+                            draw_key(ui, KeyCode::Pause, "Pau", 36.0, &mut jump_rule, &mut bind_empty_key);
+                        });
+
+                        ui.horizontal(|ui| {
+                            for (kc, lb, w) in [
+                                (KeyCode::Grave, "`", 32.0), (KeyCode::Num1, "1", 34.0), (KeyCode::Num2, "2", 34.0),
+                                (KeyCode::Num3, "3", 34.0), (KeyCode::Num4, "4", 34.0), (KeyCode::Num5, "5", 34.0),
+                                (KeyCode::Num6, "6", 34.0), (KeyCode::Num7, "7", 34.0), (KeyCode::Num8, "8", 34.0),
+                                (KeyCode::Num9, "9", 34.0), (KeyCode::Num0, "0", 34.0), (KeyCode::Minus, "-", 34.0),
+                                (KeyCode::Equal, "=", 34.0), (KeyCode::Backspace, "Bksp", 58.0),
+                            ] {
+                                draw_key(ui, kc, lb, w, &mut jump_rule, &mut bind_empty_key);
+                            }
+                            ui.add_space(8.0);
+                            draw_key(ui, KeyCode::Insert, "Ins", 38.0, &mut jump_rule, &mut bind_empty_key);
+                            draw_key(ui, KeyCode::Home, "Hom", 38.0, &mut jump_rule, &mut bind_empty_key);
+                            draw_key(ui, KeyCode::PageUp, "PgU", 38.0, &mut jump_rule, &mut bind_empty_key);
+                        });
+
+                        ui.horizontal(|ui| {
+                            for (kc, lb, w) in [
+                                (KeyCode::Tab, "Tab", 46.0), (KeyCode::Q, "Q", 34.0), (KeyCode::W, "W", 34.0),
+                                (KeyCode::E, "E", 34.0), (KeyCode::R, "R", 34.0), (KeyCode::T, "T", 34.0),
+                                (KeyCode::Y, "Y", 34.0), (KeyCode::U, "U", 34.0), (KeyCode::I, "I", 34.0),
+                                (KeyCode::O, "O", 34.0), (KeyCode::P, "P", 34.0), (KeyCode::BracketLeft, "[", 34.0),
+                                (KeyCode::BracketRight, "]", 34.0), (KeyCode::Backslash, "\\", 44.0),
+                            ] {
+                                draw_key(ui, kc, lb, w, &mut jump_rule, &mut bind_empty_key);
+                            }
+                            ui.add_space(8.0);
+                            draw_key(ui, KeyCode::Delete, "Del", 38.0, &mut jump_rule, &mut bind_empty_key);
+                            draw_key(ui, KeyCode::End, "End", 38.0, &mut jump_rule, &mut bind_empty_key);
+                            draw_key(ui, KeyCode::PageDown, "PgD", 38.0, &mut jump_rule, &mut bind_empty_key);
+                        });
+
+                        ui.horizontal(|ui| {
+                            for (kc, lb, w) in [
+                                (KeyCode::CapsLock, "Caps", 54.0), (KeyCode::A, "A", 34.0), (KeyCode::S, "S", 34.0),
+                                (KeyCode::D, "D", 34.0), (KeyCode::F, "F", 34.0), (KeyCode::G, "G", 34.0),
+                                (KeyCode::H, "H", 34.0), (KeyCode::J, "J", 34.0), (KeyCode::K, "K", 34.0),
+                                (KeyCode::L, "L", 34.0), (KeyCode::Semicolon, ";", 34.0), (KeyCode::Quote, "'", 34.0),
+                                (KeyCode::Enter, "Enter", 73.0),
+                            ] {
+                                draw_key(ui, kc, lb, w, &mut jump_rule, &mut bind_empty_key);
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            for (kc, lb, w) in [
+                                (KeyCode::LShift, "LShift", 70.0), (KeyCode::Z, "Z", 34.0), (KeyCode::X, "X", 34.0),
+                                (KeyCode::C, "C", 34.0), (KeyCode::V, "V", 34.0), (KeyCode::B, "B", 34.0),
+                                (KeyCode::N, "N", 34.0), (KeyCode::M, "M", 34.0), (KeyCode::Comma, ",", 34.0),
+                                (KeyCode::Period, ".", 34.0), (KeyCode::Slash, "/", 34.0), (KeyCode::RShift, "RShift", 94.0),
+                            ] {
+                                draw_key(ui, kc, lb, w, &mut jump_rule, &mut bind_empty_key);
+                            }
+                            ui.add_space(49.0);
+                            draw_key(ui, KeyCode::Up, "↑", 38.0, &mut jump_rule, &mut bind_empty_key);
+                        });
+
+                        ui.horizontal(|ui| {
+                            for (kc, lb, w) in [
+                                (KeyCode::LCtrl, "LCtrl", 48.0), (KeyCode::Win, "LWin", 44.0), (KeyCode::LAlt, "LAlt", 44.0),
+                                (KeyCode::Space, "Space", 206.0), (KeyCode::RAlt, "RAlt", 44.0), (KeyCode::RWin, "RWin", 44.0),
+                                (KeyCode::Apps, "Menu", 42.0), (KeyCode::RCtrl, "RCtrl", 53.0),
+                            ] {
+                                draw_key(ui, kc, lb, w, &mut jump_rule, &mut bind_empty_key);
+                            }
+                            ui.add_space(8.0);
+                            draw_key(ui, KeyCode::Left, "←", 38.0, &mut jump_rule, &mut bind_empty_key);
+                            draw_key(ui, KeyCode::Down, "↓", 38.0, &mut jump_rule, &mut bind_empty_key);
+                            draw_key(ui, KeyCode::Right, "→", 38.0, &mut jump_rule, &mut bind_empty_key);
+                        });
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(t.keymap_mouse_label).size(11.0).color(pal.text_muted));
+                            for (kc, lb, w) in [
+                                (KeyCode::MouseLeft, "LMB", 46.0),
+                                (KeyCode::MouseMiddle, "MMB", 46.0),
+                                (KeyCode::MouseRight, "RMB", 46.0),
+                                (KeyCode::MouseX1, "X1", 38.0),
+                                (KeyCode::MouseX2, "X2", 38.0),
+                                (KeyCode::ScrollUp, "Wheel↑", 56.0),
+                                (KeyCode::ScrollDown, "Wheel↓", 56.0),
+                                (KeyCode::ScrollLeft, "Wheel←", 56.0),
+                                (KeyCode::ScrollRight, "Wheel→", 56.0),
+                            ] {
+                                draw_key(ui, kc, lb, w, &mut jump_rule, &mut bind_empty_key);
+                            }
+                        });
+
+                        if !unbound_rules.is_empty() {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(t.keymap_unbound_list).size(11.0).color(pal.text_muted));
+                                for (idx, name, _en) in &unbound_rules {
+                                    if ui
+                                        .small_button(RichText::new(name).size(11.0))
+                                        .clicked()
+                                    {
+                                        jump_rule = Some(*idx);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                });
+
+            self.show_keymap_modal = open;
+
+            if let Some(idx) = jump_rule {
+                if idx < self.profile.rules.len() {
+                    self.selected_rule_idx = idx;
+                    self.sel_rule_items.select_only(idx);
+                    self.tab = SurfaceTab::Macro;
+                    self.macro_sub = MacroSubTab::Editor;
+                    self.inspected_step_idx = None;
+                    self.sel_steps.clear();
+                    self.trigger_item_highlight(ListTarget::RuleList, idx);
+                }
+            } else if let Some(kc) = bind_empty_key {
+                self.push_undo_snapshot();
+                if let Some(cur) = self.profile.rules.get_mut(self.selected_rule_idx) {
+                    if cur.trigger.is_unbound() {
+                        cur.trigger = KeyCombo::single(kc);
+                        let rname = cur.name.clone();
+                        self.sync_and_save();
+                        self.toast(format!("{} → {}", rname, kc.display()));
+                    } else {
+                        let mut n = 1usize;
+                        while self
+                            .profile
+                            .rules
+                            .iter()
+                            .any(|r| r.name == format!("{} {}", t.default_macro_prefix, n))
+                        {
+                            n += 1;
+                        }
+                        self.profile.rules.push(MacroRule {
+                            id: format!("rule_{}_{}", n, self.profile.rules.len() + 1),
+                            name: format!("{} {}", t.default_macro_prefix, n),
+                            note: String::new(),
+                            enabled: true,
+                            trigger: KeyCombo::single(kc),
+                            trigger_mode: TriggerMode::Once,
+                            passthrough_trigger: false,
+                            interval: DelayMode::Fixed { ms: 0 },
+                            steps: Vec::new(),
+                        });
+                        let idx = self.profile.rules.len() - 1;
+                        self.selected_rule_idx = idx;
+                        self.sel_rule_items.select_only(idx);
+                        self.tab = SurfaceTab::Macro;
+                        self.macro_sub = MacroSubTab::Editor;
+                        self.trigger_item_highlight(ListTarget::RuleList, idx);
+                        self.sync_and_save();
+                        self.toast(format!("+ {} [{}]", self.profile.rules[idx].name, kc.display()));
+                    }
+                } else {
+                    self.profile.rules.push(MacroRule {
+                        id: "rule_1_1".to_string(),
+                        name: format!("{} 1", t.default_macro_prefix),
+                        note: String::new(),
+                        enabled: true,
+                        trigger: KeyCombo::single(kc),
+                        trigger_mode: TriggerMode::Once,
+                        passthrough_trigger: false,
+                        interval: DelayMode::Fixed { ms: 0 },
+                        steps: Vec::new(),
+                    });
+                    self.selected_rule_idx = 0;
+                    self.sel_rule_items.select_only(0);
+                    self.tab = SurfaceTab::Macro;
+                    self.macro_sub = MacroSubTab::Editor;
+                    self.sync_and_save();
+                }
+            }
         }
 
         if self.show_clicker_rename_modal {

@@ -1,5 +1,5 @@
 use crate::config::{
-    AutoClickerConfig, GuardMode, KeyBinding, LoopMode, MacroAction, MacroProfile, MacroStep,
+    AutoClickerConfig, GuardMode, ImeMode, KeyBinding, LoopMode, MacroAction, MacroProfile, MacroStep,
     MasterHotkeyMode, MouseActionKind, MouseButton, PressMode, ProfileHotkey, ScopeMode,
     TapRepeatMode, TriggerMode, TypingBehavior,
 };
@@ -426,6 +426,8 @@ static TOTAL_ACTIONS: AtomicU64 = AtomicU64::new(0);
 static KB_HOOK_OK: AtomicBool = AtomicBool::new(false);
 static GUARD_ALT_TAB_LOCK: AtomicBool = AtomicBool::new(false);
 static CAPTURE_CANCEL_HOVERED: AtomicBool = AtomicBool::new(false);
+static CAPTURING_KEY_FAST: AtomicBool = AtomicBool::new(false);
+static CAPTURE_SWALLOW_WIN_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static PHYS_LALT_DOWN: AtomicBool = AtomicBool::new(false);
 static PHYS_RALT_DOWN: AtomicBool = AtomicBool::new(false);
 static INJ_LALT_DOWN: AtomicBool = AtomicBool::new(false);
@@ -616,15 +618,25 @@ impl MacroEngine {
     }
 
     pub fn start_capture(&self) {
+        CAPTURING_KEY_FAST.store(true, Ordering::Release);
+        CAPTURE_CANCEL_HOVERED.store(false, Ordering::Relaxed);
         if let Ok(mut s) = self.state.lock() {
             s.reset_capture_buffers();
             s.capture_swallow_until_up.clear();
             s.capture_finished_at = None;
-            CAPTURE_CANCEL_HOVERED.store(false, Ordering::Relaxed);
-            CAPTURE_CANCEL_HOVERED.store(false, Ordering::Relaxed);
             s.capturing_key = true;
             s.capture_started_at = Some(Instant::now());
             s.captured_combo = None;
+            let hook_stale = s
+                .last_kb_hook_at
+                .map(|t| t.elapsed() > Duration::from_secs(3))
+                .unwrap_or(false);
+            if hook_stale || !KB_HOOK_OK.load(Ordering::Relaxed) {
+                HOOK_NEEDS_REINSTALL.store(true, Ordering::Release);
+                dlog(|| "CAPTURE_START       hook stale/unhealthy -> requested immediate reinstall".into());
+            } else {
+                dlog(|| "CAPTURE_START       lock-free fast capture armed".into());
+            }
         }
     }
 
@@ -656,12 +668,14 @@ impl MacroEngine {
     }
 
     pub fn cancel_capture(&self) {
+        CAPTURING_KEY_FAST.store(false, Ordering::Release);
         if let Ok(mut s) = self.state.lock() {
             s.capturing_key = false;
             s.capture_swallow_until_up.clear();
             s.capture_finished_at = None;
             s.reset_capture_buffers();
             s.captured_combo = None;
+            dlog(|| "CAPTURE_CANCEL      capture aborted by user".into());
         }
     }
 
@@ -669,6 +683,7 @@ impl MacroEngine {
         if let Ok(mut s) = self.state.lock() {
             if let Some(combo) = s.captured_combo.take() {
                 s.capturing_key = false;
+                CAPTURING_KEY_FAST.store(false, Ordering::Release);
                 s.reset_capture_buffers();
                 return Some(combo);
             }
@@ -689,9 +704,18 @@ impl MacroEngine {
                 crate::osd::show("停止錄影", (72, 214, 152));
                 if !s.record_buffer.is_empty() {
                     let raw = std::mem::take(&mut s.record_buffer);
+                    let raw_len = raw.len();
                     let steps = optimize_recorded_steps(raw);
-                    s.last_event = format!("已錄製 {} 步驟", steps.len());
+                    let opt_len = steps.len();
+                    let mode_lbl = if s.record_mouse_detailed { "DETAILED" } else { "SIMPLE" };
+                    dlog(|| format!(
+                        "REC_STOP            mouse_mode={} raw_steps={} optimized_steps={}",
+                        mode_lbl, raw_len, opt_len
+                    ));
+                    s.last_event = format!("已錄製 {} 步驟", opt_len);
                     s.completed_recording = Some(steps);
+                } else {
+                    dlog(|| "REC_STOP            empty recording".into());
                 }
             } else {
                 s.recording = true;
@@ -702,10 +726,15 @@ impl MacroEngine {
                 s.record_started_at = Some(Instant::now());
                 s.record_down_keys.clear();
                 s.record_last_edge_at.clear();
-                RECORD_MOUSE_DETAILED_ACTIVE.store(
-                    s.record_mouse_pos && s.record_mouse_detailed,
-                    Ordering::Relaxed,
-                );
+                let detailed = s.record_mouse_pos && s.record_mouse_detailed;
+                RECORD_MOUSE_DETAILED_ACTIVE.store(detailed, Ordering::Relaxed);
+                let kb = s.record_keyboard;
+                let mc = s.record_mouse_click;
+                let mp = s.record_mouse_pos;
+                dlog(|| format!(
+                    "REC_START           kb={} mouse_click={} mouse_pos={} mouse_mode={}",
+                    kb, mc, mp, if detailed { "DETAILED" } else { "SIMPLE" }
+                ));
                 s.last_event = "錄製中...".into();
                 crate::osd::show("開始錄影", (235, 96, 112));
             }
@@ -1908,7 +1937,9 @@ pub fn compute_rule_duration_range_ms(steps: &[MacroStep]) -> (u64, u64) {
                 continue;
             }
             MacroAction::LoopEnd | MacroAction::Comment { .. } => {}
-            MacroAction::OpenTarget { delay_ms, .. } | MacroAction::SendText { delay_ms, .. } => {
+            MacroAction::OpenTarget { delay_ms, .. }
+            | MacroAction::SendText { delay_ms, .. }
+            | MacroAction::SwitchIme { delay_ms, .. } => {
                 total_min = total_min.saturating_add(*delay_ms).min(CAP_MS);
                 total_max = total_max.saturating_add(*delay_ms).min(CAP_MS);
             }
@@ -2018,6 +2049,114 @@ pub fn format_duration_ms(ms: u64) -> String {
 /// Checks Windows IME input state (`ImmGetDefaultIMEWnd` + `WM_IME_CONTROL` `IMC_GETOPENSTATUS`)
 /// AND active Win32 text caret (`GetGUIThreadInfo`) so macros pause while typing and
 /// immediately resume once the input box / IME closes.
+
+pub fn ime_lang_label(lang_id: u16) -> String {
+    match lang_id {
+        0x0409 => "English (US)".into(),
+        0x0809 => "English (UK)".into(),
+        0x0404 => "繁體中文 (台灣)".into(),
+        0x0C04 => "繁體中文 (香港)".into(),
+        0x0804 => "简体中文".into(),
+        0x0412 => "한국어 (韓文)".into(),
+        0x041E => "ไทย (泰文)".into(),
+        0x0411 => "日本語".into(),
+        _ => format!("Lang 0x{:04X}", lang_id),
+    }
+}
+
+/// Enumerate Windows keyboard layouts currently installed on this PC (deduplicated by LANGID).
+pub fn list_installed_ime_languages() -> Vec<(u16, String)> {
+    unsafe {
+        let count = GetKeyboardLayoutList(0, std::ptr::null_mut());
+        if count <= 0 {
+            return Vec::new();
+        }
+        let mut hkls: Vec<HKL> = vec![std::ptr::null_mut(); count as usize];
+        let got = GetKeyboardLayoutList(count, hkls.as_mut_ptr());
+        let mut out: Vec<(u16, String)> = Vec::new();
+        for hkl in hkls.into_iter().take(got.max(0) as usize) {
+            let lang_id = ((hkl as usize) & 0xFFFF) as u16;
+            if lang_id != 0 && !out.iter().any(|(id, _)| *id == lang_id) {
+                out.push((lang_id, ime_lang_label(lang_id)));
+            }
+        }
+        out
+    }
+}
+
+/// Switch foreground window keyboard layout (if `lang_id != 0`) and/or IME open/close state.
+/// Completely opt-in: only called when a macro explicitly contains a `SwitchIme` step.
+pub fn switch_foreground_ime(lang_id: u16, ime_mode: ImeMode) {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            dlog(|| format!("IME_SWITCH          skipped (no foreground hwnd) lang=0x{:04X} mode={:?}", lang_id, ime_mode));
+            return;
+        }
+        let mut hkl_posted = false;
+        if lang_id != 0 {
+            let count = GetKeyboardLayoutList(0, std::ptr::null_mut());
+            if count > 0 {
+                let mut hkls: Vec<HKL> = vec![std::ptr::null_mut(); count as usize];
+                let got = GetKeyboardLayoutList(count, hkls.as_mut_ptr());
+                if let Some(&target_hkl) = hkls
+                    .iter()
+                    .take(got.max(0) as usize)
+                    .find(|&&h| (((h as usize) & 0xFFFF) as u16) == lang_id)
+                {
+                    PostMessageW(
+                        hwnd,
+                        WM_INPUTLANGCHANGEREQUEST,
+                        0,
+                        target_hkl as isize,
+                    );
+                    hkl_posted = true;
+                    thread::sleep(Duration::from_millis(12));
+                }
+            }
+        }
+        let mut ime_ctl_ok = false;
+        if ime_mode != ImeMode::Keep {
+            const IMC_SETOPENSTATUS: WPARAM = 0x0006;
+            let open_val: LPARAM = if ime_mode == ImeMode::Native { 1 } else { 0 };
+            let mut pid: u32 = 0;
+            let tid = GetWindowThreadProcessId(hwnd, &mut pid);
+            let mut info: GUITHREADINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            let target_h = if tid != 0
+                && GetGUIThreadInfo(tid, &mut info) != 0
+                && !info.hwndFocus.is_null()
+            {
+                info.hwndFocus
+            } else {
+                hwnd
+            };
+            let ime_wnd = ImmGetDefaultIMEWnd(target_h);
+            if !ime_wnd.is_null() {
+                let mut res: usize = 0;
+                SendMessageTimeoutW(
+                    ime_wnd,
+                    WM_IME_CONTROL,
+                    IMC_SETOPENSTATUS,
+                    open_val,
+                    SMTO_ABORTIFHUNG,
+                    15,
+                    &mut res,
+                );
+                ime_ctl_ok = true;
+            }
+        }
+        dlog(|| format!(
+            "IME_SWITCH          lang=0x{:04X}({}) mode={:?} hkl_posted={} ime_ctl={}",
+            lang_id,
+            ime_lang_label(lang_id),
+            ime_mode,
+            hkl_posted,
+            ime_ctl_ok
+        ));
+    }
+}
+
 fn is_windows_ime_or_typing_active() -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
@@ -2340,44 +2479,129 @@ pub fn scope_has_filter(scope: &ScopeMode) -> bool {
     }
 }
 
-pub fn scope_matches(scope: &ScopeMode, proc_name: &str, title: &str) -> bool {
+/// Case-insensitive glob wildcard matcher supporting `*` (any chars) and `?` (single char).
+fn glob_match_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let s: Vec<char> = text.to_lowercase().chars().collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let (mut star_p, mut star_s) = (None, 0usize);
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_s = si;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_s += 1;
+            si = star_s;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Returns match priority tier:
+/// - `3`: Exact single/multi `.exe` or title match (no `*`/`?`, no regex)
+/// - `2`: Wildcard (`*` / `?`) match
+/// - `1`: Regex match
+/// - `0`: No match (or empty Process scope — reserved for manual / typing overlay)
+pub fn scope_match_priority(scope: &ScopeMode, proc_name: &str, title: &str) -> u8 {
     match scope {
-        ScopeMode::Global => true,
+        ScopeMode::Global => 0,
         ScopeMode::Process {
             process_name,
             window_title,
             extra_processes,
             use_regex,
         } => {
-            let mut proc_patterns: Vec<&str> = Vec::new();
-            if !process_name.trim().is_empty() {
-                proc_patterns.push(process_name.trim());
-            }
-            for ep in extra_processes {
-                if !ep.trim().is_empty() {
-                    proc_patterns.push(ep.trim());
+            let mut inc_patterns: Vec<&str> = Vec::new();
+            let mut exc_patterns: Vec<&str> = Vec::new();
+            let mut push_raw = |raw: &str| {
+                for tok in raw.split(',') {
+                    let t = tok.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if let Some(ex) = t.strip_prefix('!') {
+                        let ex = ex.trim();
+                        if !ex.is_empty() {
+                            exc_patterns.push(ex);
+                        }
+                    } else {
+                        inc_patterns.push(t);
+                    }
                 }
+            };
+            push_raw(process_name);
+            for ep in extra_processes {
+                push_raw(ep);
             }
             let t_filter = window_title.trim();
-            if proc_patterns.is_empty() && t_filter.is_empty() {
-                return true;
+            // Empty Process scope NEVER matches automatically (reserved for manual / typing overlay)
+            if inc_patterns.is_empty() && exc_patterns.is_empty() && t_filter.is_empty() {
+                return 0;
+            }
+            let proc_l = proc_name.to_lowercase();
+            let title_l = title.to_lowercase();
+            // Check exclusions first (!pattern)
+            for ex in &exc_patterns {
+                let hit = if *use_regex {
+                    regex_matches_cached(ex, proc_name) || regex_matches_cached(ex, title)
+                } else if ex.contains('*') || ex.contains('?') {
+                    glob_match_ci(ex, proc_name)
+                } else {
+                    proc_l.contains(&ex.to_lowercase())
+                };
+                if hit {
+                    return 0;
+                }
+            }
+            // Exclude-only profile acts as wildcard fallback for everything not excluded
+            if inc_patterns.is_empty() && t_filter.is_empty() && !exc_patterns.is_empty() {
+                return if *use_regex { 1 } else { 2 };
             }
             if *use_regex {
-                let p_ok = proc_patterns
+                let p_ok = inc_patterns
                     .iter()
                     .any(|pat| regex_matches_cached(pat, proc_name));
                 let t_ok = !t_filter.is_empty() && regex_matches_cached(t_filter, title);
-                p_ok || t_ok
-            } else {
-                let proc_l = proc_name.to_lowercase();
-                let title_l = title.to_lowercase();
-                let p_ok = proc_patterns
-                    .iter()
-                    .any(|pat| proc_l.contains(&pat.to_lowercase()));
-                let t_ok = !t_filter.is_empty() && title_l.contains(&t_filter.to_lowercase());
-                p_ok || t_ok
+                return if p_ok || t_ok { 1 } else { 0 };
             }
+            let mut best: u8 = 0;
+            for pat in &inc_patterns {
+                if pat.contains('*') || pat.contains('?') {
+                    if glob_match_ci(pat, proc_name) {
+                        best = best.max(2);
+                    }
+                } else if proc_l.contains(&pat.to_lowercase()) {
+                    best = best.max(3);
+                }
+            }
+            if !t_filter.is_empty() {
+                if t_filter.contains('*') || t_filter.contains('?') {
+                    if glob_match_ci(t_filter, title) {
+                        best = best.max(2);
+                    }
+                } else if title_l.contains(&t_filter.to_lowercase()) {
+                    best = best.max(3);
+                }
+            }
+            best
         }
+    }
+}
+
+pub fn scope_matches(scope: &ScopeMode, proc_name: &str, title: &str) -> bool {
+    match scope {
+        ScopeMode::Global => true,
+        ScopeMode::Process { .. } => scope_match_priority(scope, proc_name, title) > 0,
     }
 }
 
@@ -2408,10 +2632,23 @@ fn process_capture_event(s: &mut EngineState, vk: u32, is_down: bool) {
                 alt: s.capture_mods_alt,
                 key: KeyCode::from_vk(vk),
             };
+            let elapsed_ms = s
+                .capture_started_at
+                .map(|t| t.elapsed().as_millis())
+                .unwrap_or(0);
+            let disp = combo.display();
+            if vk == VK_LWIN as u32 || vk == VK_RWIN as u32 {
+                CAPTURE_SWALLOW_WIN_UNTIL_MS.store(engine_mono_ms() + 400, Ordering::Release);
+            }
             s.captured_combo = Some(combo);
             s.capturing_key = false;
+            CAPTURING_KEY_FAST.store(false, Ordering::Release);
             s.capture_finished_at = Some(Instant::now());
             s.reset_capture_buffers();
+            dlog(|| format!(
+                "CAPTURE_DONE        combo={} (vk=0x{:02X}, elapsed={}ms)",
+                disp, vk, elapsed_ms
+            ));
         }
     } else {
         s.capture_keys_down.remove(&vk);
@@ -2419,9 +2656,13 @@ fn process_capture_event(s: &mut EngineState, vk: u32, is_down: bool) {
         // Pure modifier tap (e.g. LCtrl / LShift / LAlt alone) commits cleanly on release
         if let Some(mod_vk) = s.capture_last_mod_vk {
             if s.capture_keys_down.is_empty() {
-                s.captured_combo = Some(KeyCombo::single(KeyCode::from_vk(mod_vk)));
+                let combo = KeyCombo::single(KeyCode::from_vk(mod_vk));
+                let disp = combo.display();
+                s.captured_combo = Some(combo);
                 s.capturing_key = false;
+                CAPTURING_KEY_FAST.store(false, Ordering::Release);
                 s.reset_capture_buffers();
+                dlog(|| format!("CAPTURE_DONE        mod_tap={} (vk=0x{:02X})", disp, mod_vk));
             }
         }
     }
@@ -2777,9 +3018,10 @@ fn run_key_poller_loop(state_arc: Arc<Mutex<EngineState>>) {
                     }
                 }
 
-                let hook_alive_recently = last_hook_seen.elapsed() < Duration::from_millis(500)
+                let alive_ms = if s.capturing_key { 120 } else { 500 };
+                let hook_alive_recently = last_hook_seen.elapsed() < Duration::from_millis(alive_ms)
                     || s.last_kb_hook_at
-                        .map(|t| t.elapsed() < Duration::from_millis(500))
+                        .map(|t| t.elapsed() < Duration::from_millis(alive_ms))
                         .unwrap_or(false);
 
                 // Self-heal: ONLY request reinstall if WH_KEYBOARD_LL received ZERO events (including
@@ -2933,6 +3175,32 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         // Preserve exact Left/Right VK codes (LCtrl/RCtrl/LAlt/RAlt/LShift/RShift/LWin/RWin/Apps #10)
         let vk = kbd.vkCode;
         let alt_flag = (kbd.flags & LLKHF_ALTDOWN) != 0;
+
+        // Lock-free instant capture fast-path: ALWAYS swallow Win/all keys immediately during capture
+        // and swallow trailing Win UP for 400ms after capturing Win so Start Menu NEVER pops up!
+        if CAPTURING_KEY_FAST.load(Ordering::Acquire) {
+            if let Some(state_arc) = GLOBAL_STATE.get() {
+                if let Ok(mut s) = state_arc.lock() {
+                    s.last_kb_hook_at = Some(Instant::now());
+                    if s.capturing_key {
+                        if is_down {
+                            process_capture_event(&mut s, vk, true);
+                        } else if is_up {
+                            process_capture_event(&mut s, vk, false);
+                        }
+                    }
+                }
+            }
+            return 1;
+        }
+        if (vk == VK_LWIN as u32 || vk == VK_RWIN as u32)
+            && engine_mono_ms() < CAPTURE_SWALLOW_WIN_UNTIL_MS.load(Ordering::Acquire)
+        {
+            if is_up {
+                CAPTURE_SWALLOW_WIN_UNTIL_MS.store(0, Ordering::Release);
+            }
+            return 1;
+        }
         let mut reinject_safe_tab = false;
         let mut reinject_alt_tab_switch = false;
         let mut release_switch_lalt = false;
@@ -3543,14 +3811,18 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                             .unwrap_or(true);
                         let cancel_hovered = vk == VK_LBUTTON as u32 && CAPTURE_CANCEL_HOVERED.load(Ordering::Relaxed);
                         if !cancel_hovered && (vk != VK_LBUTTON as u32 || past_grace) {
-                            s.captured_combo = Some(KeyCombo {
+                            let combo = KeyCombo {
                                 ctrl: is_async_down(VK_CONTROL as u32),
                                 shift: is_async_down(VK_SHIFT as u32),
                                 alt: is_async_down(VK_MENU as u32),
                                 key: KeyCode::from_vk(vk),
-                            });
+                            };
+                            let disp = combo.display();
+                            s.captured_combo = Some(combo);
                             s.capturing_key = false;
+                            CAPTURING_KEY_FAST.store(false, Ordering::Release);
                             s.reset_capture_buffers();
+                            dlog(|| format!("CAPTURE_DONE        mouse={} (vk=0x{:02X})", disp, vk));
                             return 1;
                         }
                     }
@@ -3693,18 +3965,26 @@ fn run_window_watcher_loop(state_arc: Arc<Mutex<EngineState>>) {
                         let cur_file = s.active_profile_file.clone();
                         s.last_profile_for_proc.insert(proc_l, cur_file);
                     } else {
-                        let matches: Vec<&String> = s
+                        let mut scored: Vec<(u8, &String)> = s
                             .all_profile_scopes
                             .iter()
-                            .filter(|(_, sc)| {
-                                scope_has_filter(sc)
-                                    && scope_matches(
-                                        sc,
-                                        &s.active_window_proc,
-                                        &s.active_window_title,
-                                    )
+                            .filter_map(|(f, sc)| {
+                                if !scope_has_filter(sc) {
+                                    return None;
+                                }
+                                let prio = scope_match_priority(
+                                    sc,
+                                    &s.active_window_proc,
+                                    &s.active_window_title,
+                                );
+                                if prio > 0 { Some((prio, f)) } else { None }
                             })
-                            .map(|(f, _)| f)
+                            .collect();
+                        let max_prio = scored.iter().map(|(p, _)| *p).max().unwrap_or(0);
+                        let matches: Vec<&String> = scored
+                            .drain(..)
+                            .filter(|(p, _)| *p == max_prio)
+                            .map(|(_, f)| f)
                             .collect();
                         if !matches.is_empty() {
                             let preferred = s
@@ -3716,6 +3996,18 @@ fn run_window_watcher_loop(state_arc: Arc<Mutex<EngineState>>) {
                             if preferred != s.active_profile_file
                                 && s.pending_profile_switch.as_deref() != Some(preferred.as_str())
                             {
+                                let tier_lbl = match max_prio {
+                                    3 => "EXACT",
+                                    2 => "WILDCARD",
+                                    1 => "REGEX",
+                                    _ => "NONE",
+                                };
+                                let fg_proc = s.active_window_proc.clone();
+                                let pref_log = preferred.clone();
+                                dlog(|| format!(
+                                    "AUTO_SWITCH         proc={} -> profile={} (tier={}({}))",
+                                    fg_proc, pref_log, tier_lbl, max_prio
+                                ));
                                 s.last_profile_for_proc.insert(proc_l, preferred.clone());
                                 s.pending_profile_switch = Some(preferred);
                                 s.pending_profile_switch_is_auto = true;
@@ -4877,6 +5169,17 @@ fn execute_steps(
                         send_unicode_text_cancellable(text, Some(state_arc));
                     }
                 }
+                if *delay_ms > 0 {
+                    thread::sleep(Duration::from_millis(*delay_ms));
+                }
+                TOTAL_ACTIONS.fetch_add(1, Ordering::Relaxed);
+            }
+            MacroAction::SwitchIme {
+                lang_id,
+                ime_mode,
+                delay_ms,
+            } => {
+                switch_foreground_ime(*lang_id, *ime_mode);
                 if *delay_ms > 0 {
                     thread::sleep(Duration::from_millis(*delay_ms));
                 }

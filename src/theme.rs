@@ -1479,7 +1479,9 @@ fn step_duration_preview_ms(step: &MacroStep) -> f64 {
             ..
         } => ((*smooth_ms + *delay_ms) as f64).max(10.0),
         MacroAction::KeyDown { .. } | MacroAction::KeyUp { .. } => 10.0,
-        MacroAction::OpenTarget { delay_ms, .. } | MacroAction::SendText { delay_ms, .. } => {
+        MacroAction::OpenTarget { delay_ms, .. }
+        | MacroAction::SendText { delay_ms, .. }
+        | MacroAction::SwitchIme { delay_ms, .. } => {
             (*delay_ms as f64).max(15.0)
         }
         MacroAction::LoopStart { .. }

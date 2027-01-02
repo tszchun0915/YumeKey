@@ -408,6 +408,15 @@ pub fn merge_profiles(target: &mut MacroProfile, source: &MacroProfile) {
     }
 }
 
+/// IME open/close mode for `MacroAction::SwitchIme`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ImeMode {
+    #[default]
+    Keep,
+    English,
+    Native,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MouseButton {
     Left,
@@ -607,6 +616,15 @@ pub enum MacroAction {
         text: String,
         #[serde(default = "default_true")]
         paste_mode: bool,
+        #[serde(default)]
+        delay_ms: u64,
+    },
+    /// Optional Win32 IME / keyboard layout switcher (lang_id == 0 keeps current language)
+    SwitchIme {
+        #[serde(default)]
+        lang_id: u16,
+        #[serde(default)]
+        ime_mode: ImeMode,
         #[serde(default)]
         delay_ms: u64,
     },

@@ -23,6 +23,14 @@ impl KeyCombo {
         }
     }
 
+    pub fn unbound() -> Self {
+        Self::single(KeyCode::None)
+    }
+
+    pub fn is_unbound(&self) -> bool {
+        self.key == KeyCode::None
+    }
+
     pub fn ctrl(key: KeyCode) -> Self {
         Self {
             ctrl: true,
@@ -33,6 +41,9 @@ impl KeyCombo {
     }
 
     pub fn display(&self) -> String {
+        if self.is_unbound() {
+            return "—".to_string();
+        }
         let mut parts = Vec::new();
         if self.ctrl {
             parts.push("Ctrl");
@@ -52,6 +63,9 @@ impl KeyCombo {
     }
 
     pub fn matches(&self, vk: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
+        if self.is_unbound() {
+            return false;
+        }
         self.key.matches_vk(vk)
             && self.ctrl == ctrl
             && self.shift == shift
@@ -91,6 +105,8 @@ pub enum KeyCode {
     // Mouse buttons & scroll wheel (4 directions)
     MouseLeft, MouseRight, MouseMiddle, MouseX1, MouseX2,
     ScrollUp, ScrollDown, ScrollLeft, ScrollRight,
+    // Unbound / blank trigger key
+    None,
     // Raw fallback for any exotic VK code
     RawVk(u32),
 }
@@ -161,6 +177,7 @@ impl KeyCode {
             KeyCode::ScrollDown => 0x0902,
             KeyCode::ScrollLeft => 0x0903,
             KeyCode::ScrollRight => 0x0904,
+            KeyCode::None => 0,
             KeyCode::RawVk(vk) => vk,
         }
     }
@@ -281,6 +298,7 @@ impl KeyCode {
     /// Matches a physical VK code: generic Shift/Ctrl/Alt match either side; L/R variants match exact side (#10)
     pub fn matches_vk(self, vk: u32) -> bool {
         match self {
+            KeyCode::None => false,
             KeyCode::Shift => {
                 vk == VK_SHIFT as u32 || vk == VK_LSHIFT as u32 || vk == VK_RSHIFT as u32
             }
@@ -378,6 +396,7 @@ impl KeyCode {
             KeyCode::ScrollDown => "滾輪下".into(),
             KeyCode::ScrollLeft => "滾輪左".into(),
             KeyCode::ScrollRight => "滾輪右".into(),
+            KeyCode::None => "—".into(),
             KeyCode::RawVk(vk) => format!("VK_{:02X}", vk),
         }
     }

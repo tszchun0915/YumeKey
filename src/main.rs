@@ -45,7 +45,7 @@ fn main() -> eframe::Result<()> {
         .with_title("YumeKey")
         .with_decorations(false)
         .with_inner_size([init_w, init_h])
-        .with_min_inner_size([780.0, 520.0]);
+        .with_min_inner_size([480.0, 360.0]);
 
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
