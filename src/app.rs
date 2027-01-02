@@ -2807,16 +2807,7 @@ impl eframe::App for YumeKeyApp {
                                     },
                                 ));
                             }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("🗖").size(12.0).color(pal.accent),
-                                    )
-                                    .fill(pal.accent.linear_multiply(0.22))
-                                    .stroke(Stroke::new(0.8_f32, pal.accent.linear_multiply(0.5)))
-                                    .rounding(Rounding::same(5.0))
-                                    .min_size(Vec2::new(26.0, 22.0)),
-                                )
+                            if mini_window_icon_button(ui, true, &pal)
                                 .on_hint_hover(self.settings.show_hints, t.mini_mode_expand)
                                 .clicked()
                             {
@@ -3049,28 +3040,7 @@ impl eframe::App for YumeKeyApp {
                                 },
                             ));
                         }
-                        let mini_fill = if self.mini_mode {
-                            pal.accent.linear_multiply(0.22)
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let mini_col = if self.mini_mode {
-                            pal.accent
-                        } else {
-                            pal.text_muted
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(if self.mini_mode { "🗖" } else { "🗕" })
-                                        .size(11.5)
-                                        .color(mini_col),
-                                )
-                                .fill(mini_fill)
-                                .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(5.0))
-                                .min_size(Vec2::new(24.0, 22.0)),
-                            )
+                        if mini_window_icon_button(ui, self.mini_mode, &pal)
                             .on_hint_hover(
                                 self.settings.show_hints,
                                 if self.mini_mode {
@@ -3922,23 +3892,35 @@ impl eframe::App for YumeKeyApp {
                                 }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ck_changed |= ui
-                                        .checkbox(&mut self.clicker.enabled, "")
+                                        .checkbox(
+                                            &mut self.clicker.enabled,
+                                            RichText::new(t.clicker_enable_func)
+                                                .size(10.5)
+                                                .color(pal.text_muted),
+                                        )
                                         .on_hint_hover(self.settings.show_hints, t.clicker_enable_func)
                                         .changed();
                                 });
                             });
                             ui.add_space(6.0);
-                            let run_btn = ui.add(
+                            let btn_fill = if clicker_on { pal.dot_on } else { pal.bg_row };
+                            let btn_fg = if clicker_on { pal.accent_fg() } else { pal.text_main };
+                            let btn_stroke = if clicker_on {
+                                Stroke::NONE
+                            } else {
+                                Stroke::new(1.0_f32, pal.accent.linear_multiply(0.55))
+                            };
+                            let run_btn = ui.add_sized(
+                                Vec2::new(ui.available_width(), 28.0),
                                 egui::Button::new(
                                     RichText::new(if clicker_on { t.status_on } else { t.status_off })
                                         .size(12.5)
                                         .strong()
-                                        .color(pal.accent_fg()),
+                                        .color(btn_fg),
                                 )
-                                .fill(if clicker_on { pal.dot_on } else { pal.accent })
-                                .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(6.0))
-                                .min_size(Vec2::new(ui.available_width(), 28.0)),
+                                .fill(btn_fill)
+                                .stroke(btn_stroke)
+                                .rounding(Rounding::same(6.0)),
                             );
                             if run_btn.clicked() {
                                 if !self.clicker.enabled {
@@ -5276,13 +5258,20 @@ impl YumeKeyApp {
                 );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let is_active = running && self.clicker.enabled;
                     ui.add_enabled_ui(self.clicker.enabled, |ui| {
-                        let mut sw = running && self.clicker.enabled;
+                        let mut sw = is_active;
                         if toggle_switch(ui, &mut sw, &pal).clicked() {
                             self.engine.toggle_clicker();
                         }
+                        ui.label(
+                            RichText::new(if is_active { t.status_on } else { t.status_off })
+                                .size(12.0)
+                                .strong()
+                                .color(if is_active { pal.dot_on } else { pal.text_muted }),
+                        );
                     });
-                    ui.add_space(6.0);
+                    ui.separator();
                     if ui.checkbox(&mut self.clicker.enabled, t.clicker_enable_func).changed() {
                         changed = true;
                     }
@@ -7550,10 +7539,19 @@ impl YumeKeyApp {
                 .fixed_size(Vec2::new(win_w, win_h))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(t.keymap_hint).size(11.0).color(pal.text_muted));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.checkbox(&mut self.keymap_show_mouse, t.keymap_mouse_label);
                             ui.checkbox(&mut self.keymap_show_numpad, "Numpad");
+                            ui.add_space(8.0);
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(t.keymap_hint).size(11.0).color(pal.text_muted),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hint_hover(show_hints, t.keymap_hint);
+                            });
                         });
                     });
                     ui.add_space(6.0);
@@ -8770,6 +8768,51 @@ fn window_picker_button(
             [Pos2::new(icon.left(), bar_y), Pos2::new(icon.right(), bar_y)],
             st,
         );
+    }
+    resp
+}
+
+fn mini_window_icon_button(ui: &mut egui::Ui, is_mini: bool, pal: &Palette) -> egui::Response {
+    let size = Vec2::new(26.0, 22.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let fill = if is_mini {
+            pal.accent.linear_multiply(if resp.hovered() { 0.30 } else { 0.22 })
+        } else if resp.hovered() {
+            pal.accent.linear_multiply(0.14)
+        } else {
+            Color32::TRANSPARENT
+        };
+        let border = if is_mini {
+            Stroke::new(0.8_f32, pal.accent.linear_multiply(0.55))
+        } else if resp.hovered() {
+            Stroke::new(0.75_f32, pal.accent.linear_multiply(0.45))
+        } else {
+            Stroke::NONE
+        };
+        p.rect(rect, Rounding::same(5.0), fill, border);
+
+        let fg = if is_mini || resp.hovered() {
+            pal.accent
+        } else {
+            pal.text_muted
+        };
+        let outer = Rect::from_center_size(rect.center(), Vec2::new(13.0, 10.0));
+        let st = Stroke::new(1.25_f32, fg);
+        p.rect_stroke(outer, Rounding::same(2.0), st);
+        if is_mini {
+            // Expand to full window icon: top titlebar line + full frame
+            let bar_y = outer.top() + 3.0;
+            p.line_segment([Pos2::new(outer.left(), bar_y), Pos2::new(outer.right(), bar_y)], st);
+        } else {
+            // Picture-in-Picture / Compact Mini Mode icon: small solid mini window in bottom-right corner
+            let inset = Rect::from_min_max(
+                Pos2::new(outer.right() - 6.2, outer.bottom() - 4.8),
+                Pos2::new(outer.right() - 1.6, outer.bottom() - 1.5),
+            );
+            p.rect_filled(inset, Rounding::same(1.0), fg);
+        }
     }
     resp
 }
