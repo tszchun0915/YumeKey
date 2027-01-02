@@ -1404,32 +1404,6 @@ impl YumeKeyApp {
                 let body = |txt: &str| RichText::new(txt).size(11.5).color(pal.text_main);
                 let ex = |txt: &str| RichText::new(txt).size(11.0).color(pal.text_muted);
 
-                pal.card().show(ui, |ui| {
-                    ui.set_min_width(card_w);
-                    ui.set_max_width(card_w);
-                    ui.horizontal(|ui| {
-                        if let Some(tex) = &self.logo_texture {
-                            ui.add(
-                                egui::Image::new(tex)
-                                    .fit_to_exact_size(Vec2::splat(46.0))
-                                    .rounding(Rounding::same(10.0)),
-                            );
-                            ui.add_space(10.0);
-                        }
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(format!("✨ YumeKey v{}", engine::CURRENT_VERSION))
-                                    .size(16.5)
-                                    .strong()
-                                    .color(pal.accent),
-                            );
-                            ui.label(ex(t.guide_subtitle));
-                        });
-                    });
-                });
-
-                ui.add_space(6.0);
-
                 // Section 1: Fixed Emergency Shortcuts — 2 clean rows!
                 pal.card().show(ui, |ui| {
                     ui.set_min_width(card_w);
@@ -1573,30 +1547,80 @@ impl YumeKeyApp {
                         });
                 });
 
-                ui.add_space(6.0);
+            }
 
-                // Section 4: GitHub & About (clean open-source card)
+            SettingsSubTab::About => {
+                let card_w = (ui.available_width() - 12.0).clamp(420.0, 680.0);
+                let h1 = |txt: &str| RichText::new(txt).size(14.5).strong().color(pal.text_main);
+                let body = |txt: &str| RichText::new(txt).size(11.5).color(pal.text_main);
+                let ex = |txt: &str| RichText::new(txt).size(11.0).color(pal.text_muted);
+
+                // Card 1: App Identity & Version
                 pal.card().show(ui, |ui| {
                     ui.set_min_width(card_w);
                     ui.set_max_width(card_w);
-                    style_clean_collapsing(ui, &pal);
-                    egui::CollapsingHeader::new(h1(t.guide_about_title))
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            ui.label(body(t.guide_about_desc));
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.hyperlink_to(
-                                    RichText::new(t.guide_github_repo).size(12.0).color(pal.accent),
-                                    "https://github.com/tszchun0915/YumeKey",
-                                );
-                                ui.add_space(12.0);
-                                ui.hyperlink_to(
-                                    RichText::new(t.guide_github_releases).size(12.0).color(pal.accent),
-                                    "https://github.com/tszchun0915/YumeKey/releases",
-                                );
-                            });
+                    ui.horizontal(|ui| {
+                        if let Some(tex) = &self.logo_texture {
+                            ui.add(
+                                egui::Image::new(tex)
+                                    .fit_to_exact_size(Vec2::splat(52.0))
+                                    .rounding(Rounding::same(12.0)),
+                            );
+                            ui.add_space(12.0);
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(format!("✨ YumeKey v{}", engine::CURRENT_VERSION))
+                                    .size(18.0)
+                                    .strong()
+                                    .color(pal.accent),
+                            );
+                            ui.add_space(2.0);
+                            ui.label(ex(t.guide_subtitle));
                         });
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                // Card 2: GitHub Open-Source Project & Releases
+                pal.card().show(ui, |ui| {
+                    ui.set_min_width(card_w);
+                    ui.set_max_width(card_w);
+                    ui.label(h1(t.guide_about_title));
+                    ui.add_space(4.0);
+                    ui.label(body(t.guide_about_desc));
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.hyperlink_to(
+                            RichText::new(t.guide_github_repo).size(12.5).color(pal.accent),
+                            "https://github.com/tszchun0915/YumeKey",
+                        );
+                        ui.add_space(16.0);
+                        ui.hyperlink_to(
+                            RichText::new(t.guide_github_releases).size(12.5).color(pal.accent),
+                            "https://github.com/tszchun0915/YumeKey/releases",
+                        );
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                // Card 3: Support / Buy Me a Coffee
+                const BUY_ME_A_COFFEE_URL: &str = "https://buymeacoffee.com/tszchun091x";
+                pal.card().show(ui, |ui| {
+                    ui.set_min_width(card_w);
+                    ui.set_max_width(card_w);
+                    ui.label(h1(t.about_coffee_title));
+                    ui.add_space(4.0);
+                    ui.label(body(t.about_coffee_desc));
+                    if !BUY_ME_A_COFFEE_URL.is_empty() {
+                        ui.add_space(6.0);
+                        ui.hyperlink_to(
+                            RichText::new(t.about_coffee_btn).size(12.5).strong().color(pal.accent),
+                            BUY_ME_A_COFFEE_URL,
+                        );
+                    }
                 });
             }
         }
