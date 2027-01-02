@@ -478,6 +478,9 @@ pub struct Strings {
     pub btn_open_debug_log: &'static str,
     pub btn_clear_debug_log: &'static str,
     pub clicker_enable_func: &'static str,
+    pub editor_add_more: &'static str,
+    pub editor_sync_trig_keybind: &'static str,
+    pub editor_sync_trig_keybind_tip: &'static str,
 }
 
 pub fn tr(lang: Language) -> &'static Strings {
@@ -964,6 +967,9 @@ static ZH_TW: Strings = Strings {
     btn_open_debug_log: "📄 開啟日誌",
     btn_clear_debug_log: "🗑 清空",
     clicker_enable_func: "啟用連點功能",
+    editor_add_more: "+ 更多 ▾",
+    editor_sync_trig_keybind: "觸發鍵同步遊戲鍵位",
+    editor_sync_trig_keybind_tip: "開啟後，巨集觸發鍵旁會顯示 ▾ 下拉選單可連結【鍵位設定】；偵查按鍵時若符合已設遊戲鍵位亦會自動同步",
 };
 
 static ZH_CN: Strings = Strings {
@@ -1419,6 +1425,9 @@ static ZH_CN: Strings = Strings {
     btn_open_debug_log: "📄 打开日志",
     btn_clear_debug_log: "🗑 清空",
     clicker_enable_func: "启用连点功能",
+    editor_add_more: "+ 更多 ▾",
+    editor_sync_trig_keybind: "触发键同步游戏键位",
+    editor_sync_trig_keybind_tip: "开启后，宏触发键旁会显示 ▾ 下拉菜单可链接【键位设定】；侦测按键时若符合已设游戏键位也会自动同步",
     set_tab_system: "系统、工具与启动",
     trig_follow_bind: "🔗 跟随键位",
     trig_follow_none: "独立自定",
@@ -1513,7 +1522,7 @@ static EN: Strings = Strings {
     clicker_middle: "Middle",
     clicker_empty_hint: "Hold and drag the crosshair onto any position to add a click point.",
 
-    editor_rule_list: "Macro List",
+    editor_rule_list: "Macros",
     editor_note_hint: "Note",
     editor_add_game_key: "+Game Key",
     editor_add_key: "+Key",
@@ -1895,6 +1904,9 @@ static EN: Strings = Strings {
     btn_open_debug_log: "📄 Open Log",
     btn_clear_debug_log: "🗑 Clear",
     clicker_enable_func: "Enable Clicker",
+    editor_add_more: "+ More ▾",
+    editor_sync_trig_keybind: "Sync trigger with Game Keybinds",
+    editor_sync_trig_keybind_tip: "When enabled, macro triggers show a ▾ menu to link with Keybinds and auto-link matching captured keys",
     set_tab_system: "System, Tools & Startup",
     trig_follow_bind: "🔗 Follow Keybind",
     trig_follow_none: "Custom",
@@ -2371,6 +2383,9 @@ static KO: Strings = Strings {
     btn_open_debug_log: "📄 로그 열기",
     btn_clear_debug_log: "🗑 지우기",
     clicker_enable_func: "오토클리커 사용",
+    editor_add_more: "+ 더보기 ▾",
+    editor_sync_trig_keybind: "트리거 키를 게임 키 설정과 동기화",
+    editor_sync_trig_keybind_tip: "활성화하면 매크로 트리거 옆에 ▾ 메뉴가 표시되어 [키 설정]과 연동할 수 있으며, 일치하는 키 감지 시 자동 연동됩니다",
     set_tab_system: "시스템, 도구 및 시작",
     trig_follow_bind: "🔗 키 설정 연동",
     trig_follow_none: "직접 지정",
@@ -2847,6 +2862,9 @@ static TH: Strings = Strings {
     btn_open_debug_log: "📄 เปิดบันทึก",
     btn_clear_debug_log: "🗑 ล้าง",
     clicker_enable_func: "เปิดใช้งานคลิกอัตโนมัติ",
+    editor_add_more: "+ เพิ่มเติม ▾",
+    editor_sync_trig_keybind: "ซิงก์ปุ่มทริกเกอร์กับปุ่มเกม",
+    editor_sync_trig_keybind_tip: "เมื่อเปิดใช้งาน จะแสดงเมนู ▾ ข้างปุ่มทริกเกอร์เพื่อเชื่อมกับ [ตั้งค่าปุ่ม] และเชื่อมอัตโนมัติเมื่อตรวจจับปุ่มที่ตรงกัน",
     set_tab_system: "ระบบ เครื่องมือ และการเริ่มต้น",
     trig_follow_bind: "🔗 ตามปุ่มเกม",
     trig_follow_none: "กำหนดเอง",

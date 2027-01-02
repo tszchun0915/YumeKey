@@ -366,6 +366,7 @@ pub struct YumeKeyApp {
     pub(super) show_keymap_modal: bool,
     keymap_show_numpad: bool,
     keymap_show_mouse: bool,
+    keymap_last_nav: (SurfaceTab, MacroSubTab, String),
     extra_exe_draft: String,
     running_exes_cache: Vec<(String, String)>,
     show_running_exes_picker: bool,
@@ -604,6 +605,7 @@ impl YumeKeyApp {
             show_keymap_modal: false,
             keymap_show_numpad: false,
             keymap_show_mouse: true,
+            keymap_last_nav: (SurfaceTab::Macro, MacroSubTab::List, String::new()),
             extra_exe_draft: String::new(),
             running_exes_cache: Vec::new(),
             show_running_exes_picker: false,
@@ -670,6 +672,154 @@ impl YumeKeyApp {
             .on_hover_cursor(egui::CursorIcon::Default)
             .on_hover_text(tip);
         }
+    }
+
+
+    /// Hybrid split trigger control:
+    /// - Left button: click to capture key; displays `🔗 <Keybind>` when linked (if sync enabled), else raw key.
+    /// - Right `▼` button (only when `sync_trigger_with_keybinds` is ON & profile has key_bindings):
+    ///   opens dropdown to link/unlink a Game Keybind or clear trigger.
+    pub(super) fn ui_hybrid_rule_trigger(
+        &mut self,
+        ui: &mut egui::Ui,
+        ridx: usize,
+        id_prefix: &str,
+        btn_h: f32,
+    ) -> (bool, Option<CaptureTarget>) {
+        let pal = self.pal;
+        let t = self.t();
+        let show_hints = self.settings.show_hints;
+        let sync_on = self.settings.sync_trigger_with_keybinds;
+        let is_cap = self.capture_target == Some(CaptureTarget::RuleTrigger(ridx));
+        let mut changed = false;
+        let mut cap_req: Option<CaptureTarget> = None;
+
+        let trig_disp = self.profile.rules[ridx].trigger.display();
+        let cur_tb = self.profile.rules[ridx].trigger_binding.clone();
+        let show_linked = sync_on && cur_tb.is_some();
+
+        let btn_txt = if is_cap {
+            t.btn_capturing.to_string()
+        } else if let Some(ref bname) = cur_tb {
+            if sync_on {
+                format!("🔗 {}", bname)
+            } else {
+                trig_disp.clone()
+            }
+        } else {
+            trig_disp.clone()
+        };
+
+        let has_dropdown = sync_on && !self.profile.key_bindings.is_empty();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let left_rounding = if has_dropdown {
+                Rounding { nw: 5.0, sw: 5.0, ne: 0.0, se: 0.0 }
+            } else {
+                Rounding::same(5.0)
+            };
+            let left_fill = if is_cap {
+                pal.accent
+            } else if show_linked {
+                pal.accent.linear_multiply(0.14)
+            } else {
+                pal.bg_row
+            };
+            let left_fg = if is_cap {
+                pal.accent_fg()
+            } else if show_linked {
+                pal.accent
+            } else {
+                pal.text_main
+            };
+            let left_stroke = if show_linked {
+                Stroke::new(0.85_f32, pal.accent.linear_multiply(0.65))
+            } else {
+                Stroke::new(0.75_f32, pal.soft_border())
+            };
+
+            let mut main_resp = ui.add(
+                egui::Button::new(RichText::new(btn_txt).size(12.0).color(left_fg))
+                    .fill(left_fill)
+                    .stroke(left_stroke)
+                    .rounding(left_rounding)
+                    .min_size(Vec2::new(if has_dropdown { 66.0 } else { 72.0 }, btn_h)),
+            );
+            if show_linked {
+                main_resp = main_resp.on_hint_hover(show_hints, format!("{} ({})", trig_disp, t.trig_follow_tip));
+            }
+            if main_resp.clicked() {
+                if is_cap {
+                    self.cancel_capture();
+                } else {
+                    cap_req = Some(CaptureTarget::RuleTrigger(ridx));
+                }
+            }
+
+            if has_dropdown {
+                let popup_id = ui.make_persistent_id((id_prefix, "kb_pop", ridx));
+                let pop_open = ui.memory(|m| m.is_popup_open(popup_id));
+                let arrow_resp = ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("▾")
+                                .size(11.0)
+                                .color(if pop_open || show_linked { pal.accent } else { pal.text_muted }),
+                        )
+                        .fill(if pop_open {
+                            pal.accent.linear_multiply(0.22)
+                        } else {
+                            left_fill
+                        })
+                        .stroke(left_stroke)
+                        .rounding(Rounding { nw: 0.0, sw: 0.0, ne: 5.0, se: 5.0 })
+                        .min_size(Vec2::new(20.0, btn_h)),
+                    )
+                    .on_hint_hover(show_hints, t.trig_follow_tip);
+
+                if arrow_resp.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(popup_id));
+                }
+
+                let bind_list: Vec<(String, KeyCombo)> = self
+                    .profile
+                    .key_bindings
+                    .iter()
+                    .map(|b| (b.name.clone(), b.combo.clone()))
+                    .collect();
+
+                egui::popup_below_widget(
+                    ui,
+                    popup_id,
+                    &arrow_resp,
+                    egui::PopupCloseBehavior::CloseOnClick,
+                    |ui| {
+                        ui.set_min_width(140.0);
+                        if ui
+                            .selectable_label(cur_tb.is_none(), t.trig_follow_none)
+                            .clicked()
+                        {
+                            self.push_undo_snapshot();
+                            self.profile.rules[ridx].trigger_binding = None;
+                            changed = true;
+                        }
+                        ui.separator();
+                        for (bname, bcombo) in &bind_list {
+                            let active = cur_tb.as_deref() == Some(bname.as_str());
+                            let row_txt = format!("🔗 {}  ({})", bname, bcombo.display());
+                            if ui.selectable_label(active, row_txt).clicked() {
+                                self.push_undo_snapshot();
+                                self.profile.rules[ridx].trigger_binding = Some(bname.clone());
+                                self.profile.rules[ridx].trigger = bcombo.clone();
+                                changed = true;
+                            }
+                        }
+                    },
+                );
+            }
+        });
+
+        (changed, cap_req)
     }
 
     pub(super) fn push_undo_snapshot(&mut self) {
@@ -1668,6 +1818,7 @@ impl YumeKeyApp {
                     self.settings_sub = SettingsSubTab::ThemeZoom;
                     if self.mini_mode {
                         self.mini_mode = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(480.0, 360.0)));
                         if let Some(sz) = self.mini_saved_size.take() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(sz));
                         }
@@ -2094,8 +2245,18 @@ impl YumeKeyApp {
             }
             CaptureTarget::RuleTrigger(idx) => {
                 self.push_undo_snapshot();
+                let matched_bind = if self.settings.sync_trigger_with_keybinds {
+                    self.profile
+                        .key_bindings
+                        .iter()
+                        .find(|b| b.combo == combo)
+                        .map(|b| b.name.clone())
+                } else {
+                    None
+                };
                 if let Some(rule) = self.profile.rules.get_mut(idx) {
                     rule.trigger = combo;
+                    rule.trigger_binding = matched_bind;
                 }
             }
             CaptureTarget::StepCombo(ridx, sidx) => {
@@ -2588,6 +2749,100 @@ impl eframe::App for YumeKeyApp {
                         );
                     }
 
+                    if self.mini_mode {
+                        // Dedicated ultra-clean Mini Title Bar (never overlaps at 320px!)
+                        let cur_name = self.profile.name.clone();
+                        let list: Vec<(String, String)> = self
+                            .profiles
+                            .iter()
+                            .map(|(f, p)| (f.clone(), p.name.clone()))
+                            .collect();
+                        let mut sw_to: Option<String> = None;
+                        egui::ComboBox::from_id_salt("mini_profile_combo")
+                            .selected_text(RichText::new(&cur_name).size(12.0).strong())
+                            .width(108.0)
+                            .show_ui(ui, |ui| {
+                                for (f, n) in &list {
+                                    if ui.selectable_label(*f == self.active_file, n).clicked() {
+                                        sw_to = Some(f.clone());
+                                    }
+                                }
+                            });
+                        if let Some(f) = sw_to {
+                            self.switch_profile(&f);
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("✕").size(13.0))
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE)
+                                        .min_size(Vec2::new(24.0, 22.0)),
+                                )
+                                .clicked()
+                            {
+                                if self.settings.minimize_to_tray {
+                                    TrayController::hide_main_window();
+                                } else {
+                                    TrayController::remove_icon();
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                            }
+                            let pin_fill = if self.always_on_top {
+                                pal.accent.linear_multiply(0.22)
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let pin_col = if self.always_on_top {
+                                pal.accent
+                            } else {
+                                pal.text_muted
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("📌").size(11.5).color(pin_col))
+                                        .fill(pin_fill)
+                                        .stroke(Stroke::NONE)
+                                        .rounding(Rounding::same(5.0))
+                                        .min_size(Vec2::new(24.0, 22.0)),
+                                )
+                                .on_hint_hover(self.settings.show_hints, t.tip_pin_top)
+                                .clicked()
+                            {
+                                self.always_on_top = !self.always_on_top;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                                    if self.always_on_top {
+                                        egui::WindowLevel::AlwaysOnTop
+                                    } else {
+                                        egui::WindowLevel::Normal
+                                    },
+                                ));
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("🗖").size(12.0).color(pal.accent),
+                                    )
+                                    .fill(pal.accent.linear_multiply(0.22))
+                                    .stroke(Stroke::new(0.8_f32, pal.accent.linear_multiply(0.5)))
+                                    .rounding(Rounding::same(5.0))
+                                    .min_size(Vec2::new(26.0, 22.0)),
+                                )
+                                .on_hint_hover(self.settings.show_hints, t.mini_mode_expand)
+                                .clicked()
+                            {
+                                self.mini_mode = false;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(480.0, 360.0)));
+                                let restore = self.mini_saved_size.take().unwrap_or_else(optimal_inner_size);
+                                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(restore));
+                            }
+                            let mut sw = master_on;
+                            if toggle_switch(ui, &mut sw, &pal).clicked() {
+                                self.engine.set_master(sw);
+                            }
+                        });
+                    } else {
                     let app_title = if self.settings.branding.custom_window_title.trim().is_empty()
                     {
                         "YumeKey"
@@ -2841,10 +3096,13 @@ impl eframe::App for YumeKeyApp {
                             if !self.mini_mode {
                                 self.mini_saved_size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
                                 self.mini_mode = true;
+                                self.show_keymap_modal = false;
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(280.0, 340.0)));
                                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(320.0, 440.0)));
                             } else {
                                 self.mini_mode = false;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(480.0, 360.0)));
                                 let restore = self.mini_saved_size.take().unwrap_or_else(optimal_inner_size);
                                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(restore));
                             }
@@ -2941,6 +3199,7 @@ impl eframe::App for YumeKeyApp {
                         }
                         self.hint_icon(ui, t.tip_auto_switch);
                     });
+                    } // end !self.mini_mode title bar
                 });
             });
 
@@ -3612,13 +3871,32 @@ impl eframe::App for YumeKeyApp {
                             self.sync_and_save();
                         }
                     } else {
-                        // Compact Auto-Clicker quick control
+                        // Compact Auto-Clicker quick control (with Crosshair picker + point list!)
+                        let mut ck_changed = false;
                         pal.card().show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
-                            let mut ck_changed = false;
-                            ck_changed |= ui
-                                .checkbox(&mut self.clicker.enabled, RichText::new(t.nav_clicker).size(12.5).strong())
-                                .changed();
+                            ui.horizontal(|ui| {
+                                let drag_resp = crosshair_button(ui, 26.0, pal.accent, pal.accent_fg())
+                                    .on_hint_hover(self.settings.show_hints, t.tip_clicker_points);
+                                if drag_resp.is_pointer_button_down_on() {
+                                    self.start_drag(DragMode::ClickPointNew);
+                                }
+                                let is_win = self.clicker.default_window_coord;
+                                if compact_text_option(ui, t.clicker_screen, !is_win, &pal).clicked() && is_win {
+                                    self.clicker.default_window_coord = false;
+                                    ck_changed = true;
+                                }
+                                if compact_text_option(ui, t.clicker_window, is_win, &pal).clicked() && !is_win {
+                                    self.clicker.default_window_coord = true;
+                                    ck_changed = true;
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ck_changed |= ui
+                                        .checkbox(&mut self.clicker.enabled, "")
+                                        .on_hint_hover(self.settings.show_hints, t.clicker_enable_func)
+                                        .changed();
+                                });
+                            });
                             ui.add_space(6.0);
                             let run_btn = ui.add(
                                 egui::Button::new(
@@ -3640,21 +3918,68 @@ impl eframe::App for YumeKeyApp {
                                 self.sync_clicker_and_save();
                                 self.engine.toggle_clicker();
                             }
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
                             ui.label(
                                 RichText::new(format!(
                                     "{} : {}  |  {}ms",
-                                    t.set_tab_hotkeys,
+                                    t.clicker_hotkey,
                                     self.clicker.hotkey.display(),
                                     self.clicker.default_delay_ms
                                 ))
                                 .size(11.0)
                                 .color(pal.text_muted),
                             );
-                            if ck_changed {
-                                self.sync_clicker_and_save();
-                            }
                         });
+                        ui.add_space(4.0);
+                        let mut del_pt: Option<usize> = None;
+                        egui::ScrollArea::vertical()
+                            .id_salt("mini_clicker_pts")
+                            .show(ui, |ui| {
+                                if self.clicker.points.is_empty() {
+                                    ui.label(
+                                        RichText::new(t.clicker_empty_hint)
+                                            .size(11.0)
+                                            .color(pal.text_muted),
+                                    );
+                                } else {
+                                    for (i, pt) in self.clicker.points.iter_mut().enumerate() {
+                                        egui::Frame::none()
+                                            .fill(pal.bg_card)
+                                            .stroke(Stroke::new(0.75_f32, pal.soft_border()))
+                                            .rounding(Rounding::same(5.0))
+                                            .inner_margin(egui::Margin::symmetric(6.0, 4.0))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ck_changed |= ui.checkbox(&mut pt.enabled, "").changed();
+                                                    let coord_txt = if pt.use_window_coord {
+                                                        format!("#{} ({},{})", i + 1, pt.client_x, pt.client_y)
+                                                    } else {
+                                                        format!("#{} ({},{})", i + 1, pt.x, pt.y)
+                                                    };
+                                                    ui.label(RichText::new(coord_txt).size(11.0).color(pal.text_main));
+                                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                        if ui.small_button("✕").clicked() {
+                                                            del_pt = Some(i);
+                                                        }
+                                                        ui.label(
+                                                            RichText::new(format!("{}ms", pt.delay_ms))
+                                                                .size(10.5)
+                                                                .color(pal.text_muted),
+                                                        );
+                                                    });
+                                                });
+                                            });
+                                        ui.add_space(2.0);
+                                    }
+                                }
+                            });
+                        if let Some(i) = del_pt {
+                            self.clicker.points.remove(i);
+                            ck_changed = true;
+                        }
+                        if ck_changed {
+                            self.sync_clicker_and_save();
+                        }
                     }
                 } else {
                     match self.tab {
@@ -4046,36 +4371,15 @@ impl YumeKeyApp {
                                             child_hit = true;
                                         }
 
-                                        let is_cap = self.capture_target
-                                            == Some(CaptureTarget::RuleTrigger(idx));
-                                        let btn_txt = if is_cap {
-                                            t.btn_capturing.to_string()
-                                        } else {
-                                            trigger_disp
-                                        };
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(btn_txt).size(12.5).color(
-                                                        if is_cap {
-                                                            pal.accent_fg()
-                                                        } else {
-                                                            pal.text_main
-                                                        },
-                                                    ),
-                                                )
-                                                .fill(if is_cap { pal.accent } else { pal.bg_row })
-                                                .stroke(Stroke::new(0.7_f32, pal.soft_border()))
-                                                .rounding(Rounding::same(5.0))
-                                                .min_size(Vec2::new(72.0, 24.0)),
-                                            )
-                                            .clicked()
-                                        {
-                                            if is_cap {
-                                                self.cancel_capture();
-                                            } else {
-                                                cap_req = Some(CaptureTarget::RuleTrigger(idx));
-                                            }
+                                        let _ = trigger_disp;
+                                        let (trig_ch, trig_cap) =
+                                            self.ui_hybrid_rule_trigger(ui, idx, "list_trig", 24.0);
+                                        if trig_ch {
+                                            changed = true;
+                                            child_hit = true;
+                                        }
+                                        if let Some(ct) = trig_cap {
+                                            cap_req = Some(ct);
                                             child_hit = true;
                                         }
                                     },
@@ -7146,6 +7450,13 @@ impl YumeKeyApp {
             self.show_regex_help_modal = false;
         }
 
+        // Auto-close Keymap Overview whenever user navigates to another tab/subtab or switches profile
+        let cur_nav = (self.tab, self.macro_sub, self.active_file.clone());
+        if cur_nav != self.keymap_last_nav {
+            self.keymap_last_nav = cur_nav;
+            self.show_keymap_modal = false;
+        }
+
         // Lightweight Visual Keymap Overview Floating Window (v6.0.12)
         if self.show_keymap_modal {
             let mut open = self.show_keymap_modal;
@@ -7413,7 +7724,7 @@ impl YumeKeyApp {
                         (Some(KeyCode::Right), "→", 1.0),
                     ], &mut jump_rule, &mut bind_empty_key);
 
-                    // Optional Numpad Block (exact 4.0U wide!)
+                    // Optional Full Numpad Block (exact 4.0U wide, with 2-row tall + and Ent, and VK_DECIMAL Num.!)
                     if self.keymap_show_numpad {
                         draw_row(ui, 1, ox + num_x0, &[
                             (Some(KeyCode::NumLock), "Num", 1.0),
@@ -7425,7 +7736,6 @@ impl YumeKeyApp {
                             (Some(KeyCode::Numpad7), "7", 1.0),
                             (Some(KeyCode::Numpad8), "8", 1.0),
                             (Some(KeyCode::Numpad9), "9", 1.0),
-                            (Some(KeyCode::NumpadAdd), "+", 1.0),
                         ], &mut jump_rule, &mut bind_empty_key);
                         draw_row(ui, 3, ox + num_x0, &[
                             (Some(KeyCode::Numpad4), "4", 1.0),
@@ -7439,33 +7749,54 @@ impl YumeKeyApp {
                         ], &mut jump_rule, &mut bind_empty_key);
                         draw_row(ui, 5, ox + num_x0, &[
                             (Some(KeyCode::Numpad0), "0", 2.0),
-                            (Some(KeyCode::Period), ".", 1.0),
+                            (Some(KeyCode::NumpadDecimal), ".", 1.0),
                         ], &mut jump_rule, &mut bind_empty_key);
+                        // Right vertical 2-row tall + and Ent keys
+                        let rcol_x = ox + num_x0 + 3.0 * u;
+                        let rcol_w = u - gap;
+                        let tall_h = 2.0 * h + gap;
+                        draw_key_rect(
+                            ui,
+                            Rect::from_min_size(egui::Pos2::new(rcol_x, oy + 2.0 * (h + gap)), Vec2::new(rcol_w, tall_h)),
+                            KeyCode::NumpadAdd,
+                            "+",
+                            &mut jump_rule,
+                            &mut bind_empty_key,
+                        );
+                        draw_key_rect(
+                            ui,
+                            Rect::from_min_size(egui::Pos2::new(rcol_x, oy + 4.0 * (h + gap)), Vec2::new(rcol_w, tall_h)),
+                            KeyCode::Enter,
+                            "Ent",
+                            &mut jump_rule,
+                            &mut bind_empty_key,
+                        );
                     }
 
-                    // Optional Visual Mouse Diagram (matching Editor Preview Mouse style!)
+                    // Optional Clean Minimal Mouse Diagram (matching Editor Preview Mouse proportions!)
                     if self.keymap_show_mouse {
                         let mx = ox + mouse_x0;
-                        let my = oy + 6.0;
-                        let body_rect = Rect::from_min_size(egui::Pos2::new(mx + 22.0, my), Vec2::new(86.0, 134.0));
+                        let my = oy + (h + gap); // align top with Row 1 (`1..0`)
+                        let body_rect = Rect::from_min_size(egui::Pos2::new(mx + 22.0, my), Vec2::new(82.0, 140.0));
                         ui.painter().rect(
                             body_rect,
                             Rounding::same(32.0),
                             pal.bg_row,
                             Stroke::new(1.0_f32, pal.border),
                         );
-                        // LMB / MMB / RMB
-                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 26.0, my + 8.0), Vec2::new(26.0, 42.0)), KeyCode::MouseLeft, "LMB", &mut jump_rule, &mut bind_empty_key);
-                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 54.0, my + 8.0), Vec2::new(22.0, 19.0)), KeyCode::ScrollUp, "W↑", &mut jump_rule, &mut bind_empty_key);
-                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 54.0, my + 29.0), Vec2::new(22.0, 19.0)), KeyCode::MouseMiddle, "M", &mut jump_rule, &mut bind_empty_key);
-                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 54.0, my + 50.0), Vec2::new(22.0, 19.0)), KeyCode::ScrollDown, "W↓", &mut jump_rule, &mut bind_empty_key);
-                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 78.0, my + 8.0), Vec2::new(26.0, 42.0)), KeyCode::MouseRight, "RMB", &mut jump_rule, &mut bind_empty_key);
-                        // Side buttons X2 / X1
-                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx, my + 48.0), Vec2::new(20.0, 26.0)), KeyCode::MouseX2, "X2", &mut jump_rule, &mut bind_empty_key);
-                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx, my + 78.0), Vec2::new(20.0, 26.0)), KeyCode::MouseX1, "X1", &mut jump_rule, &mut bind_empty_key);
-                        // Tilt Wheel Left / Right
-                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 28.0, my + 84.0), Vec2::new(34.0, 22.0)), KeyCode::ScrollLeft, "W←", &mut jump_rule, &mut bind_empty_key);
-                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 66.0, my + 84.0), Vec2::new(34.0, 22.0)), KeyCode::ScrollRight, "W→", &mut jump_rule, &mut bind_empty_key);
+                        // Clean L / R top halves (inset nicely inside rounded shell)
+                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 28.0, my + 12.0), Vec2::new(24.0, 44.0)), KeyCode::MouseLeft, "L", &mut jump_rule, &mut bind_empty_key);
+                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 74.0, my + 12.0), Vec2::new(24.0, 44.0)), KeyCode::MouseRight, "R", &mut jump_rule, &mut bind_empty_key);
+                        // Center scroll wheel (↑ / • / ↓)
+                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 54.0, my + 12.0), Vec2::new(18.0, 13.0)), KeyCode::ScrollUp, "↑", &mut jump_rule, &mut bind_empty_key);
+                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 54.0, my + 27.0), Vec2::new(18.0, 14.0)), KeyCode::MouseMiddle, "•", &mut jump_rule, &mut bind_empty_key);
+                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 54.0, my + 43.0), Vec2::new(18.0, 13.0)), KeyCode::ScrollDown, "↓", &mut jump_rule, &mut bind_empty_key);
+                        // Side buttons 5 (X2) / 4 (X1) tucked on left edge
+                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 2.0, my + 44.0), Vec2::new(18.0, 24.0)), KeyCode::MouseX2, "5", &mut jump_rule, &mut bind_empty_key);
+                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 2.0, my + 72.0), Vec2::new(18.0, 24.0)), KeyCode::MouseX1, "4", &mut jump_rule, &mut bind_empty_key);
+                        // Clean tilt wheel ← / → neatly centered in lower palm area
+                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 34.0, my + 82.0), Vec2::new(26.0, 20.0)), KeyCode::ScrollLeft, "←", &mut jump_rule, &mut bind_empty_key);
+                        draw_key_rect(ui, Rect::from_min_size(egui::Pos2::new(mx + 66.0, my + 82.0), Vec2::new(26.0, 20.0)), KeyCode::ScrollRight, "→", &mut jump_rule, &mut bind_empty_key);
                     }
 
                     if !unbound_rules.is_empty() {

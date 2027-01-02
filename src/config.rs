@@ -961,8 +961,11 @@ pub struct AppSettings {
     /// Text font scale multiplier (#30)
     #[serde(default = "default_text_scale")]
     pub text_scale: f32,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub show_hints: bool,
+    /// Opt-in: show game-keybind sync dropdown on macro triggers and auto-link on capture (default OFF)
+    #[serde(default)]
+    pub sync_trigger_with_keybinds: bool,
     /// Show the advanced "System Guard" tab in the top navigation bar (hidden by default)
     #[serde(default)]
     pub show_guard_tab: bool,
@@ -1047,6 +1050,7 @@ impl Default for AppSettings {
             ui_zoom: 1.10,
             text_scale: 1.0,
             show_hints: true,
+            sync_trigger_with_keybinds: false,
             show_guard_tab: false,
             debug_log_enabled: false,
             highlight_new_item: true,

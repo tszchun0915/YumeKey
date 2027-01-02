@@ -101,7 +101,7 @@ pub enum KeyCode {
     // Numpad
     Numpad0, Numpad1, Numpad2, Numpad3, Numpad4,
     Numpad5, Numpad6, Numpad7, Numpad8, Numpad9,
-    NumpadAdd, NumpadSub, NumpadMul, NumpadDiv,
+    NumpadAdd, NumpadSub, NumpadMul, NumpadDiv, NumpadDecimal,
     // Mouse buttons & scroll wheel (4 directions)
     MouseLeft, MouseRight, MouseMiddle, MouseX1, MouseX2,
     ScrollUp, ScrollDown, ScrollLeft, ScrollRight,
@@ -168,6 +168,7 @@ impl KeyCode {
             KeyCode::Numpad8 => VK_NUMPAD8 as u32, KeyCode::Numpad9 => VK_NUMPAD9 as u32,
             KeyCode::NumpadAdd => VK_ADD as u32, KeyCode::NumpadSub => VK_SUBTRACT as u32,
             KeyCode::NumpadMul => VK_MULTIPLY as u32, KeyCode::NumpadDiv => VK_DIVIDE as u32,
+            KeyCode::NumpadDecimal => VK_DECIMAL as u32,
             KeyCode::MouseLeft => VK_LBUTTON as u32,
             KeyCode::MouseRight => VK_RBUTTON as u32,
             KeyCode::MouseMiddle => VK_MBUTTON as u32,
@@ -268,6 +269,7 @@ impl KeyCode {
             x if x == VK_SUBTRACT as u32 => KeyCode::NumpadSub,
             x if x == VK_MULTIPLY as u32 => KeyCode::NumpadMul,
             x if x == VK_DIVIDE as u32 => KeyCode::NumpadDiv,
+            x if x == VK_DECIMAL as u32 => KeyCode::NumpadDecimal,
             x if x == VK_LBUTTON as u32 => KeyCode::MouseLeft,
             x if x == VK_RBUTTON as u32 => KeyCode::MouseRight,
             x if x == VK_MBUTTON as u32 => KeyCode::MouseMiddle,
@@ -333,6 +335,7 @@ impl KeyCode {
                 | KeyCode::Apps
                 | KeyCode::NumLock
                 | KeyCode::NumpadDiv
+            | KeyCode::NumpadDecimal
         )
     }
 
@@ -387,6 +390,7 @@ impl KeyCode {
             KeyCode::Numpad8 => "Num8".into(), KeyCode::Numpad9 => "Num9".into(),
             KeyCode::NumpadAdd => "Num+".into(), KeyCode::NumpadSub => "Num-".into(),
             KeyCode::NumpadMul => "Num*".into(), KeyCode::NumpadDiv => "Num/".into(),
+            KeyCode::NumpadDecimal => "Num.".into(),
             KeyCode::MouseLeft => "Mouse Left".into(),
             KeyCode::MouseRight => "Mouse Right".into(),
             KeyCode::MouseMiddle => "Mouse Mid".into(),
