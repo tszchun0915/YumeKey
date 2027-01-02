@@ -649,7 +649,7 @@ impl YumeKeyApp {
                                     .profile
                                     .key_bindings
                                     .iter()
-                                    .map(|b| (b.name.clone(), b.combo))
+                                    .map(|b| (b.name.clone(), b.combo.clone()))
                                     .collect();
                                 egui::ComboBox::from_id_salt(("rule_trig_bind", ridx))
                                     .selected_text(RichText::new(tb_lbl).size(11.0))
@@ -668,7 +668,7 @@ impl YumeKeyApp {
                                             if ui.selectable_label(active, row_txt).clicked() {
                                                 self.profile.rules[ridx].trigger_binding =
                                                     Some(bname.clone());
-                                                self.profile.rules[ridx].trigger = *bcombo;
+                                                self.profile.rules[ridx].trigger = bcombo.clone();
                                                 changed = true;
                                             }
                                         }
@@ -1755,24 +1755,6 @@ impl YumeKeyApp {
                                                                     }
                                                                     changed |= ds.changed();
                                                                 }
-                                                                let raw_btn = ui
-                                                                    .small_button(if *raw_delta {
-                                                                        t.step_rel_raw
-                                                                    } else {
-                                                                        t.step_rel_pixel
-                                                                    })
-                                                                    .on_hint_hover(
-                                                                        show_hints,
-                                                                        t.step_rel_raw_hint,
-                                                                    );
-                                                                if raw_btn.hovered() {
-                                                                    child_hit = true;
-                                                                }
-                                                                if raw_btn.clicked() {
-                                                                    *raw_delta = !*raw_delta;
-                                                                    changed = true;
-                                                                    child_hit = true;
-                                                                }
                                                                 ui.label(
                                                                     RichText::new(t.step_wait_label)
                                                                         .size(11.0)
@@ -1891,6 +1873,24 @@ impl YumeKeyApp {
                                                                         child_hit = true;
                                                                     }
                                                                     changed |= ds.changed();
+                                                                }
+                                                                let raw_btn = ui
+                                                                    .small_button(if *raw_delta {
+                                                                        t.step_rel_raw
+                                                                    } else {
+                                                                        t.step_rel_pixel
+                                                                    })
+                                                                    .on_hint_hover(
+                                                                        show_hints,
+                                                                        t.step_rel_raw_hint,
+                                                                    );
+                                                                if raw_btn.hovered() {
+                                                                    child_hit = true;
+                                                                }
+                                                                if raw_btn.clicked() {
+                                                                    *raw_delta = !*raw_delta;
+                                                                    changed = true;
+                                                                    child_hit = true;
                                                                 }
                                                                 ui.label(
                                                                     RichText::new(t.step_wait_label)
